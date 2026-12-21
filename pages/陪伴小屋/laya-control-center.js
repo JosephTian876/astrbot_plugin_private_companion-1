@@ -3928,6 +3928,8 @@ window.CompanionLayaControlCenter = (() => {
     const harassmentEntry = resolvedAdv["harassment.judge_threshold"];
     const followupEntry = resolvedAdv["followup_confidence_threshold"];
     const timeoutEntry = resolvedAdv["laya.timeout_seconds"];
+    const maxQuestionsEntry = resolvedAdv["laya.max_questions_per_request"];
+    const maxBatchTokensEntry = resolvedAdv["laya.max_batch_tokens"];
     const debMaxWait = resolvedAdv["private_debounce_semantic.maximum_wait_ms"];
     const debThreshold = resolvedAdv["private_debounce_semantic.threshold"];
     const debTimeout = resolvedAdv["private_debounce_semantic.inference_timeout_ms"];
@@ -3987,6 +3989,8 @@ window.CompanionLayaControlCenter = (() => {
           </header>
           <div class="laya-hub-adv-list">
             ${timeoutEntry ? renderAdvancedNumericRow(timeoutEntry) : ""}
+            ${maxQuestionsEntry ? renderAdvancedNumericRow(maxQuestionsEntry) : ""}
+            ${maxBatchTokensEntry ? renderAdvancedNumericRow(maxBatchTokensEntry) : ""}
             ${debMaxWait ? renderAdvancedNumericRow(debMaxWait) : ""}
             ${debThreshold ? renderAdvancedNumericRow(debThreshold) : ""}
             ${debTimeout ? renderAdvancedNumericRow(debTimeout) : ""}

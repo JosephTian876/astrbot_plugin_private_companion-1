@@ -389,8 +389,11 @@ class LayaChunkingUiAndSearchContractTests(unittest.TestCase):
         for field_name in ("max_questions_per_request", "max_batch_tokens"):
             self.assertIn(f'"{field_name}"', models_js)
             self.assertIn(f'id: "laya.{field_name}"', laya_hub_js)
+            self.assertIn(f'resolvedAdv["laya.{field_name}"]', laya_hub_js)
             self.assertIn(f'path: "laya.{field_name}"', search_js)
             self.assertIn(f'[data-laya-field="{field_name}"]', search_js)
+        self.assertIn("renderAdvancedNumericRow(maxQuestionsEntry)", laya_hub_js)
+        self.assertIn("renderAdvancedNumericRow(maxBatchTokensEntry)", laya_hub_js)
 
         self.assertIn("max: 256, step: 1", models_js)
         self.assertIn("max: 1000000, step: 1", models_js)

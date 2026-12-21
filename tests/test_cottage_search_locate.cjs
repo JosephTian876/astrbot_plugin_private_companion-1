@@ -108,6 +108,11 @@ const STICKER_AESTHETIC_KEYS = [
   "post_reply_sticker_aesthetic_min_alignment",
 ];
 
+const LAYA_CHUNKING_ADV_IDS = [
+  "laya.max_questions_per_request",
+  "laya.max_batch_tokens",
+];
+
 test("Newly added Cottage settings resolve cleanly via searchResultForPath and Chinese keyword ranking with exact DOM targets", () => {
   const ctx = buildSearchContext();
   const resolve = p => vm.runInContext(`searchResultForPath(${JSON.stringify(p)})`, ctx);
@@ -314,7 +319,9 @@ test("Playwright DOM Locate Audit: every newly added Cottage control mounts, aut
               status: "ok",
               data: {
                 enabled: true, ready: true, provider_id: "laya-1",
-                settings: { enabled: true, timeout_seconds: 20, followup_confidence_threshold: 0, turn_intent_bundle_enabled: true, decision_fields: {} },
+                timeout_seconds: 20, max_questions_per_request: 0, max_batch_tokens: 0,
+                followup_confidence_threshold: 0, turn_intent_bundle_enabled: true, decision_fields: {},
+                settings: { enabled: true, timeout_seconds: 20, max_questions_per_request: 0, max_batch_tokens: 0, followup_confidence_threshold: 0, turn_intent_bundle_enabled: true, decision_fields: {} },
               },
             };
           }
@@ -333,7 +340,7 @@ test("Playwright DOM Locate Audit: every newly added Cottage control mounts, aut
     await page.addScriptTag({ content: hostOptionsJs });
     await page.addScriptTag({ content: layaJs });
 
-    const result = await page.evaluate(async ({ kvKeys, banterKeys, stickerKeys, hasBanterUi: checkBanter, hasAestheticUi: checkAesthetic }) => {
+    const result = await page.evaluate(async ({ kvKeys, banterKeys, stickerKeys, layaChunkIds, hasBanterUi: checkBanter, hasAestheticUi: checkAesthetic }) => {
       window.CompanionHostOptionsPage.mount({
         groupToolBudgetRoot: document.getElementById("groupToolBudgetWorkspace"),
         kvCompactionRoot: document.getElementById("kvCompactionWorkspace"),
@@ -343,9 +350,9 @@ test("Playwright DOM Locate Audit: every newly added Cottage control mounts, aut
       }
       await new Promise(r => setTimeout(r, 120));
 
-      function locateAndReveal(rootSel, key) {
+      function locateAndRevealBySelector(rootSel, selector) {
         const root = document.querySelector(rootSel);
-        const node = root?.querySelector(`[data-search-key="runtime.${key}"]`);
+        const node = root?.querySelector(selector);
         if (!node) return { found: false };
         for (let cur = node.parentElement; cur; cur = cur.parentElement) {
           if (cur.tagName === "DETAILS") cur.open = true;
@@ -355,6 +362,8 @@ test("Playwright DOM Locate Audit: every newly added Cottage control mounts, aut
         const r = row.getBoundingClientRect();
         return { found: true, width: r.width, height: r.height };
       }
+
+      const locateAndReveal = (rootSel, key) => locateAndRevealBySelector(rootSel, `[data-search-key="runtime.${key}"]`);
 
       const missing = [];
       for (const k of kvKeys) {
@@ -372,9 +381,16 @@ test("Playwright DOM Locate Audit: every newly added Cottage control mounts, aut
           const res = locateAndReveal("#layaControlCenter", k);
           if (!res.found || res.width <= 0 || res.height <= 0) missing.push(`sticker:${k}:${JSON.stringify(res)}`);
         }
+        for (const id of layaChunkIds) {
+          const res = locateAndRevealBySelector("#layaControlCenter", `[data-search-key="${id}"][data-laya-adv-field="${id}"]`);
+          const input = document.querySelector(`#layaControlCenter [data-laya-adv-number="${id}"]`);
+          if (!res.found || res.width <= 0 || res.height <= 0 || !input) {
+            missing.push(`laya_adv:${id}:${JSON.stringify({ ...res, hasInput: Boolean(input) })}`);
+          }
+        }
       }
       return { missing };
-    }, { kvKeys: KV_COMPACTION_KEYS, banterKeys: BANTER_FAST_PATH_KEYS, stickerKeys: STICKER_AESTHETIC_KEYS, hasBanterUi, hasAestheticUi });
+    }, { kvKeys: KV_COMPACTION_KEYS, banterKeys: BANTER_FAST_PATH_KEYS, stickerKeys: STICKER_AESTHETIC_KEYS, layaChunkIds: LAYA_CHUNKING_ADV_IDS, hasBanterUi, hasAestheticUi });
 
     assert.deepEqual(result.missing, [], `All newly added Cottage controls must mount and reveal cleanly: ${result.missing.join(", ")}`);
     await page.close();
