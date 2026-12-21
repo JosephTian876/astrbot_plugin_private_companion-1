@@ -773,9 +773,14 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
         service = presealed.get("service")
     else:
         result = dict(prior) if isinstance(prior, dict) else {"status": "skipped", "reason": "laya_resolver_unavailable"}
+        bundle_reason = str(prepared.get("_laya_bundle_reason") or "")
         bundle_already_failed = (
             prepared.get("_laya_bundle_outcome") in {"bundle_failed", "ok"}
             and (natural_view or bool(prepared.get("_laya_bundle_included_group_decision")))
+            and not (
+                prepared.get("_laya_bundle_outcome") == "bundle_failed"
+                and bundle_reason == "laya_astrbot_provider_error"
+            )
         )
         try:
             if not isinstance(prior, dict) and bundle_already_failed:

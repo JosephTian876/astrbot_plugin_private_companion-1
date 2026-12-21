@@ -655,8 +655,15 @@ async def prepare_turn_intent_bundle(
                 if isinstance(prepared, dict):
                     prepared["_laya_bundle_included_group_decision"] = True
 
-    limit = (service.turn_question_limit(store_values or {}) if isinstance(service, LayaDecisionService)
-             else getattr(service or client, "max_questions", None))
+    supports_chunking = bool(
+        (isinstance(service, LayaDecisionService) and getattr(service.client_factory, "supports_question_chunking", False))
+        or getattr(client, "supports_question_chunking", False)
+    )
+    limit = (
+        None if supports_chunking
+        else (service.turn_question_limit(store_values or {}) if isinstance(service, LayaDecisionService)
+              else getattr(service or client, "max_questions", None))
+    )
     if type(limit) is not int or limit <= 0:
         limit = None
     selected = fit_turn_questions(questions, limit, recent_sticker=recent_sticker)
