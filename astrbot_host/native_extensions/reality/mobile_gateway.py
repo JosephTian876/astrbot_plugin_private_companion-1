@@ -3201,6 +3201,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
         if wants_deliver_to_chat:
             record = getattr(api, 'record_mobile_input', None)
+            touch_fallback = getattr(api, 'record_reality_touch_output', None)
             status = 'failed'
             if callable(record):
                 try:
@@ -3215,6 +3216,16 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 except Exception as exc:
                     status = 'unknown'
                     logger.warning('[RealityCompanion] 手机分享写入状态未确认 (%s)', type(exc).__name__)
+            elif callable(touch_fallback):
+                try:
+                    result = touch_fallback(user_id, summary_text, source='mobile_moment', delivered_at=received_at)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if isinstance(result, dict) and (result.get('recorded') is True or result.get('ok') is True):
+                        status = 'delivered'
+                except Exception as exc:
+                    status = 'unknown'
+                    logger.warning('[RealityCompanion] 手机此刻动态回写对话失败 (%s)', type(exc).__name__)
             data.update(delivery_status=status, delivered_to_chat=status == 'delivered')
         if idempotency_key:
             await asyncio.to_thread(self._mobile_receipts.complete, owner, operation, data)

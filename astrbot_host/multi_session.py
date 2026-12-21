@@ -1991,11 +1991,12 @@ class MultiHostSession:
                     # the high-intensity closeout cooldown must not swallow them.
                     addressed = facts["mentioned"] or facts["native_wakeup"] or reason in group_high_intensity.BYPASS_REASONS
                     if reason and not addressed:
-                        from companion_v2.conversation.busy_gate import defer_group_interjection
-                        if await asyncio.to_thread(defer_group_interjection, self.runtime, context,
-                                                  now=self.now(), text=captured.text,
-                                                  turn_intent_bundle=existing_event_bundle):
-                            return Outcome.success({"admitted": False, "reason": "schedule_do_not_disturb"})
+                        if getattr(self.runtime, "configuration_store", None) is not None:
+                            from companion_v2.conversation.busy_gate import defer_group_interjection
+                            if await asyncio.to_thread(defer_group_interjection, self.runtime, context,
+                                                      now=self.now(), text=captured.text,
+                                                      turn_intent_bundle=existing_event_bundle):
+                                return Outcome.success({"admitted": False, "reason": "schedule_do_not_disturb"})
                         air_decision = participation.evaluate_air_guard(
                             context,
                             captured.instruction,

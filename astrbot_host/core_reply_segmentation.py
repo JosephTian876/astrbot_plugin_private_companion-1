@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping
 import copy
 from contextlib import asynccontextmanager
@@ -1078,22 +1079,79 @@ def prepare_core_reply_streaming_boundary(event):
     )
 
 
+def _group_under_concurrent_pressure(event):
+    from .core_reply_tracking import CORE_REPLY_TRACKING_EXTRA
+    tracking = event.get_extra(CORE_REPLY_TRACKING_EXTRA)
+    if not isinstance(tracking, dict):
+        return False
+    admission = tracking.get("admission")
+    checker = getattr(admission, "has_concurrent_or_newer_core_turn", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker(tracking.get("context"), tracking.get("event_id")))
+    except Exception:
+        return False
+
+
+class _GroupPartTimeline:
+    """Per-group cross-turn send serialization timeline."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+
+    async def wait_gap(self, gap: float) -> None:
+        if gap > 0:
+            await asyncio.sleep(gap)
+
+
+_GROUP_PART_TIMELINES: OrderedDict[tuple[int, str], _GroupPartTimeline] = OrderedDict()
+_MAX_GROUP_PART_TIMELINES = 256
+
+
+def _group_part_timeline(event) -> _GroupPartTimeline | None:
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+    if not umo:
+        return None
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    key = (loop_id, umo)
+    timeline = _GROUP_PART_TIMELINES.get(key)
+    if timeline is not None:
+        _GROUP_PART_TIMELINES.move_to_end(key)
+        return timeline
+    timeline = _GroupPartTimeline()
+    _GROUP_PART_TIMELINES[key] = timeline
+    while len(_GROUP_PART_TIMELINES) > _MAX_GROUP_PART_TIMELINES:
+        _GROUP_PART_TIMELINES.popitem(last=False)
+    return timeline
+
+
 @asynccontextmanager
-async def _part_pacing(core, state, part):
+async def _part_pacing(event, core, state, part):
     text = sent_core_text(part)
     if not state["sent"]:
         yield
         return
-    gap = part_gap_seconds(state["settings"], text, (core["prepared"].get("event_id"), state["sent"]))
+    gap = (
+        0.0
+        if _group_under_concurrent_pressure(event)
+        else part_gap_seconds(state["settings"], text, (core["prepared"].get("event_id"), state["sent"]))
+    )
     if core["prepared"].get("channel") == "group":
         receipt = core.get("_voice_text_receipt")
-        if receipt is not None and text.strip():
-            async with receipt.timeline.lock:
+        timeline = getattr(receipt, "timeline", None) if receipt is not None else None
+        if timeline is None:
+            timeline = _group_part_timeline(event)
+        if timeline is not None and text.strip():
+            async with timeline.lock:
                 if gap:
-                    await receipt.timeline.wait_gap(gap)
+                    await timeline.wait_gap(gap)
                 yield
             return
-    elif gap:
+    if gap:
         signal = core.get("_private_input_signal")
         if signal is None:
             await asyncio.sleep(gap)
@@ -1115,7 +1173,7 @@ async def _send_part(event, state, part, args=(), kwargs=None):
         return None
     try:
         from .core_reply import _message_has_media
-        async with _part_pacing(core, state, part):
+        async with _part_pacing(event, core, state, part):
             if private_reply_interrupted(core, has_media=_message_has_media(part)):
                 state["stopped"] = True
                 return None
