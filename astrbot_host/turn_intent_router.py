@@ -553,7 +553,9 @@ async def prepare_turn_intent_bundle(
             )
 
         if callable(read_snapshot):
-            with read_snapshot():
+            from companion_v2.sources.dependencies import validation_batch
+
+            with read_snapshot(), validation_batch(runtime, now):
                 return _collect()
         return _collect()
 

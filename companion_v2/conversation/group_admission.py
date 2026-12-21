@@ -682,37 +682,32 @@ class GroupReplyAdmission:
             if not str(copy.get("text") or "").strip() and copy.get("event_id"):
                 missing_event_ids.append(str(copy["event_id"]))
             enriched.append(copy)
-        if missing_event_ids and hasattr(self.runtime, "read_all"):
-            try:
-                placeholders = ",".join("?" for _ in missing_event_ids)
-                rows = self.runtime.read_all(
-                    f"""SELECT o.event_id, s.payload
-                        FROM conversation_native_observations o
-                        JOIN sources s
-                          ON s.source_id = json_extract(o.source_json, '$.source_id')
-                         AND s.lineage_id = json_extract(o.source_json, '$.version.lineage_id')
-                         AND s.source_revision = json_extract(o.source_json, '$.version.revision')
-                        WHERE o.role_binding_key = ?
-                          AND o.kind = 'assistant'
-                          AND o.delivery_state = 'send_returned'
-                          AND o.event_id IN ({placeholders})
-                        ORDER BY o.observed_at ASC""",
-                    (encode(context.role_binding), *missing_event_ids),
-                )
-                by_event = {}
-                for row in rows or ():
-                    eid = str(row["event_id"] or "")
-                    payload_text = clean_group_text(str(row["payload"] or ""))
-                    if eid and payload_text:
-                        prev = by_event.get(eid, "")
-                        by_event[eid] = (f"{prev} {payload_text}".strip() if prev else payload_text)[:160]
-                for item in enriched:
-                    if not str(item.get("text") or "").strip():
-                        hydrated = by_event.get(str(item.get("event_id") or ""))
-                        if hydrated:
-                            item["text"] = hydrated
-            except Exception:
-                pass
+        if missing_event_ids:
+            from .native_history import group_body, group_rows, prefetch_references
+            from companion_v2.sources.dependencies import validation_batch
+            by_event = {}
+            missing = set(missing_event_ids)
+            candidates = group_rows(self.runtime, context, kind="assistant", end=stamp(at), limit=64)
+            with validation_batch(self.runtime, at):
+                matched_obs_ids = [
+                    row["observation_id"] for row in candidates
+                    if row["event_id"] in missing and row["observation_id"]
+                ]
+                if matched_obs_ids:
+                    prefetch_references(self.runtime, matched_obs_ids, context, at)
+                for row in reversed(candidates):
+                    eid = row["event_id"]
+                    if eid not in missing:
+                        continue
+                    try:
+                        payload = group_body(self.messages, row, context, at)
+                    except (TaskError, ValueError, TypeError, KeyError):
+                        continue
+                    text = clean_group_text(payload["text"])
+                    by_event[eid] = (by_event.get(eid, "") + " " + text).strip()[:160]
+            for item in enriched:
+                if not str(item.get("text") or "").strip():
+                    item["text"] = by_event.get(str(item.get("event_id") or ""), "")
         return tuple(item for item in enriched if str(item.get("text") or "").strip())
 
     def close_wait(self, context, event_id, *, wake_at, at):
