@@ -561,7 +561,8 @@ class ReactionStalenessBudgetTests(unittest.IsolatedAsyncioTestCase):
             store=NS(settings=lambda: {"reactions_delivery_mode": "separate_after", "timeout_seconds": 5.0}),
         )
 
-        # Case 1: Elapsed > 12s after main text sent -> cancelled immediately without sending!
+        # Case 1: Elapsed > 18s after main text sent -> cancelled immediately without sending!
+        self.assertEqual(DEFAULT_DEFERRED_REACTION_STALENESS_SECONDS, 18.0)
         now = [500.0]
         ev1 = _group_event(umo=umo, sender_id="u1", message_id="r-1", text="测试发言一")
         ev1.set_extra(

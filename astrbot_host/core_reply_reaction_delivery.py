@@ -29,7 +29,7 @@ from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 
 logger = logging.getLogger(__name__)
 REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS = 5.0
-DEFAULT_DEFERRED_REACTION_STALENESS_SECONDS = 12.0
+DEFAULT_DEFERRED_REACTION_STALENESS_SECONDS = 18.0
 _GROUP_TURN_EPOCH_MAX_KEYS = 512
 _GROUP_TURN_EPOCHS: OrderedDict[str, tuple[int, str]] = OrderedDict()
 _GROUP_TURN_EPOCH_SEQ = 0
@@ -825,7 +825,7 @@ async def prepare_deferred_core_reaction_image(
     """Take the prepared image once the primary output has returned.
 
     Cancels stale delayed stickers once elapsed time exceeds the staleness
-    budget (default 12s after main text send) or when a newer group turn has
+    budget (default 18s after main text send) or when a newer group turn has
     already started/replied in the same group.
     """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
