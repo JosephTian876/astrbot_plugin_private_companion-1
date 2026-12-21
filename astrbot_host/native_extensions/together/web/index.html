@@ -341,6 +341,10 @@
       </header>
       <label for="videoUrlInput">B 站视频页，或浏览器可播放的媒体地址</label>
       <input id="videoUrlInput" type="url" placeholder="https://www.bilibili.com/video/BV..." />
+      <label class="toggle-row" id="watchAccountOption" hidden>
+        <input id="watchUseAccount" type="checkbox" />
+        <span>本次使用已授权账号</span>
+      </label>
       <footer>
         <button class="text-button" value="cancel" type="submit">取消</button>
         <button class="text-button primary-text" id="confirmVideoUrl" value="default" type="submit">打开</button>

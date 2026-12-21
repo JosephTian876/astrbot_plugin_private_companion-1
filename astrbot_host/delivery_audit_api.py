@@ -12,10 +12,11 @@ import asyncio
 from datetime import datetime
 import json
 import logging
+import re
 from typing import Any
 
 from astrbot.api.web import request
-from companion_v2.execution.models import TaskError
+from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.outcome import Outcome
 
 from .management_identity import current_request_username, require_controller_management_operator
@@ -24,8 +25,8 @@ from .management_identity import current_request_username, require_controller_ma
 logger = logging.getLogger(__name__)
 
 PREFIX = "/astrbot_plugin_private_companion/delivery-audit"
-VALID_STATUSES = frozenset({"all", "sent", "skipped", "failed", "queued", "unknown"})
-VALID_KINDS = frozenset({"all", "inbound", "outbound", "proactive", "background"})
+VALID_STATUSES = frozenset({"all", "sent", "skipped", "failed", "queued", "unknown", "generated"})
+VALID_KINDS = frozenset({"all", "inbound", "outbound", "proactive", "background", "image"})
 MAX_LIMIT = 500
 RECENT_ROWS_PER_SOURCE = 1500
 
@@ -133,6 +134,60 @@ def _scope_kind_from_origin(origin_key: str, request_json: str = "") -> str:
     return "private"
 
 
+def _image_receipts(runtime, query):
+    """Use bounded ledger metadata only. Exact lookups can also reopen older receipts."""
+    from companion_v2.model_gateway.images import IMAGE_FAILURES
+    from companion_v2.model_gateway.response_diagnostics import checked_response_diagnostics
+
+    if not all(_table_exists(runtime, name) for name in
+               ("model_calls", "execution_tasks", "model_call_diagnostics", "model_requests")):
+        return []
+    exact = re.fullmatch(r"image-model-[0-9a-f]{64}", query)
+    selector = "WHERE call_id = ?" if exact else "ORDER BY rowid DESC LIMIT ?"
+    rows = runtime.read_all(f"""
+        WITH recent AS (
+            SELECT call_id, task_id, provider_json, state, started_at, finished_at, latency_ms
+              FROM model_calls {selector}
+        )
+        SELECT c.call_id, c.state, c.started_at, c.finished_at, c.latency_ms, r.created_at,
+               t.origin_key, d.summary_json, CASE WHEN json_valid(t.record_json) THEN
+                 json_extract(t.record_json, '$.spec.context.audience.scope.kind') END AS scope_kind
+          FROM recent c JOIN execution_tasks t USING(task_id)
+          JOIN model_requests r USING(task_id)
+          LEFT JOIN model_call_diagnostics d USING(call_id)
+         WHERE CASE WHEN json_valid(c.provider_json) THEN
+             json_extract(c.provider_json, '$.provider') END = 'image.nai'
+    """, (query if exact else RECENT_ROWS_PER_SOURCE,))
+    records = []
+    for row in rows:
+        identifier = str(row["call_id"])
+        if not re.fullmatch(r"image-model-[0-9a-f]{64}", identifier):
+            continue
+        data = checked_response_diagnostics(row["summary_json"]) or {}
+        code = data.get("error_code")
+        state = row["state"]
+        if state == "generated":
+            status, reason = "generated", "image_result_received"
+        elif state in {"reserved", "dispatched"}:
+            status, reason = "queued", "image_request_pending"
+        else:
+            # Legacy receipts labelled some gateway errors as zero-cost refusals.
+            legacy = state == "not_started" and code in (None, "nai_generation_failed", "nai_generation_unconfirmed")
+            status = "failed" if state == "not_started" and not legacy else "unknown"
+            reason = code if code in IMAGE_FAILURES else "nai_generation_unconfirmed"
+        origin = str(row["origin_key"])
+        records.append({
+            "id": identifier,
+            "timestamp": row["finished_at"] or row["started_at"] or row["created_at"],
+            "scope_kind": row["scope_kind"] if row["scope_kind"] in {"group", "private"} else "unknown",
+            "scope_key": origin if re.fullmatch(r"[a-f0-9]{64}", origin) else digest(origin),
+            "kind": "image", "owner": "image.nai", "raw_state": state, "status": status,
+            "reason_code": reason, "http_status": data.get("status_code"),
+            "latency_ms": round(row["latency_ms"]) if row["latency_ms"] is not None else None,
+        })
+    return records
+
+
 def query_delivery_audit(
     runtime: Any,
     *,
@@ -163,11 +218,13 @@ def query_delivery_audit(
             },
         }
 
-    records: list[dict[str, Any]] = []
+    # Generation and platform delivery have different success criteria.
+    image_only = kind == "image"
+    records = _image_receipts(runtime, (q or "").strip()) if image_only else []
     fetch_cap = RECENT_ROWS_PER_SOURCE
 
     # 1. Native conversation turns (+ optional send timestamp via pre-bounded subquery)
-    if _table_exists(runtime, "conversation_native_turns"):
+    if not image_only and _table_exists(runtime, "conversation_native_turns"):
         has_sends_table = _table_exists(runtime, "conversation_native_sends")
         if has_sends_table:
             rows = runtime.read_all(_BOUNDED_NATIVE_TURNS_JOIN_SQL, (fetch_cap,))
@@ -207,7 +264,7 @@ def query_delivery_audit(
             })
 
     # 2. Background & proactive deliveries
-    if _table_exists(runtime, "background_deliveries"):
+    if not image_only and _table_exists(runtime, "background_deliveries"):
         rows = runtime.read_all(
             """SELECT delivery_id, owner, origin_key, request_json, state,
                       dispatched_at, delivered_at, reason
@@ -240,7 +297,7 @@ def query_delivery_audit(
             })
 
     # 3. Suppressed / skipped inbound attempts
-    if _table_exists(runtime, "inbound_no_replies"):
+    if not image_only and _table_exists(runtime, "inbound_no_replies"):
         rows = runtime.read_all(
             """SELECT event_ref, origin_key, channel, reason_code, observed_at, code
                FROM inbound_no_replies
@@ -309,6 +366,8 @@ def query_delivery_audit(
         filtered.append(item)
 
     counts = {"sent": 0, "skipped": 0, "failed": 0, "queued": 0, "unknown": 0}
+    if image_only:
+        counts["generated"] = 0
     latencies: list[int] = []
     for item in filtered:
         st = item["status"]
@@ -329,6 +388,7 @@ def query_delivery_audit(
     page = filtered[bounded_offset: bounded_offset + bounded_limit]
 
     return {
+        **({"kind": "image"} if image_only else {}),
         "items": page,
         "total": len(filtered),
         "offset": bounded_offset,

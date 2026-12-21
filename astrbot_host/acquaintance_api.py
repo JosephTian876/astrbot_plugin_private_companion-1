@@ -40,6 +40,7 @@ from companion_v2.foundation.refs import OperationRef, VersionRef
 
 from .management_identity import dashboard_operator
 from .display_names import display_names, platform_label
+from .group_remarks import GroupRemarks, ROUTE_FIELDS as GROUP_REMARK_ROUTE_FIELDS
 from .multi_settings import MultiHostSettings
 from .settings import HostControlError
 
@@ -47,6 +48,7 @@ from .settings import HostControlError
 PREFIX = "/astrbot_plugin_private_companion/acquaintance"
 AUTHORIZATION_PATH = PREFIX + "/authorization"
 ADMIN_NAME_PATH = PREFIX + "/admin-name"
+GROUP_REMARK_PATH = PREFIX + "/group-remark"
 IDENTITY_PATH = PREFIX + "/identity"
 SETTINGS_PATH = PREFIX + "/settings"
 OPEN_LOOPS_PATH = PREFIX + "/open-loops"
@@ -496,6 +498,8 @@ class AcquaintanceWebAPI:
                  "Switch one page-managed capability for one person"),
                 (ADMIN_NAME_PATH, self.set_admin_name, ["POST"],
                  "Set a directory person's administrator-assigned display name"),
+                (GROUP_REMARK_PATH, self.set_group_remark, ["POST"],
+                 "Set one group's display remark on a specific account"),
                 (IDENTITY_PATH, self.set_identity, ["POST"], "Set one trusted person's management tier"),
                 (SETTINGS_PATH, self.member_settings, ["GET"], "Read one private member's settings"),
                 (SETTINGS_PATH, self.configure_member, ["POST"], "Save one private member's settings"),
@@ -747,9 +751,9 @@ class AcquaintanceWebAPI:
                                        "member_count": network["member_count"],
                                        "msg_count": sum(member["group_observation"]["message_count"]
                                                          for member in network["members"])})
-                return networks
+                return networks, GroupRemarks(runtime).apply(groups)
 
-            group_networks = await asyncio.to_thread(assemble)
+            group_networks, groups = await asyncio.to_thread(assemble)
             for group in groups:
                 name = stored_names.get((group.get("platform_id"), group.get("account_id"),
                                          str(group.get("group_id") or "")))
@@ -768,6 +772,9 @@ class AcquaintanceWebAPI:
                 # turn the whole directory into a page timeout.
                 logger.warning("[CompanionV2] 相识目录名称补全超时，先返回基础目录")
                 persons, groups = result["persons"], groups
+                for group in groups:
+                    if group.get("remark"):
+                        group["display_name"] = group["remark"]
             await self._resolve_operator(username)
             async with controller._control_lock:
                 if controller._terminated:
@@ -1228,10 +1235,40 @@ class AcquaintanceWebAPI:
             return outcome_response(Outcome.failed("person_nickname_command_invalid",
                                                    "the name command is not valid JSON"))
 
-    async def _command(self, *, expected, optional=()):
+    async def set_group_remark(self):
+        """A dashboard remark belongs to the physical group, across its roles."""
+        from .web_api import outcome_response
+
+        controller = self.controller
+        code = "group_remark_command_invalid"
+        try:
+            username = self._require_username()
+            runtime = controller.runtime
+            settings = controller.settings
+            command = await self._command(
+                expected={*GROUP_REMARK_ROUTE_FIELDS, "remark", "expected_revision"},
+                limit=MAX_AUTHORIZATION_BODY, invalid=code,
+            )
+            async with controller._control_lock:
+                await self._resolve_operator(username)
+                if controller.runtime is not runtime or controller.settings is not settings:
+                    raise TaskError("group_remark_revision_conflict", "the selected profile changed")
+                routes, _ = _directory_routes(self._settings())
+                if not any((route["platform"], route["bot_id"], route["account_id"])
+                           == _group_route_key(command)[:3] for route in routes):
+                    raise TaskError(code, "select a group on a mapped account")
+                result = await asyncio.to_thread(
+                    GroupRemarks(runtime).write, command, command["remark"], command["expected_revision"])
+            return outcome_response(Outcome.success(result))
+        except (TaskError, HostControlError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return outcome_response(Outcome.failed(code, "the group remark is invalid"))
+
+    async def _command(self, *, expected, optional=(), limit=32768, invalid=None):
         raw = await request.body()
-        if len(raw) > 32768 or request.query:
-            raise TaskError("acquaintance_request_invalid", "provide one bounded JSON body")
+        if len(raw) > limit or request.query:
+            raise TaskError(invalid or "acquaintance_request_invalid", "provide one bounded JSON body")
         def unique(pairs):
             result = {}
             for key, value in pairs:
@@ -1241,7 +1278,7 @@ class AcquaintanceWebAPI:
             return result
         command = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
         if type(command) is not dict or not expected <= set(command) or set(command) - expected - set(optional):
-            raise TaskError("private_member_command_invalid", "the member command does not match its contract")
+            raise TaskError(invalid or "private_member_command_invalid", "the command does not match its contract")
         return command
 
     async def set_identity(self):

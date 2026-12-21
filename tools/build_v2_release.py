@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_ID = "astrbot_plugin_private_companion"
-VERSION = "7.6.4"
+VERSION = "7.6.4+local.20261218.1"
 RELEASE_SCHEMA = "companion.v2.release.v2"
 MARKET_MAX_BYTES = 16 * 1024 * 1024
 NATIVE_EXTENSION_FILES = {
@@ -61,6 +61,7 @@ NATIVE_ASSEMBLY_FILES = ("astrbot_host/native_extensions/__init__.py",
                          "astrbot_host/native_extensions/settings.py",
                          "astrbot_host/native_extensions/service.py")
 NATIVE_CAPABILITY_BASELINE = "tools/native_capability_baseline.json"
+NATIVE_IMAGE_GEOMETRY = "companion_v2/references/image_geometry.py"
 NATIVE_HASH_GLOBS = {
     "content": "companion_v2/content",
     "image": "astrbot_host/native_extensions/image_native",
@@ -133,6 +134,7 @@ def digest(payload):
 
 def native_artifact_source_files(root):
     names = {name for group in NATIVE_HASH_FILES.values() for name in group}
+    names.add(NATIVE_IMAGE_GEOMETRY)
     for directory in NATIVE_HASH_GLOBS.values():
         names.update(path.relative_to(root).as_posix()
                      for path in (root / directory).glob("*.py"))
@@ -147,6 +149,11 @@ def native_artifact_hashes(files):
                        if Path(name).parent.as_posix() == directory and name.endswith(".py"))
         if not names:
             raise ValueError("native capability source files missing: " + capability)
+        if capability == "image":
+            if NATIVE_IMAGE_GEOMETRY not in files:
+                raise ValueError("native capability source files missing: " + NATIVE_IMAGE_GEOMETRY)
+            names.append(NATIVE_IMAGE_GEOMETRY)
+            names.sort(key=lambda item: Path(item).name)
         value = hashlib.sha256()
         for name in names:
             value.update(Path(name).name.encode("utf-8") + b"\x00" + files[name] + b"\x00")
@@ -185,11 +192,13 @@ def verify_native_baseline(version, hashes, baseline):
 
 
 def release_version_key(version):
-    """Order the repository's letter hotfixes after their numeric release."""
-    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)([a-z]?)", version)
+    """Keep local builds between a public release and its next upstream hotfix."""
+    match = re.fullmatch(
+        r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)([a-z]?)(?:\+local\.([1-9]\d{7})\.([1-9]\d*))?", version
+    )
     if not match:
-        raise ValueError("native capability baseline requires major.minor.patch with an optional letter revision")
-    return (*map(int, match.groups()[:3]), match.group(4))
+        raise ValueError("expected major.minor.patch, optional hotfix letter and optional +local.YYYYMMDD.N")
+    return (*map(int, match.groups()[:3]), match[4], int(match[5] or 0), int(match[6] or 0))
 
 
 def refresh_native_baseline(root, version):

@@ -36,6 +36,8 @@
     person_nickname_revision_conflict: "成员资料刚刚被更新，正在读回最新版本。",
     person_nickname_operation_conflict: "这次称呼操作键已用于另一项修改，请重新保存。",
     person_nickname_operation_unresolved: "上一次称呼修改尚未完成，请刷新核对后重试。",
+    group_remark_command_invalid: "群聊备注或群聊路由无效，请刷新后重试。",
+    group_remark_revision_conflict: "群聊备注已被修改，正在重新读取。草稿已保留。",
     stranger_target_request_invalid: "这次添加缺少有效账号信息，请刷新页面后重试。",
     stranger_target_unavailable: "收到方不可用：无法核对这个账号的当前配置，记录已保留。",
     stranger_block_request_invalid: "这次屏蔽缺少有效账号信息，请刷新页面后重试。",
@@ -197,8 +199,8 @@
   }
   const groupRouteKey = (group) => JSON.stringify([groupBaseKey(group), personaIdsOf(group).length
     ? ["persona", personaIdsOf(group)] : ["role", group.role_id || ""]]);
-  const groupName = (group) => group.display_name || group.group_name || `群 ${groupKey(group)}`;
-  const groupLabel = (group) => group.display_name || group.group_name
+  const groupName = (group) => group.remark || group.display_name || group.group_name || `群 ${groupKey(group)}`;
+  const groupLabel = (group) => group.remark || group.display_name || group.group_name
     ? `${groupName(group)}（${groupKey(group)}）` : groupName(group);
   const groupRoleLabel = (group) => {
     const values = String(group?.role_name || "").split(/[、,，]/).map(value =>
@@ -335,6 +337,8 @@
       } else {
         previous.configured ||= Boolean(item.configured);
         previous.discovered ||= Boolean(item.discovered);
+        previous.remark ||= item.remark;
+        previous.remark_revision = Math.max(number(previous.remark_revision), number(item.remark_revision));
         previous.display_name ||= item.display_name || item.group_name;
         if (supplied) {
           previous.supplied = true;
@@ -957,6 +961,122 @@
     if (!preserveDetail || !selectedGroup) renderGroupDetail(selectedGroup);
   }
 
+  const groupRemarks = new Map();
+  function reportDirectoryDraft() {
+    const fields = [];
+    if (window.CompanionPrivateMembers?.hasChanges()) fields.push("成员资料与设置");
+    if (groupRemarks.size) fields.push(`群聊备注（${groupRemarks.size} 个群）`);
+    bridge?.reportDraft?.({dirty: fields.length > 0, title: "关系与权限", fields});
+  }
+
+  async function saveGroupRemark(key) {
+    const draft = groupRemarks.get(key);
+    if (!draft || draft.busy) return false;
+    const group = allGroups().find(item => groupBaseKey(item) === key);
+    if (!group || draft.revision !== number(group.remark_revision)) {
+      notice("这个群的备注已更新，请核对已保存内容后再修改。", true);
+      return false;
+    }
+    draft.busy = true;
+    memberChangeSequence++;
+    try {
+      const saved = unwrap(await bridge.apiPost("acquaintance/group-remark", {
+        platform_id: group.platform_id, bot_id: group.bot_id,
+        account_id: group.account_id, group_id: groupKey(group),
+        remark: draft.value, expected_revision: draft.revision,
+      }));
+      if (groupRemarks.get(key) !== draft) return false;
+      if (saved?.remark_revision !== draft.revision + 1) throw new Error("group_remark_revision_conflict");
+      groupRemarks.delete(key);
+      for (const row of data.groups.filter(item => groupBaseKey(item) === key)) {
+        row.remark = saved.remark;
+        row.remark_revision = saved.remark_revision;
+      }
+      notice("群聊备注已保存");
+      return true;
+    } catch (error) {
+      if (groupRemarks.get(key) === draft) notice(localized(error).message, true);
+      return false;
+    } finally {
+      draft.busy = false;
+      reportDirectoryDraft();
+    }
+  }
+
+  function groupRemarkEditor(group) {
+    const form = node("form", undefined, "group-remark-form");
+    const key = groupBaseKey(group);
+    const saved = group.remark || "";
+    const draft = groupRemarks.get(key);
+    const conflict = draft && draft.revision !== number(group.remark_revision);
+    const label = node("label", "群聊备注", "group-remark-label");
+    label.htmlFor = "group-remark-input";
+    const input = node("input");
+    input.id = label.htmlFor;
+    input.type = "text";
+    input.maxLength = 64;
+    input.value = draft?.value ?? saved;
+    input.placeholder = "为这个群添加备注";
+    input.disabled = Boolean(draft?.busy);
+    const save = node("button", "保存备注", "secondary group-access-button");
+    save.type = "submit";
+    save.disabled = !draft || input.disabled || Boolean(conflict);
+    const clear = node("button", "清除备注", "secondary group-access-button");
+    clear.type = "button";
+    clear.hidden = !saved;
+    clear.disabled = input.disabled;
+    const reset = node("button", "使用已保存备注", "secondary group-access-button");
+    reset.type = "button";
+    reset.hidden = !draft;
+    reset.disabled = input.disabled;
+    const update = () => {
+      if (input.disabled) return;
+      if (input.value.trim() === saved) groupRemarks.delete(key);
+      else groupRemarks.set(key, {value: input.value, revision: number(group.remark_revision)});
+      save.disabled = reset.hidden = !groupRemarks.has(key);
+      reportDirectoryDraft();
+    };
+    clear.addEventListener("click", () => { input.value = ""; update(); input.focus(); });
+    reset.addEventListener("click", () => { input.value = saved; update(); input.focus(); });
+    input.addEventListener("input", update);
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (save.disabled) return;
+      input.disabled = save.disabled = clear.disabled = reset.disabled = true;
+      const ok = await saveGroupRemark(key);
+      if (ok || groupRemarks.has(key)) await reloadGroupRemarks();
+      input.disabled = clear.disabled = reset.disabled = false;
+      save.disabled = !groupRemarks.has(key);
+    });
+    form.append(label, input, save, clear, reset);
+    if (conflict) form.append(node("small", `备注已经更新。已保存内容为「${saved || "空"}」，草稿已保留。`));
+    return form;
+  }
+  async function reloadGroupRemarks() {
+    const owner = data;
+    const sequence = ++memberChangeSequence;
+    try {
+      const latest = unwrap(await bridge.apiGet(endpoint, {read_mode: "stored"}));
+      if (sequence !== memberChangeSequence || data !== owner
+          || owner?.installation_id !== latest.installation_id || owner.operator_name !== latest.operator_name) return;
+      const groups = new Map((latest.groups || []).map(group => [groupBaseKey(group), group]));
+      for (const group of owner.groups) {
+        const fresh = groups.get(groupBaseKey(group));
+        if (!fresh || number(fresh.remark_revision) < number(group.remark_revision)) continue;
+        group.remark = fresh.remark;
+        group.remark_revision = fresh.remark_revision;
+        group.display_name = fresh.display_name;
+      }
+    } catch {
+      if (data === owner) notice("群聊目录暂未刷新，请重新读取备注核对。", true);
+    } finally {
+      if (data === owner && sequence === memberChangeSequence) {
+        renderNetworkOverview();
+        renderGraph();
+        renderGroups();
+      }
+    }
+  }
   function renderGroupDetail(group) {
     const panel = $("group-detail");
     panel.replaceChildren();
@@ -978,7 +1098,7 @@
     const detail = node("div", undefined, "group-detail-inner");
     const head = node("header", undefined, "group-detail-head group-detail-hero");
     const title = node("div");
-    title.append(node("span", "GROUP SPACE", "eyebrow"), node("h3", groupName(group)), node("small", `群号 ${id}`),
+    title.append(node("span", "GROUP SPACE", "eyebrow"), node("h3", groupName(group)), node("small", `平台 ID ${id}`),
       node("small", `${groupDetailStatus(group)}${group.role_id ? ` · ${groupRoleLabel(group)}` : ""}`, "detail-subtitle"));
     const routeFacts = node("div", undefined, "group-route-facts");
     routeFacts.append(node("span", group.platform_id || group.platform || "平台待确认"),
@@ -995,7 +1115,9 @@
     metric("互动边", `${edges.length} 条`);
     metric("短时接话", `${number(network?.interaction_count)} 次`);
 
-    detail.append(head, metrics);
+    detail.append(head);
+    if (groupTargetRouteReady(group) && id !== "*") detail.append(groupRemarkEditor(group));
+    detail.append(metrics);
     const access = node("section", undefined, "detail-section group-access-section");
       const accessHead = node("div", undefined, "group-members-head");
       accessHead.append(node("h4", "V2 群聊接入"), badge(group.configured ? "已接入" : "未接入",
@@ -1308,7 +1430,7 @@
       return;
     }
     window.CompanionPrivateMembers.mount(panel, selected, {
-      bridge, peerLabel, accountLabel, groupLabel: id => groupLabel(groupById(id)),
+      bridge, reportDraft: reportDirectoryDraft, peerLabel, accountLabel, groupLabel: id => groupLabel(groupById(id)),
       openGroup: id => navigateToGroup(id),
       onChanged(person, patch, {identity = false} = {}) {
         if (!data) return;
@@ -1345,6 +1467,24 @@
     renderPeople();
     renderDetail();
   }
+  window.CompanionWorkspaceTarget = key => {
+    if (key !== "person.learning.acquaintance_learning_enabled") return undefined;
+    if (!data) return null;
+    const context = bridge?.getContext?.(), route = context?.private_route, owner = context?.selection;
+    const editable = person => route && owner && person.private_target && person.settings_available
+      && person.role_id === owner.role_id && person.bot_id === owner.bot_id
+      && person.platform === route.platform && person.account_id === route.account_id
+      && person.native_account_id === route.native_account_id;
+    const candidates = data.persons.filter(person => (person.display_routes || [person]).some(editable));
+    const member = candidates.length === 1 ? candidates[0] : null;
+    if (!member || (selected !== member && window.CompanionPrivateMembers.hasChanges())) {
+      notice(!member ? "请先选择有编辑权限的具体私聊窗口和角色，再查看此人的熟人卡学习设置。"
+        : "当前成员有未保存的修改，请先核对后再切换。", true);
+      return $("directory-search");
+    }
+    if (selected !== member) select(member, true);
+    return window.CompanionPrivateMembers.revealLearningField(editable);
+  };
   function selectGroup(group) {
     selectedGroupId = groupRouteKey(group);
     renderGroups();
@@ -1427,6 +1567,9 @@
     if (group) navigateToGroup(group.dataset.groupId, group.dataset.groupRoute);
   }
   function applyDirectory(result, {background = false} = {}) {
+    if (!data || data.installation_id !== result.installation_id || data.operator_name !== result.operator_name) {
+      groupRemarks.clear();
+    }
     const persons = mergeDirectoryPeople(Array.isArray(result.persons) ? result.persons : []);
     const privateCount = persons.filter(isPrivateUser).length;
     const groupCount = persons.filter(item => item.group_member).length;
@@ -1980,8 +2123,25 @@
     if (!bridge) { setSyncState("error", "页面桥未连接"); notice(errors.dashboard_identity_required, true); return; }
     try {
       await bridge.ready();
-      bridge.registerDraftHandler?.({save:()=>window.CompanionPrivateMembers.saveDraft(),
-        discard:()=>window.CompanionPrivateMembers.discardDraft()});
+      bridge.registerDraftHandler?.({
+        async save() {
+          const status = await window.CompanionPrivateMembers.saveDraft();
+          if (status !== true) return status;
+          for (const key of [...groupRemarks.keys()]) {
+            if (!await saveGroupRemark(key)) return {error: "群聊备注尚未保存，请回到群聊核对。"};
+          }
+          return true;
+        },
+        discard() {
+          if ([...groupRemarks.values()].some(draft => draft.busy)) return {error: "请等群聊备注保存完成。"};
+          const status = window.CompanionPrivateMembers.discardDraft();
+          if (status !== true) return status;
+          groupRemarks.clear();
+          reportDirectoryDraft();
+          renderGroups();
+          return true;
+        },
+      });
       await load();
     }
     catch (error) { setSyncState("error", "读取未完成"); notice(localized(error).message, true); }

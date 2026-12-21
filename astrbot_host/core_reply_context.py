@@ -170,6 +170,7 @@ class CoreReplyPrompt:
     section_snapshots: tuple[dict, ...] = ()
     daily_pin_date: str = ""
     static_material_rules: dict[str, str] | None = None
+    prev_group_message_was_self: bool = False
     message_alias_map: dict[str, str] | None = None
     message_alias_meta: dict[str, dict] | None = None
 
@@ -743,6 +744,19 @@ class _MaterialSection:
 def _ready(materials):
     return tuple(item for item in materials
                  if item is not None and item.state is ContributionState.READY and item.payload)
+
+
+def _unique_life_materials(materials):
+    """Keep the authorized version of each life source only once."""
+    seen = set()
+    for item in _ready(materials):
+        source = getattr(item, "source", None)
+        key = ((source.scope, source.owner, source.source_id, source.version) if source is not None
+               else (item.contribution_id, item.payload))
+        identity = (item.owner, item.purpose, key)
+        if identity not in seen:
+            seen.add(identity)
+            yield item
 
 
 def _material_section(
@@ -1510,6 +1524,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 emit_live_delta_when_changed=True,
             )
 
+    prev_group_message_was_self = False
     message_alias_map: dict[str, str] = {}
     message_alias_meta: dict[str, dict] = {}
     if context.scope.kind is ScopeKind.PRIVATE:
@@ -1655,7 +1670,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             from companion_v2.conversation.biomimetic_life_recall import slim_foreground_life_payload
             owner = getattr(messages, "life_context", None)
             settings = perception_settings()
-            life_materials = _capture_materials(owner, context, at, runtime=runtime, **life_context_options(settings))
+            life_materials = tuple(_unique_life_materials(
+                _capture_materials(owner, context, at, runtime=runtime, **life_context_options(settings))
+            ))
             dream_mode = settings["life_dream_mode"]
             dream_proj = dream_fragment_projection(native_input.text) if dream_mode == "auto" else None
 
@@ -1682,12 +1699,19 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             candidates = extract_recall_candidates(ready, now=at)
             if not candidates:
                 return ""
-            embed_fn = getattr(getattr(application, "semantics", None), "embed_texts_sync", None)
+            query = str(getattr(native_input, "text", "") or "").strip()
+            semantic = getattr(getattr(application, "tools", None), "semantic", None)
+            peek = getattr(semantic, "peek_life_vectors", None)
+            query_vector, vectors = None, {}
+            if callable(peek):
+                try:
+                    query_vector, vectors = peek(context, query, candidates, query_vector=style_query_vector)
+                except Exception as exc:
+                    logger.debug("[CompanionV2] 生活材料向量缓存不可用 error_type=%s", type(exc).__name__)
             impressions = select_biomimetic_impressions(
-                candidates,
-                current_text=getattr(native_input, "text", ""),
+                candidates, current_text=query,
                 context_key=str(getattr(context, "key", "") or ""),
-                embed_fn=embed_fn if callable(embed_fn) else None,
+                query_vector=query_vector, candidate_vectors=vectors,
             )
             if not impressions:
                 return ""
@@ -1866,6 +1890,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             return names
 
         def group_participation():
+            nonlocal prev_group_message_was_self
             from companion_v2.conversation.native_participation import native_participation_turn
             from companion_v2.conversation.reply_settings import GROUP
             from .core_reply_extra_slimmer import slim_group_participation_payload
@@ -1892,6 +1917,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 bot_messages=recent_bot_messages,
                 timezone_name=tz_name,
             )
+            prev_group_message_was_self = turn.get("prev_group_message_was_self") is True
             if isinstance(turn.get("message_alias_map"), Mapping):
                 message_alias_map.update(turn["message_alias_map"])
             if isinstance(turn.get("message_alias_meta"), Mapping):
@@ -2226,6 +2252,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         daily_pin_date=pin_day,
         static_material_rules={key: prompt_overrides[key] for key in EDITABLE_STATIC_MATERIAL_RULES
                                if key in prompt_overrides},
+        prev_group_message_was_self=prev_group_message_was_self,
         message_alias_map=dict(message_alias_map) if is_group_scope and message_alias_map else None,
         message_alias_meta=dict(message_alias_meta) if is_group_scope and message_alias_meta else None,
     )

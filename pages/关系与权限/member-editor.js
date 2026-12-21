@@ -1949,6 +1949,15 @@
     render();
     if (current.route && matchesSelection(current.route) && !state.loaded) void load(routed);
   }
+  function revealLearningField(matches) {
+    if (!current?.route || !matchesSelection(current.route)) return null;
+    const person = activePerson(), state = stateFor(person);
+    if (!matches(person) || state.loading || !state.loaded) return null;
+    if (!current.card) openCard(state, person);
+    return current.panel.querySelector('[data-search-key="person.learning.acquaintance_learning_enabled"]')
+      || current.panel.querySelector(".member-dialog .member-retry button")
+      || current.panel.querySelector('[data-card-trigger="true"]');
+  }
   function selectPane(name) {
     if (!current || !["access", "relationship", "reply", "contact", "links", "history"].includes(name)) return;
     const state = stateFor(activePerson());
@@ -1963,9 +1972,10 @@
     const state = stateFor(activePerson());
     return Boolean(state.busy || state.pendingSave || state.dirty.size
       || state.nickname !== (current.person.admin_nickname || "")
-      || state.authorization && state.tier !== state.authorization.identity_tier);
+      || state.authorization && state.tier !== (state.authorization.identity_tier || "standard"));
   }
   function reportDraft() {
+    if (current?.services.reportDraft) return current.services.reportDraft();
     current?.services.bridge?.reportDraft?.({dirty:hasChanges(),
       title:current ? `${personaLabel(activePerson())} · ${nameOf(activePerson())}` : "成员资料",
       fields:["成员资料与设置"]});
@@ -2032,5 +2042,5 @@
     });
     return leavePromise;
   }
-  window.CompanionPrivateMembers = {mount, refresh, keyOf, selectPane, hasChanges, beforeLeave, saveDraft, discardDraft, reportDraft};
+  window.CompanionPrivateMembers = {mount, refresh, keyOf, selectPane, revealLearningField, hasChanges, beforeLeave, saveDraft, discardDraft, reportDraft};
 })();

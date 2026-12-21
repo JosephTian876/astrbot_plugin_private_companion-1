@@ -30,6 +30,7 @@ window.CompanionPerceptionOverviewPage = (() => {
   const expandedPreviewItems = new Set();
   let tracesDrawerOpen = false, tracesShowAll = false;
   let balanceConfig = null, balanceDraft = null, balanceExpanded = false, balanceConfigLoading = false;
+  let previewBalanceField = "";
   let balanceWorkspace = null, balanceMarkup = "", selectedDestination = "", selectedModelTab = "", selectedItemId = "";
   let balanceStatus = null, balanceStatusLoading = false, balanceStatusRefreshQueued = false, balanceStatusError = "";
   let balanceSaving = false, balanceTesting = false, balanceTestResult = null;
@@ -682,12 +683,15 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (draft.clear_api_key) changes.clear_api_key = true;
     return changes;
   }
-  function balanceConfigMarkup() {
+  function balanceConfigMarkup(preview = "") {
     if (!balanceExpanded) return "";
     if (balanceConfigLoading && !balanceConfig) return '<div id="perception-balance-source" class="perception-balance-config" role="status">正在读取余额数据源…</div>';
     if (!balanceConfig) return `<div id="perception-balance-source" class="perception-balance-config" role="status">
       <p>${esc(balanceError || "余额数据源配置暂不可读。")}</p><button type="button" data-balance-reload ${balanceSaving || balanceTesting ? "disabled" : ""}>重新读取</button></div>`;
-    const draft = balanceDraft || emptyBalanceDraft(balanceConfig);
+    const source = balanceDraft || emptyBalanceDraft(balanceConfig);
+    const draft = preview ? {
+      ...source, advanced_enabled: true, advanced_from_astrbot: preview === "advanced_provider_id",
+    } : source;
     const busy = balanceConfigLoading || balanceSaving || balanceTesting;
     const balanceActionLabel = balanceDraftIsCurrent() ? "重新读取余额" : "测试连接";
     const testable = balanceDraftTestable(draft);
@@ -787,7 +791,60 @@ window.CompanionPerceptionOverviewPage = (() => {
     const savedFocus = balanceFocus(balanceWorkspace.querySelector("[data-balance-form]"));
     balanceWorkspace.innerHTML = markup;
     balanceMarkup = markup;
+    if (previewBalanceField) revealBalanceField(previewBalanceField);
     if (savedFocus) restoreBalanceFocus(savedFocus);
+  }
+  function revealBalanceField(name) {
+    if (![...balanceTextFields, ...balanceCheckFields].includes(name)) return;
+    previewBalanceField = name;
+    if (!balanceWorkspace || !balanceConfig || !balanceExpanded) return;
+    balanceWorkspace.querySelector?.("[data-balance-preview]")?.remove();
+    const selector = `[data-balance-field="${name}"]`;
+    const field = balanceWorkspace.querySelector(selector);
+    if (field && !field.matches?.(":disabled")) return;
+    const draft = balanceDraft || emptyBalanceDraft(balanceConfig);
+    const prerequisite = draft.clear_configuration ? "clear_configuration"
+      : draft.advanced_enabled && !field ? "advanced_from_astrbot" : "advanced_enabled";
+    const action = {
+      clear_configuration: "取消移除数据源",
+      advanced_from_astrbot: name === "advanced_provider_id" ? "勾选从 AstrBot 读取" : "取消从 AstrBot 读取",
+      advanced_enabled: name.startsWith("advanced_") ? "启用高级设置" : "关闭高级设置",
+    }[prerequisite];
+    const destination = balanceWorkspace.querySelector(`[data-balance-field="${prerequisite}"]`);
+    const preview = document.createElement("div");
+    preview.className = "perception-balance-config";
+    preview.dataset.balancePreview = name;
+    const hint = document.createElement("p");
+    hint.className = "perception-balance-note";
+    hint.textContent = `当前仅可预览，请先${action}。`;
+    const focus = document.createElement("button");
+    focus.type = "button";
+    focus.className = "button small";
+    focus.textContent = "查看前提";
+    focus.addEventListener("click", () => destination?.focus());
+    hint.append(focus);
+    preview.append(hint);
+    if (!field) {
+      // Render the editor's own label and input outside the form. A preview can
+      // neither enter the draft nor participate in browser form submission.
+      const sample = document.createElement("template");
+      sample.innerHTML = balanceConfigMarkup(name);
+      const control = sample.content.querySelector(selector);
+      const label = control?.closest("label");
+      if (!label) return;
+      control.removeAttribute("name");
+      control.disabled = true;
+      label.dataset.searchKey = name;
+      label.append(hint);
+      preview.append(label);
+      balanceWorkspace.append(preview);
+    } else {
+      const label = field.closest("label");
+      if (label) {
+        label.dataset.searchKey = name;
+        balanceWorkspace.append(preview);
+      }
+    }
   }
   function syncSelection() {
     for (const button of root?.querySelectorAll?.("[data-board-goto]") || []) {
@@ -2852,10 +2909,11 @@ window.CompanionPerceptionOverviewPage = (() => {
     previewPanel = null; expandedPreviewLists.clear(); expandedPreviewItems.clear(); tracesDrawerOpen = false; tracesShowAll = false; itemPreviewBadge.clear();
     balanceWorkspace = null; balanceMarkup = "";
     balanceConfig = null; balanceDraft = null; balanceExpanded = false; balanceConfigLoading = false;
+    previewBalanceField = "";
     balanceStatus = null; balanceStatusLoading = false; balanceStatusRefreshQueued = false; balanceStatusError = "";
     balanceSaving = false; balanceTesting = false;
     balanceTestResult = null; balanceResultScope = ""; balanceResultConfigToken = ""; balanceResultConfigKey = ""; balanceResultIsDraft = false;
     balanceMessage = ""; balanceError = ""; balanceTestError = "";
   }
-  return {mount, unmount, suspend, resume, hasRenderedOverview, isFresh, invalidateCache, select, preview, refresh:refreshRuntime, upcomingDates};
+  return {mount, unmount, suspend, resume, hasRenderedOverview, isFresh, invalidateCache, select, preview, revealBalanceField, refresh:refreshRuntime, upcomingDates};
 })();

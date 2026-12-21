@@ -168,9 +168,14 @@ def _bundled_module_hash(name: str) -> str:
     raise ValueError(f"unsupported bundled module hash target: {name}")
 
 
+def _component_version(name: str, revision: str) -> str:
+    separator = "." if "+" in PRODUCT_VERSION else "+"
+    return f"{PRODUCT_VERSION}{separator}{name}.{revision}"
+
+
 def _bundled_module_version(name: str) -> str:
     """Derive SemVer build-metadata version so in-release updates keep old descriptors immutable."""
-    return f"{PRODUCT_VERSION}+{name}.{_bundled_module_hash(name)[:12]}"
+    return _component_version(name, _bundled_module_hash(name)[:12])
 
 
 def create_bundled_extension(data_root, name, *, now=None, context=None, controller=None):
@@ -187,14 +192,14 @@ def create_bundled_extension(data_root, name, *, now=None, context=None, control
         # Rebuilt transports can differ within one public release. Keep each
         # catalog descriptor immutable without making a normal rebuild a conflict.
         # Use the same identity for provider requests and persisted declarations.
-        version = PRODUCT_VERSION + "+image." + image_package_hash()
+        version = _component_version(name, image_package_hash())
         api = ImageExtensionAPI(data_root=root, config_path=root / "extensions" / name / "config.json",
                                 version=version, context=context)
         return BundledNativeLease(IMAGE_PACKAGE_ID, api.companion_v2_native(), api=api, factory=factory,
             package_version=version,
             furniture=FurnitureDescriptor(name, IMAGE_EXTENSION_ID, "画面工作室", name))
     if name == "screen":
-        version = PRODUCT_VERSION + "+screen." + screen_package_hash()[:12]
+        version = _component_version(name, screen_package_hash()[:12])
         port = _configure_screen_provider_sqlite(
             NativeScreenProvider(root / "extensions" / name, version=version, now=now)
         )

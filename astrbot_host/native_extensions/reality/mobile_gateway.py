@@ -8,7 +8,7 @@ and scrubs expired or revoked state automatically.
 from __future__ import annotations
 import asyncio
 import base64
-from collections import OrderedDict
+from contextlib import AsyncExitStack
 import contextvars
 import functools
 import hashlib
@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import uuid4
+from ...extension_access import gateway_status_allowed
 from ...extension_bus import (
     CEP_PROTOCOL_VERSION,
     CEP_V1_PROTOCOL_VERSION,
@@ -44,6 +45,10 @@ from .mobile_gateway_auth_v2 import (
     _clean_device_id,
 )
 from .travel_fusion import TravelFusionEngine
+from .mobile_identity import DeviceEvents, identity_matches, same_session, scoped_identity
+from .mobile_lifecycle import finish_before_cancel, request_lifecycle
+from .mobile_receipts import MobileReceipts, RequestConflict, fingerprint, operation_id, scope_id
+from .mobile_travel import accept_event, change_plan
 try:
     from quart import request
 except Exception:
@@ -66,8 +71,6 @@ MOBILE_EXTENSION_MAX_BODY_BYTES = 10 * 1024 * 1024
 MOBILE_EXT_COOKIE_DEFAULT_TTL_SECONDS = 86400
 MOBILE_LOCATION_FRESH_TTL_DEFAULT = 1800
 MOBILE_LOCATION_GRACE_TTL_DEFAULT = 14400
-MOBILE_MOMENT_DEDUP_TTL_SECONDS = 600.0
-MOBILE_MOMENT_DEDUP_MAX_ENTRIES = 256
 _SLOW_TELEMETRY_MEASUREMENT_TYPES = frozenset({
     'resting_heart_rate',
     'resting_hr',
@@ -296,6 +299,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         self._mobile_server_runner: Any | None = None
         self._mobile_server_site: Any | None = None
         self._mobile_server_bound_port = 0
+        self._mobile_lifecycle_lock = asyncio.Lock()
         self._mobile_room_start_lock = asyncio.Lock()
         self._mobile_state_lock = threading.RLock()
         self._mobile_runtime_stopped = False
@@ -314,9 +318,14 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         from .mobile_life_signals_helper import LifeSignalBuffer
         self._mobile_life_signal_buffer = LifeSignalBuffer()
         self._mobile_trip_plans: dict[str, dict[str, Any]] = {}
+        self._mobile_inferred_plans: dict[str, dict[str, Any]] = {}
+        self._mobile_active_owners: dict[str, str] = {}
+        self._mobile_signal_keys: dict[str, set[str]] = {}
+        self._mobile_open_plans: dict[str, tuple[int, str | None]] = {}
         self._mobile_travel: dict[str, dict[str, Any]] = {}
         from .mobile_snapshot_owner import MobileSnapshotOwner
         self._mobile_snapshot_owner = MobileSnapshotOwner(self)
+        self._mobile_receipts = MobileReceipts(getattr(self, 'data_dir', None))
         self._mobile_v2_init()
 
     def _mobile_extension_bus(self) -> Any:
@@ -382,9 +391,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         with self._mobile_state_lock:
             if isinstance(revoked, dict) and sk in revoked:
                 return False
-            return sk in self._mobile_sessions
+            entry = self._mobile_sessions.get(sk)
+            return bool(entry and self._mobile_session_matches_pairing(entry, self._mobile_pairing_scope_hash())
+                        and self._mobile_host_auth_state(entry) == 'authorized')
 
-    def _mobile_has_active_session_for_user(self, user_id: str) -> bool:
+    def _mobile_has_active_session_for_user(self, user_id: str, *, window_id: str = '') -> bool:
         uid = _clean(user_id, 120)
         if not uid:
             return False
@@ -392,8 +403,47 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         with self._mobile_state_lock:
             return any(
                 isinstance(entry, dict) and _clean(entry.get('user_id'), 120) == uid
+                and (not window_id or entry.get('snapshot_context_key') == window_id)
+                and self._mobile_session_matches_pairing(entry, self._mobile_pairing_scope_hash())
+                and self._mobile_host_auth_state(entry) == 'authorized'
                 for entry in self._mobile_sessions.values()
             )
+
+    def _mobile_device_events(self, user_id):
+        bus = self._mobile_extension_bus()
+        if bus is None or not bus.events.has_subscribers('device.context_updated'):
+            return bus
+        host = getattr(self, 'v2_host_api', lambda: None)()
+        publish = getattr(host, 'publish_mobile_device_context', None)
+        if not callable(publish):
+            return bus
+        identity = host.reality_mobile_context(user_id) or {}
+        if not identity.get('role_id'):
+            return bus
+        window = identity.get('context_key')
+        if not window or not self._mobile_has_active_session_for_user(user_id, window_id=window):
+            return None
+        return DeviceEvents(bus, publish, window)
+
+    def _mobile_refresh_window(self, user_id, active):
+        """Remove samples of departed devices and restore only this window's manual plan."""
+        keys = {s.get('pairing_id') or user_id for s in active}
+        previous = self._mobile_signal_keys.get(user_id, set())
+        for key in previous - keys:
+            self._mobile_life_signal_buffer.clear_user(key)
+        self._mobile_signal_keys[user_id] = keys
+        owner = scope_id(self, active[0]) if active else ''
+        if self._mobile_active_owners.get(user_id, '') != owner:
+            self._mobile_life_signals.pop(user_id, None)
+            self._mobile_travel.pop(user_id, None)
+            self._mobile_inferred_plans.pop(user_id, None)
+            self._mobile_trip_plans.pop(user_id, None)
+            getattr(self, '_mobile_home_bases', {}).pop(user_id, None)
+            if owner:
+                saved = self._mobile_receipts.current(owner, 'manual_trip')
+                if saved and saved.get('plan'):
+                    self._mobile_trip_plans[user_id] = saved['plan']
+            self._mobile_active_owners[user_id] = owner
 
     def _mobile_verify_extension_cookie(self, namespace: str, cookie_value: str) -> dict[str, Any] | None:
         if not isinstance(cookie_value, str) or '.' not in cookie_value:
@@ -465,6 +515,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 resolved_uid = uid
             else:
                 resolved_uid = str(user_id)
+            if not auth or not uid or resolved_uid != uid:
+                return ''
             return self._mobile_mint_extension_cookie(
                 namespace,
                 user_id=resolved_uid,
@@ -494,7 +546,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'user_id': uid,
             'device_id': device_id,
             'platform': platform,
-            'headers': dict(headers) if isinstance(headers, dict) else {},
+            'headers': {key: value for key, value in (headers or {}).items()
+                        if key.lower() in ('content-type', 'accept', 'accept-language')},
+            'window_id': auth.get('snapshot_context_key', '') if auth else '',
+            'persona_id': auth.get('snapshot_persona_id', '') if auth else '',
             'cookie_ttl_seconds': MOBILE_EXT_COOKIE_DEFAULT_TTL_SECONDS,
             'is_session_active': _is_session_active,
             'mint_cookie': _mint_cookie,
@@ -570,7 +625,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         bus = self._mobile_extension_bus()
         if bus is None or not bus.gateway_extensions.has_extensions():
             return {}, {}, {}
-        active = bus.gateway_extensions.active_extensions()
+        active = [entry for entry in bus.gateway_extensions.active_extensions()
+                  if gateway_status_allowed(bus.owner, entry)]
         if not active:
             return {}, {}, {}
 
@@ -609,12 +665,23 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         bodies: dict[str, Any] = {}
         caps: dict[str, bool] = {}
         features: dict[str, bool] = {}
+        # A status callback can yield while its mount is revoked or replaced.
+        current = {item.token for item in bus.gateway_extensions.active_extensions()}
         for entry, status in probed:
+            if entry.token not in current or not gateway_status_allowed(bus.owner, entry):
+                continue
+            if entry.namespace == 'map':
+                available = status.get('available') is True
+                bodies['map'] = {**status, 'available': available}
+                caps['map'] = features['map_proxy'] = available
+                continue
             avail = bool(status.get('available'))
             if entry.namespace not in _CORE_STATUS_RESERVED_KEYS:
                 bodies[entry.namespace] = status
-            caps[entry.capabilities_key or entry.namespace] = avail
-            features[entry.feature_key or f'{entry.namespace}_proxy'] = avail
+            if entry.capabilities_key != 'map':
+                caps[entry.capabilities_key or entry.namespace] = avail
+            if entry.feature_key != 'map_proxy':
+                features[entry.feature_key or f'{entry.namespace}_proxy'] = avail
         return bodies, caps, features
 
     def _mobile_enabled(self) -> bool:
@@ -905,7 +972,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         uid = _clean(user_id, 120)
         if not uid:
             return
-        bus = self._mobile_extension_bus()
+        bus = self._mobile_device_events(uid)
         if bus is None or not getattr(getattr(bus, 'events', None), 'has_subscribers', lambda _t: False)('device.context_updated'):
             return
         eff_now = float(now) if now is not None else time.time()
@@ -1035,7 +1102,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.debug('[RealityCompanion] 高德区域增强失败: %s', _clean(exc, 160))
+                logger.debug('[RealityCompanion] 高德区域增强失败: %s', type(exc).__name__)
                 return None
             if isinstance(result, dict):
                 self._store_mobile_amap_cache(key, result)
@@ -1094,7 +1161,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug('[RealityCompanion] 高德区域增强失败: %s', _clean(exc, 160))
+            logger.debug('[RealityCompanion] 高德区域增强失败: %s', type(exc).__name__)
             return False
         if not isinstance(result, dict):
             return False
@@ -1247,7 +1314,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 path = str(parsed.path or '').rstrip('/')
                 return urlunsplit((scheme, netloc, path, '', ''))
             except (TypeError, ValueError):
-                logger.debug('[RealityCompanion] 忽略无效移动端外部地址: source=%s value=%s', source, _clean(raw, 180))
+                logger.debug('[RealityCompanion] 忽略无效移动端外部地址: source=%s', source)
         return ''
 
     def _mobile_request_remote_addr(self) -> str:
@@ -1358,6 +1425,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'pairing_hash': current_hash,
                 'snapshot_subject_ref': _clean(item.get('snapshot_subject_ref'), 160),
                 'snapshot_context_key': _clean(item.get('snapshot_context_key'), 160),
+                'snapshot_persona_id': _clean(item.get('snapshot_persona_id'), 160),
+                'pairing_id': _clean(item.get('pairing_id'), 64),
                 'snapshot_session_ref': session_ref,
             }
             rt_hash = _clean(item.get('refresh_token_hash'), 80)
@@ -1391,6 +1460,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'revoked': False,
                 'snapshot_subject_ref': _clean(rt_item.get('snapshot_subject_ref'), 160),
                 'snapshot_context_key': _clean(rt_item.get('snapshot_context_key'), 160),
+                'snapshot_persona_id': _clean(rt_item.get('snapshot_persona_id'), 160),
+                'pairing_id': _clean(rt_item.get('pairing_id'), 64),
             }
 
         location_grace_ttl = self._mobile_location_grace_ttl()
@@ -1465,7 +1536,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         finally:
             unlink_win_safe(tmp_path, ignore_errors=True)
 
-    def _mobile_save_persisted_state(self, *, explicit_empty: bool = False) -> None:
+    def _mobile_save_persisted_state(self, *, explicit_empty: bool = False) -> bool | None:
         state_path = self._mobile_state_file()
         if state_path is None:
             return
@@ -1480,11 +1551,13 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                         *getattr(self, '_mobile_refresh_tokens', {}).values(),
                     )
                 )
-                if (explicit_empty or had_bound_state) and not disk_protected:
+                if had_bound_state and not disk_protected:
                     self._mobile_sessions.clear()
                     getattr(self, '_mobile_refresh_tokens', {}).clear()
                     self._mobile_locations.clear()
                     getattr(self, '_mobile_pending_locations', {}).clear()
+                    self._mobile_remove_persisted_state(state_path, include_backup=True)
+                elif explicit_empty and not self._mobile_sessions and not disk_protected:
                     self._mobile_remove_persisted_state(state_path, include_backup=True)
                 # A temporarily unavailable pairing token provides no authority to clear disk state.
                 return
@@ -1496,6 +1569,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     return
                 if not explicit_empty and not self._mobile_disk_state_has_mismatched_pairing(state_path, pairing_hash):
                     return
+            committed = False
             try:
                 state_path.parent.mkdir(parents=True, exist_ok=True)
                 revision = getattr(self, '_mobile_persisted_revision', 0) + 1
@@ -1505,12 +1579,14 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 # fails during revocation (for example, due to a Windows file lock).
                 self._mobile_write_state_file(state_path.with_name(f'{state_path.name}.bak'), encoded)
                 self._mobile_persisted_revision = revision
+                committed = True
                 self._mobile_write_state_file(state_path, encoded)
                 if empty:
                     self._mobile_remove_persisted_state(state_path, include_backup=True)
                 self._mobile_state_disk_protected = False
             except OSError as exc:
-                logger.warning('[RealityCompanion] 移动端网关状态写入失败: %s', _clean(exc, 160))
+                logger.warning('[RealityCompanion] 移动端网关状态写入失败 (%s)', type(exc).__name__)
+            return committed
 
     async def _mobile_save_persisted_state_async(self) -> None:
         """Offload mobile gateway state persistence off the asyncio event loop."""
@@ -1569,7 +1645,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 logger.warning(
                     '[RealityCompanion] 移动端网关持久化文件读取/解析失败 path=%s error=%s；保留原盘文件不覆盖',
                     candidate_path.name,
-                    _clean(exc, 120),
+                    type(exc).__name__,
                 )
         if not isinstance(raw, dict):
             with self._mobile_state_lock:
@@ -1648,6 +1724,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     'pairing_hash': expected_hash,
                     'snapshot_subject_ref': _clean(entry.get('snapshot_subject_ref'), 160),
                     'snapshot_context_key': _clean(entry.get('snapshot_context_key'), 160),
+                    'snapshot_persona_id': _clean(entry.get('snapshot_persona_id'), 160),
+                    'pairing_id': _clean(entry.get('pairing_id'), 64),
                     'snapshot_session_ref': _clean(entry.get('snapshot_session_ref'), 120),
                 }
                 rt_hash = _clean(entry.get('refresh_token_hash'), 80)
@@ -1701,6 +1779,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     'revoked': False,
                     'snapshot_subject_ref': _clean(rt_entry.get('snapshot_subject_ref'), 160),
                     'snapshot_context_key': _clean(rt_entry.get('snapshot_context_key'), 160),
+                    'snapshot_persona_id': _clean(rt_entry.get('snapshot_persona_id'), 160),
+                    'pairing_id': _clean(rt_entry.get('pairing_id'), 64),
                 }
                 if rt_obj['snapshot_subject_ref']:
                     rt_auth = self._mobile_host_auth_state(rt_obj)
@@ -1853,7 +1933,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return None
         if allow_pairing:
             configured = self._mobile_pairing_token()
-            if configured and hmac.compare_digest(token, configured):
+            if configured and hmac.compare_digest(token.encode(), configured.encode()):
                 return {'user_id': self._mobile_allowed_user_id(), 'pairing': True}
         self._mobile_reconcile_pending_state()
         self._mobile_cleanup_sessions()
@@ -1932,7 +2012,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 self._mobile_pair_attempts[key] = attempts
             return limited
 
-    def _mobile_store_session(self, token: str, session: dict[str, Any]) -> None:
+    def _mobile_store_session(self, token: str, session: dict[str, Any], *, persist=True) -> None:
         user_id = _clean(session.get('user_id'), 120)
         pairing_hash = self._mobile_pairing_scope_hash()
         with self._mobile_state_lock:
@@ -1944,7 +2024,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 session['pairing_hash'] = pairing_hash
             self._mobile_sessions[self._mobile_token_key(token)] = session
             self._mobile_snapshot_owner.session_changed(user_id, session)
-        self._mobile_save_persisted_state()
+        if persist:
+            self._mobile_save_persisted_state()
 
     @staticmethod
     def _mobile_json_error(message: str, status: int=400) -> tuple[dict[str, Any], int]:
@@ -2087,7 +2168,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             snapshot['activity_note'] = activity_note
         return snapshot
 
-    def _mobile_life_signals_snapshot(self, user_id: str, *, active_trip_active: bool = False) -> dict[str, Any]:
+    def _mobile_life_signals_snapshot(self, user_id: str, *, active_trip_active: bool = False,
+                                      device_key: str = '') -> dict[str, Any]:
         normalized = _clean(user_id, 120)
         if not normalized or self._mobile_runtime_stopped or not self._mobile_enabled():
             return {'available': False, 'reason': 'mobile_gateway_disabled'}
@@ -2095,8 +2177,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if buf is None:
             return {'available': False, 'cards': [], 'system_context': None, 'driving_quiet_shield': False, 'ephemeral_line': ''}
         from .mobile_life_signals_helper import MAX_EPHEMERAL_TOKENS, render_ephemeral_life_signals_line
-        cards = buf.active_cards(normalized)
-        sys_ctx = buf.system_context(normalized)
+        owners = (device_key,) if device_key else self._mobile_signal_owners(normalized)
+        cards = [card for owner in owners for card in buf.active_cards(owner)]
+        contexts = [data for owner in owners if (data := buf.system_context(owner))]
+        sys_ctx = max(contexts, key=lambda item: item['captured_at'], default=None)
+        if sys_ctx and any(c['driving_quiet_shield'] for c in contexts):
+            sys_ctx['driving_quiet_shield'] = True
         line = render_ephemeral_life_signals_line(
             cards,
             sys_ctx,
@@ -2111,23 +2197,38 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'ephemeral_line': line,
         }
 
+    def _mobile_signal_owners(self, user_id):
+        with self._mobile_state_lock:
+            return tuple(self._mobile_signal_keys.get(user_id, (user_id,)))
+
     def is_driving_quiet_active(self, user_id: str) -> bool:
         buf = getattr(self, '_mobile_life_signal_buffer', None)
         if buf is None:
             return False
-        return bool(buf.is_driving_quiet_active(_clean(user_id, 120)))
+        return any(buf.is_driving_quiet_active(key) for key in self._mobile_signal_owners(user_id))
 
     def enqueue_car_quiet_notice(self, user_id: str, notice: dict[str, Any]) -> bool:
         buf = getattr(self, '_mobile_life_signal_buffer', None)
         if buf is None or not isinstance(notice, dict):
             return False
-        return bool(buf.enqueue_car_quiet_notice(_clean(user_id, 120), notice))
+        return any(buf.enqueue_car_quiet_notice(key, notice) for key in self._mobile_signal_owners(user_id))
 
     def drain_car_quiet_notices(self, user_id: str) -> list[dict[str, Any]]:
         buf = getattr(self, '_mobile_life_signal_buffer', None)
         if buf is None:
             return []
-        return list(buf.drain_car_quiet_notices(_clean(user_id, 120)))
+        if self.is_driving_quiet_active(user_id):
+            return []
+        return [item for key in self._mobile_signal_owners(user_id) for item in buf.drain_car_quiet_notices(key)]
+
+    def mobile_context_for_window(self, user_id: str, window_id: str, *, precise_location: bool = False):
+        """A shared user identifier alone cannot select another role's recent device data."""
+        if not window_id or not self._mobile_has_active_session_for_user(user_id, window_id=window_id):
+            return None
+        result = self.mobile_context(user_id, precise_location=precise_location)
+        if not self._mobile_has_active_session_for_user(user_id, window_id=window_id):
+            return None
+        return result
 
     def mobile_context(self, user_id: str = "", *, precise_location: bool = False) -> dict[str, Any]:
         """Return mobile facts for the authorized private window."""
@@ -2211,7 +2312,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 logger.info('[RealityCompanion] 手机位置未触发主动联系 reason=%s',
                             _clean(result.get("reason"), 80))
         except Exception as exc:
-            logger.debug('[RealityCompanion] 手机位置主动联动暂时失败: %s', _clean(exc, 160))
+            logger.debug('[RealityCompanion] 手机位置主动联动暂时失败: %s', type(exc).__name__)
 
     def _mobile_location_event(self, user_id: str) -> asyncio.Event:
         event = self._mobile_location_events.get(user_id)
@@ -2281,6 +2382,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 if current is None:
                     break
                 continue
+            if self._mobile_runtime_stopped or not self._mobile_has_active_session_for_user(user_id):
+                break
             notified_seq = seq
             await self._notify_v2_location(user_id)
 
@@ -2478,7 +2581,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if inspect.isawaitable(result):
                 result = await result
         except Exception as exc:
-            logger.debug("[RealityCompanion] 读取移动游戏状态失败: %s", _clean(exc, 160))
+            logger.debug("[RealityCompanion] 读取移动游戏状态失败: %s", type(exc).__name__)
             return {
                 "available": False,
                 "enabled": False,
@@ -2610,7 +2713,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'api_version': MOBILE_API_VERSION,
             'min_supported_api_version': MOBILE_MIN_SUPPORTED_API_VERSION,
             'paired': not bool(auth.get('pairing')),
-            'user_id': user_id,
+            **scoped_identity(self, auth),
             'connections': self._mobile_connection_status(user_id),
             'reality': self._mobile_reality_status(),
             'location': self._mobile_location_snapshot(user_id),
@@ -2637,9 +2740,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 headers=headers,
             )
             if ext_bodies:
-                data.update({key: value for key, value in ext_bodies.items() if key not in data})
+                data.update({key: value for key, value in ext_bodies.items() if key == 'map' or key not in data})
             if ext_caps:
-                capabilities.update(ext_caps)
+                capabilities.update({key: value for key, value in ext_caps.items() if key == 'map' or key not in capabilities})
             if ext_features:
                 data['features'] = ext_features
             bus = self._mobile_extension_bus()
@@ -2649,7 +2752,34 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     'gateway_extensions', 'actions', 'media_resolvers', 'game_providers',
                 )):
                     data['extensions'] = catalog
+        capabilities.update(self._mobile_capabilities())
+        getter = getattr(self, 'v2_host_api', None)
+        probe = getattr(getter(), 'mobile_memory_summary_state', None) if callable(getter) else None
+        state = probe() if callable(probe) else 'unsupported'
+        capabilities['memory_summary'] = state == 'ready'
+        data['memory_summary_state'] = state
         return {'ok': True, 'data': data}
+
+    async def mobile_memory_summary(self):
+        """The paired mobile endpoint returns only current-window counts, never memory text."""
+        auth = self._mobile_authorize()
+        if not auth:
+            return self._mobile_json_error_v2('请先配对手机', 401, code='unauthorized')
+        token = self._mobile_token_from_request()
+        reader = getattr(self.v2_host_api(), 'mobile_memory_summary', None)
+        result = await reader(token) if callable(reader) else {'state': 'unsupported'}
+        if not same_session(auth, self._mobile_authorize(token=token)):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        state = result.get('state') if isinstance(result, dict) else None
+        if state == 'ready':
+            return {'ok': True, 'data': result}, 200
+        if state == 'unsupported':
+            return self._mobile_json_error_v2('当前版本暂不支持记忆摘要', 501, code='summary_contract_unavailable')
+        if state == 'denied':
+            return self._mobile_json_error_v2('当前窗口没有读取权限', 403, code='memory_read_denied')
+        if state == 'missing':
+            return self._mobile_json_error_v2('记忆插件未连接', 503, code='memory_plugin_missing')
+        return self._mobile_json_error_v2('暂时无法读取记忆摘要', 503, code='summary_read_failed')
 
     @staticmethod
     def _mobile_together_blocker(status: dict[str, Any]) -> str:
@@ -2688,6 +2818,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         }
         data: dict[str, Any] = {
             'service': 'reality_companion_mobile',
+            'gateway_id': self._mobile_gateway_id,
             'api_version': MOBILE_API_VERSION,
             'min_supported_api_version': MOBILE_MIN_SUPPORTED_API_VERSION,
             'pairing_required': True,
@@ -2707,6 +2838,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if ext_features:
             features.update(ext_features)
         data['features'] = features
+        capabilities.update(self._mobile_capabilities())
         return ({'ok': True, 'data': data}, 200)
 
     def _mobile_health_store(self) -> Any:
@@ -2722,13 +2854,14 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         return store
 
     def _mobile_health_daily_records(self, user_id: str) -> list[dict[str, Any]]:
-        if not user_id:
+        owner = self._mobile_active_owners.get(user_id)
+        if not owner:
             return []
         store = self._mobile_health_store()
         if store is None:
             return []
         try:
-            return store.list_recent(user_id, limit=14)
+            return store.list_recent(owner, limit=14)
         except Exception:
             return []
 
@@ -2748,7 +2881,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         user_id = _clean(auth.get('user_id'), 120)
         if not user_id:
             return self._mobile_json_error('未授权的移动端请求', 401)
+        token = self._mobile_token_from_request()
         payload = await self._mobile_request_payload()
+        if not identity_matches(self, auth, payload):
+            return self._mobile_json_error_v2('健康摘要与当前私聊不符', 409, code='target_changed')
         now_dt = datetime.now(timezone.utc)
         try:
             validated = validate_health_snapshot_request(payload, now=now_dt)
@@ -2757,18 +2893,24 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         store = self._mobile_health_store()
         if store is None:
             return self._mobile_json_error('健康快照存储不可用', 503)
+        def write():
+            with self._mobile_state_lock:
+                if not self._mobile_request_current(auth, token):
+                    return None
+                return store.upsert_batch(user_id=scope_id(self, auth), validated=validated, now=now_dt)
+
         try:
-            receipt = await asyncio.to_thread(
-                store.upsert_batch,
-                user_id=user_id,
-                validated=validated,
-                now=now_dt,
-            )
+            receipt = await asyncio.to_thread(write)
+        except HealthSnapshotError as exc:
+            return self._mobile_json_error_v2(exc.message, exc.status, code='health_snapshot_conflict')
         except Exception as exc:
             logger.warning('[RealityCompanion] 健康快照存储失败: %s', type(exc).__name__)
             return self._mobile_json_error('服务端处理失败', 500)
-        bus = self._mobile_extension_bus()
-        if bus is not None and receipt.get('accepted') and bus.events.has_subscribers('device.context_updated'):
+        if not receipt or not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        bus = self._mobile_device_events(user_id)
+        if (bus is not None and receipt.get('accepted') and not receipt.get('deduplicated')
+                and bus.events.has_subscribers('device.context_updated')):
             bus.emit_event_nowait(
                 'device.context_updated',
                 {
@@ -2882,60 +3024,101 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 except OSError:
                     pass
 
-    def _mobile_moment_dedup_lookup(self, user_id: str, idempotency_key: str, *, now: float) -> dict[str, Any] | None:
-        if not user_id or not idempotency_key:
-            return None
-        with self._mobile_state_lock:
-            cache = getattr(self, '_mobile_moment_dedup', None)
-            if not isinstance(cache, OrderedDict):
-                return None
-            expired_keys = [
-                key for key, (ts, _data) in cache.items()
-                if now - ts > MOBILE_MOMENT_DEDUP_TTL_SECONDS
-            ]
-            for key in expired_keys:
-                cache.pop(key, None)
-            entry = cache.get((user_id, idempotency_key))
-            if entry is None:
-                return None
-            cache.move_to_end((user_id, idempotency_key))
-            return dict(entry[1])
+    def _mobile_request_current(self, auth, token):
+        return same_session(auth, self._mobile_authorize(token=token))
 
-    def _mobile_moment_dedup_store(self, user_id: str, idempotency_key: str, data: dict[str, Any], *, now: float) -> None:
-        if not user_id or not idempotency_key:
-            return
-        with self._mobile_state_lock:
-            cache = getattr(self, '_mobile_moment_dedup', None)
-            if not isinstance(cache, OrderedDict):
-                cache = OrderedDict()
-                self._mobile_moment_dedup = cache
-            cache[(user_id, idempotency_key)] = (now, dict(data))
-            cache.move_to_end((user_id, idempotency_key))
-            while len(cache) > MOBILE_MOMENT_DEDUP_MAX_ENTRIES:
-                cache.popitem(last=False)
+    async def mobile_moment_receipt(self):
+        token = self._mobile_token_from_request()
+        auth = self._mobile_authorize(token=token)
+        if not auth:
+            return self._mobile_json_error_v2('请先配对手机', 401, code='unauthorized')
+        state = _mobile_request_state.get()
+        payload = state.payload or state.query if state is not None else request.args
+        key = payload.get('idempotency_key')
+        if type(key) is not str or not _MOBILE_EXT_REQUEST_ID_RE.fullmatch(key):
+            return self._mobile_json_error_v2('请提供原分享编号', 400, code='invalid_request_id')
+        receipt = await asyncio.to_thread(
+            self._mobile_receipts.lookup, scope_id(self, auth), operation_id('moment', key))
+        if not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        if receipt is None:
+            return self._mobile_json_error_v2('小屋还没有收到这次分享', 404, code='receipt_not_found')
+        return {'ok': True, 'data': {**receipt, 'idempotency_key': key}}, 200
 
     async def mobile_moment(self) -> tuple[dict[str, Any], int]:
-        """Accept a mobile moment payload, label voice/photo accurately, and fan out to subscribers."""
-        auth = self._mobile_authorize()
+        """Claim each explicit share once, before transcription, history or map side effects."""
+        token = self._mobile_token_from_request()
+        auth = self._mobile_authorize(token=token)
         if not auth:
-            return self._mobile_json_error('未授权的移动端请求', 401)
-        payload = await self._mobile_request_payload()
-        user_id = _clean(auth.get('user_id'), 120)
-        raw_payload = dict(payload) if isinstance(payload, dict) else {}
+            return self._mobile_json_error_v2('请先配对手机', 401, code='unauthorized')
+        raw_payload = await self._mobile_request_payload()
+        if not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        if not identity_matches(self, auth, raw_payload):
+            return self._mobile_json_error_v2('当前私聊与分享目标不同', 409, code='target_changed')
+        user_id = auth['user_id']
         received_at = time.time()
-        idempotency_key = _clean(raw_payload.get('idempotency_key'), 128)
-        if idempotency_key:
-            cached = self._mobile_moment_dedup_lookup(user_id, idempotency_key, now=received_at)
-            if cached is not None:
-                return ({'ok': True, 'data': {**cached, 'deduplicated': True}}, 200)
+        idempotency_key = raw_payload.get('idempotency_key')
+        if idempotency_key is not None and (
+                type(idempotency_key) is not str or not _MOBILE_EXT_REQUEST_ID_RE.fullmatch(idempotency_key)):
+            return self._mobile_json_error_v2('分享编号无效', 400, code='invalid_request_id')
+        if any(type(raw_payload.get(field, False)) is not bool for field in ('deliver_to_chat', 'pin_to_map')):
+            return self._mobile_json_error_v2('请确认本次分享范围', 400, code='invalid_share_scope')
+        wants_deliver_to_chat = raw_payload.get('deliver_to_chat') is True
+        wants_pin = raw_payload.get('pin_to_map', raw_payload.get('pin')) is True
+        moment_id = 'mom_' + uuid4().hex
+        owner = scope_id(self, auth)
+        operation = operation_id('moment', idempotency_key or moment_id)
         media_kind, media_b64, media_mime = self._classify_mobile_moment_media(raw_payload)
-        caption = _clean(raw_payload.get('caption') or raw_payload.get('text'), 1000)
-        transcript = _clean(
-            raw_payload.get('transcript') or raw_payload.get('voice_transcript') or raw_payload.get('speech_text'),
-            600,
-        )
+        caption = raw_payload.get('caption') or raw_payload.get('text') or ''
+        transcript = raw_payload.get('transcript') or raw_payload.get('voice_transcript') or raw_payload.get('speech_text') or ''
+        if (type(caption) is not str or type(transcript) is not str
+                or len(caption) > 16384 or len(transcript) > 16384):
+            return self._mobile_json_error_v2('这份分享超过了可接收的文字长度', 400, code='invalid_share_text')
+        caption = caption.strip()
+        transcript = transcript.strip() if media_kind == 'voice' else ''
+        if not caption and media_kind == 'none' and not raw_payload.get('photo_id'):
+            return self._mobile_json_error_v2('分享内容为空', 400, code='empty_share')
+        window = auth.get('snapshot_context_key', '')
+        api = self.v2_host_api() if callable(getattr(self, 'v2_host_api', None)) else None
+        describe = getattr(api, 'reality_mobile_context', None)
+        identity = (describe(user_id) or {}) if callable(describe) else {}
+        if identity.get('context_key') and identity['context_key'] != window:
+            return self._mobile_json_error_v2('此刻的分享目标已变更', 409, code='target_changed')
+        role = identity.get('role_id') or raw_payload.get('role_id', '')
+        authorized = {
+            'user_id': user_id, 'role_id': role, 'account_id': identity.get('account_id', ''),
+            'window_id': window, 'scope': 'private',
+        }
+        if any(raw_payload.get(k) and raw_payload[k] != v for k, v in authorized.items()):
+            return self._mobile_json_error_v2('分享的身份信息不匹配', 409, code='target_changed')
+        if not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+
+        data = {
+            'moment_id': moment_id, 'kind': _clean(raw_payload.get('kind'), 32).lower()
+            or (media_kind if media_kind != 'none' else 'text'), 'media_kind': media_kind,
+            'received_at': received_at, 'deduplicated': False, 'delivered_to_chat': False,
+            'delivery_status': 'pending' if wants_deliver_to_chat else 'not_requested',
+            'pinned': False, 'pinned_to_map': False, 'pin_id': '', 'map_pin_id': '',
+            'map_pin_reason': 'pending' if wants_pin else 'not_requested',
+        }
+        if idempotency_key:
+            try:
+                existing = await asyncio.to_thread(
+                    self._mobile_receipts.claim, owner, operation, raw_payload, data)
+            except RequestConflict:
+                return self._mobile_json_error_v2('分享内容已变化', 409, code='request_id_conflict')
+            except (TypeError, ValueError):
+                return self._mobile_json_error_v2('分享内容无效', 400, code='invalid_share')
+            if not self._mobile_request_current(auth, token):
+                return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+            if existing is not None:
+                return {'ok': True, 'data': {**existing, 'deduplicated': True, 'idempotency_key': idempotency_key}}, 200
         if media_kind == 'voice' and not transcript and media_b64:
             transcript = await self._mobile_transcribe_moment_audio(media_b64, mime_type=media_mime)
+            if not self._mobile_request_current(auth, token):
+                return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
 
         media_label = '[附带手机语音]' if media_kind == 'voice' else ('[附带手机照片]' if media_kind == 'photo' else '')
         summary_parts: list[str] = []
@@ -2975,86 +3158,72 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if summary_parts
             else f'[手机此刻动态/{kind_tag}]'
         )
-        moment_id = _clean(raw_payload.get('moment_id'), 80) or f'mom_{uuid4().hex[:16]}'
-        wants_deliver_to_chat = raw_payload.get('deliver_to_chat') is True
-
         bus = self._mobile_extension_bus()
-        emitted: dict[str, Any] = {'results': [], 'merged': {}}
+        emitted = {'results': [], 'merged': {}}
         if bus is not None and bus.events.has_subscribers('moment.created'):
-            event_payload: dict[str, Any] = {
-                **raw_payload,
-                'moment_id': moment_id,
-                'user_id': user_id,
-                'media_kind': media_kind,
-                'media_label': media_label,
-                'summary_text': summary_text,
-                'deliver_to_chat': wants_deliver_to_chat,
-                'payload': raw_payload,
-                'created_at': received_at,
-                'received_at': received_at,
+            event = {
+                **authorized, 'moment_id': moment_id, 'media_kind': media_kind,
+                'media_label': media_label, 'summary_text': summary_text,
+                'deliver_to_chat': wants_deliver_to_chat, 'pin_to_map': wants_pin,
+                'created_at': received_at, 'received_at': received_at,
+                'caption': caption, 'text': caption, 'transcript': transcript,
             }
+            if wants_pin and isinstance(loc, dict):
+                event['location'] = {k: loc[k] for k in ('latitude', 'longitude', 'coord_system', 'captured_at', 'label')
+                                     if k in loc}
             if idempotency_key:
-                event_payload['idempotency_key'] = idempotency_key
+                event['idempotency_key'] = idempotency_key
             if duration_sec is not None:
-                event_payload['duration_seconds'] = duration_sec
-            if transcript:
-                event_payload['transcript'] = transcript
-            if caption:
-                event_payload.setdefault('caption', caption)
-                event_payload.setdefault('text', caption)
-            if media_kind == 'voice':
-                if media_b64:
-                    event_payload['audio_base64'] = media_b64
-                # Never misclassify voice audio bytes as an image payload.
-                event_payload.pop('image_base64', None)
+                event['duration_seconds'] = duration_sec
+            if media_kind == 'voice' and media_b64:
+                event['audio_base64'] = media_b64
             elif media_kind == 'photo' and media_b64:
-                event_payload.setdefault('image_base64', media_b64)
-                event_payload.setdefault('media_base64', media_b64)
-            emitted = await bus.emit_event('moment.created', event_payload)
+                event['image_base64'] = event['media_base64'] = media_b64
+            publisher = getattr(api, 'publish_mobile_moment', None)
+            if callable(publisher) and identity.get('role_id'):
+                if wants_pin:
+                    emitted = await publisher(event)
+            else:
+                emitted = await bus.emit_event('moment.created', event)
 
-        delivered_to_chat = False
+        merged = emitted.get('merged') or {}
+        pin_id = _clean(merged.get('pin_id') or merged.get('map_pin_id'), 160)
+        pinned = bool(wants_pin and pin_id and (merged.get('pinned') is True or merged.get('pinned_to_map') is True))
+        data.update(pinned=pinned, pinned_to_map=pinned, pin_id=pin_id if pinned else '',
+                    map_pin_id=pin_id if pinned else '', map_pin_reason=(
+                        'not_requested' if not wants_pin else 'pinned' if pinned else 'pin_unconfirmed'))
+        if idempotency_key:
+            await asyncio.to_thread(self._mobile_receipts.complete, owner, operation, data)
+        if not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
         if wants_deliver_to_chat:
-            try:
-                api = self.v2_host_api() if callable(getattr(self, 'v2_host_api', None)) else None
-                rec_fn = getattr(api, 'record_reality_touch_output', None) if api is not None else None
-                if callable(rec_fn):
-                    rec = rec_fn(user_id, summary_text, source='mobile_moment', delivered_at=received_at)
-                    if inspect.isawaitable(rec):
-                        rec = await rec
-                    if isinstance(rec, dict) and (rec.get('recorded') is True or rec.get('ok') is True):
-                        delivered_to_chat = True
-            except Exception as exc:
-                logger.warning('[RealityCompanion] 手机此刻动态回写对话失败: %s', _clean(exc, 160))
-
-        merged = emitted.get('merged') if isinstance(emitted.get('merged'), dict) else {}
-        results = emitted.get('results') if isinstance(emitted.get('results'), list) else []
-        pinned = bool(merged.get('pinned') or merged.get('pinned_to_map'))
-        pin_id = str(merged.get('pin_id') or merged.get('map_pin_id') or '')
-        final_moment_id = _clean(merged.get('moment_id'), 80) or moment_id
-        moment_kind = _clean(raw_payload.get('kind'), 32).lower() or (media_kind if media_kind != 'none' else 'text')
-        data: dict[str, Any] = {
-            **merged,
-            'moment_id': final_moment_id,
-            'received_at': received_at,
-            'deduplicated': False,
-            'kind': moment_kind,
-            'media_kind': media_kind,
-            'media_label': media_label,
-            'transcript': transcript,
-            'summary_text': summary_text,
-            'delivered_to_chat': bool(delivered_to_chat or merged.get('delivered_to_chat')),
-            'pinned': pinned,
-            'pin_id': pin_id,
-            'pinned_to_map': pinned,
-            'map_pin_id': pin_id,
-            'extension_results': results,
-        }
+            record = getattr(api, 'record_mobile_input', None)
+            status = 'failed'
+            if callable(record):
+                try:
+                    result = record(session_token=token, moment_id=moment_id, window_id=window,
+                                    caption=caption, transcript=transcript, media_kind=media_kind)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if isinstance(result, dict) and result.get('recorded') is True:
+                        status = 'delivered'
+                    elif not isinstance(result, dict) or result.get('recorded') is not False:
+                        status = 'unknown'
+                except Exception as exc:
+                    status = 'unknown'
+                    logger.warning('[RealityCompanion] 手机分享写入状态未确认 (%s)', type(exc).__name__)
+            data.update(delivery_status=status, delivered_to_chat=status == 'delivered')
+        if idempotency_key:
+            await asyncio.to_thread(self._mobile_receipts.complete, owner, operation, data)
+            data['idempotency_key'] = idempotency_key
+        if not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        data.update(media_label=media_label, caption=caption, transcript=transcript, summary_text=summary_text,
+                    extension_results=emitted.get('results', []))
         if duration_sec is not None:
             data['duration_seconds'] = duration_sec
-        if idempotency_key:
-            data['idempotency_key'] = idempotency_key
-            self._mobile_moment_dedup_store(user_id, idempotency_key, data, now=received_at)
-        return ({'ok': True, 'data': data}, 200)
+        return {'ok': True, 'data': data}, 200
+
     async def mobile_snapshot(self) -> tuple[dict[str, Any], int]:
         if not self._mobile_authorize():
             return self._mobile_json_error('未授权的移动端请求', 401)
@@ -3086,33 +3255,21 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if requested_user and requested_user != configured_user:
             return self._mobile_json_error('请求绑定的用户与网关配置不一致', 403)
         user_id = configured_user
-        context_getter = getattr(self, 'v2_host_api', None)
-        try:
-            api = context_getter() if callable(context_getter) else None
-        except Exception as exc:
-            logger.warning('[RealityCompanion] 获取 V2 移动端绑定上下文失败: %s', _clean(exc, 160))
-            return self._mobile_json_error('暂时无法校验陪伴用户授权', 503)
-        checker = getattr(api, 'reality_mobile_context', None) if api is not None else None
-        if not callable(checker):
-            return self._mobile_json_error('V2 未提供移动端身份校验', 503)
-        try:
-            host_context = checker(user_id)
-        except Exception as exc:
-            logger.warning('[RealityCompanion] 校验 V2 移动端绑定用户失败: %s', _clean(exc, 160))
-            return self._mobile_json_error('暂时无法校验陪伴用户授权', 503)
-        if (not isinstance(host_context, dict)
-                or host_context.get('schema') != 'companion.reality-mobile-context.v1'
-                or host_context.get('user_id') != user_id):
-            return self._mobile_json_error('该用户没有可验证的 V2 私聊身份', 403)
-        now = time.time()
-        req_platform = _clean(payload.get('platform') or payload.get('client_platform'), 24)
-        creds = self._mobile_issue_device_credentials(
-            user_id,
+        host_context, problem = await asyncio.to_thread(self._mobile_verify_v2_pairing_user, user_id)
+        if problem:
+            return problem
+        pairing_hash = self._mobile_pairing_scope_hash()
+        if not pairing_hash or not hmac.compare_digest(token.encode(), self._mobile_pairing_token().encode()):
+            return self._mobile_json_error('配对信息已变更，请重新配对', 401)
+        creds = await asyncio.to_thread(
+            self._mobile_issue_device_credentials, user_id,
             device_name=_clean(payload.get('device_name'), 100),
             device_id=_clean_device_id(payload.get('device_id')),
-            platform=req_platform,
-            now=now,
+            platform=_clean(payload.get('platform') or payload.get('client_platform'), 24),
+            host_context=host_context, expected_hash=pairing_hash,
         )
+        if not creds:
+            return self._mobile_json_error_v2('无法保存配对，请稍后重试', 503, code='mobile_state_unavailable')
         self._mobile_pair_rate_limited(succeeded=True)
         # Return the session immediately; the Android client fetches the full
         # capability status on its next request after pairing succeeds.
@@ -3125,14 +3282,20 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         result['data']['device_id'] = creds['device_id']
         result['data']['platform'] = creds['platform']
         result['data']['api_version'] = MOBILE_API_VERSION
-        logger.info('[RealityCompanion] 移动端已配对: user=%s platform=%s device=%s', user_id, creds['platform'], creds['device_name'])
+        if not self._mobile_authorize(token=creds['session_token']):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        logger.info('[RealityCompanion] 设备配对已完成')
         return (result, 200)
 
     async def mobile_status(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
-        return (await self._mobile_status_response(auth, session_token=self._mobile_token_from_request()), 200)
+        token = self._mobile_token_from_request()
+        status = await self._mobile_status_response(auth, session_token=token)
+        if not same_session(auth, self._mobile_authorize(token=token)):
+            return self._mobile_json_error_v2('当前配对已变更，请重新配对', 401, code='session_replaced')
+        return status, 200
 
     async def _mobile_call_gateway_aware(self, callback: Any, *args: Any) -> Any:
         """Call a cross-plugin API through the gateway when its wrapper permits it."""
@@ -3259,7 +3422,6 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         mode = _clean(payload.get('mode'), 16).lower()
         if mode not in {'call', 'watch', 'work', 'novel'}:
             mode = 'call'
-        user_id = _clean(auth.get('user_id'), 120)
         together = self.native_extension('together')
         session_token = self._mobile_token_from_request()
         v2_status = await self._mobile_v2_together_status(session_token=session_token)
@@ -3315,22 +3477,15 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     request_id=request_id,
                 )
             room = result.get('result', {}).get('room', {})
+            if (native_client and self._mobile_proxy_rooms_enabled()
+                    and not self._bind_mobile_ticket(together, auth, str(room.get('url') or ''))):
+                return self._mobile_json_error_v2('配对或房间已变更，请重新进入', 409, code='room_binding_changed')
             room_url = self._mobile_room_url_via_gateway(str(room.get('url') or ''))
             native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native', 'ios_native', 'ios-native'}
             if mode == 'call' and urlsplit(room_url).scheme.lower() != 'https' and (not (native_client and self._mobile_proxy_rooms_enabled())):
                 return self._mobile_json_error('视频通话需要 HTTPS 安全地址，才能由手机浏览器安全申请摄像头和麦克风', 409)
-            bus = self._mobile_extension_bus()
-            if bus is not None:
-                bus.emit_event_nowait('activity.interaction', {
-                    'schema': 'cep.activity.v1',
-                    'extension': 'together',
-                    'source': 'together',
-                    'kind': 'together_room_created',
-                    'user_id': user_id,
-                    'mode': mode,
-                    'co_present': True,
-                    'active': True,
-                })
+            # Issuing a ticket does not mean the owner joined. The room emits
+            # the start on admission and owns all later revisions.
             return ({'ok': True, 'data': {'url': room_url, 'mode': mode, 'expires_at': room.get('expires_at'),
                 'request_id': request_id, 'execution_path': 'v2_native', 'capability': 'together.room.create',
                 **{key: result.get(key) for key in ('state', 'effect', 'operation_id', 'receipt_ref')}}}, 200)
@@ -3440,6 +3595,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             )
         joined = result.get('result', {}).get('join', {})
         joined = dict(joined)
+        if (native_client and self._mobile_proxy_rooms_enabled() and joined.get('join_url')
+                and not self._bind_mobile_ticket(together, auth, str(joined['join_url']))):
+            return self._mobile_json_error_v2('配对或房间已变更，请重新进入', 409, code='room_binding_changed')
+        if joined.get('room_mode'):
+            joined['mode'] = joined['room_mode']
         joined['join_url'] = self._mobile_room_url_via_gateway(str(joined.get('join_url') or ''))
         return ({'ok': True, 'data': {**joined, 'request_id': request_id}}, 200)
 
@@ -3561,20 +3721,6 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         result.setdefault("switched_game", False)
         result.setdefault("uncertain", False)
 
-        bus = self._mobile_extension_bus()
-        if bus is not None:
-            bus.emit_event_nowait("activity.interaction", {
-                "schema": "cep.activity.v1",
-                "extension": "game",
-                "source": "game",
-                "kind": "game_room_created",
-                "user_id": _clean(auth.get("user_id"), 120),
-                "game_type": result.get("game_type", ""),
-                "engine": result.get("engine", "external_game_companion"),
-                "room_id": result.get("room_id", ""),
-                "co_present": True,
-                "active": True,
-            })
         return ({"ok": True, "data": result}, 200)
 
     async def mobile_rematch_game_room(self, room_id: str = '') -> tuple[dict[str, Any], int]:
@@ -3620,7 +3766,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), status)
                 body['code'] = code
                 return body, status_code
-            logger.exception('[RealityCompanion] 手机游戏再来一局失败: %s', _clean(exc, 180))
+            logger.warning('[RealityCompanion] 手机游戏再来一局失败: %s', type(exc).__name__)
             return self._mobile_json_error('再来一局启动失败', 500)
         if not isinstance(result, dict) or not result.get('url'):
             return self._mobile_json_error('游戏伴侣没有返回新一局链接', 503)
@@ -3645,8 +3791,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         async with self._mobile_room_start_lock:
             try:
                 access = await self._mobile_prepare_together_access(together)
-            except Exception as exc:
-                return self._mobile_json_error(f'共同房间预热失败：{_clean(exc, 180)}', 503)
+            except Exception:
+                return self._mobile_json_error('共同房间暂时无法准备，请稍后再试', 503)
         return ({'ok': True, 'data': {'ready': bool(access.get('tunnel_ready', False)) if isinstance(access, dict) else True}}, 200)
 
     def _mobile_rewrite_room_url(self, room_url: str) -> str:
@@ -3667,6 +3813,31 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
 
     def _mobile_proxy_rooms_enabled(self) -> bool:
         return bool(self._cfg_bool('mobile.proxy_rooms', True))
+
+    def _bind_mobile_ticket(self, together, auth, url):
+        if not same_session(auth, self._mobile_authorize()):
+            return False
+        bind = getattr(together, 'bind_mobile_ticket', None)
+        if not callable(bind):
+            return True  # Older room services use their own one-time tickets.
+        return bind(url, user_id=auth['user_id'], persona_id=auth.get('snapshot_persona_id') or '',
+                    mobile_scope=scope_id(self, auth, device=True))
+
+    def _mobile_room_pairing(self, headers):
+        """Keep both forms of the mobile credential on the gateway side."""
+        bearer = headers.get('Authorization', '')
+        token = headers.get('X-Companion-Mobile-Token', '')
+        if not bearer and not token:
+            return None, ''
+        if bearer:
+            scheme, _, value = bearer.partition(' ')
+            if scheme.lower() != 'bearer' or not value or (token and value != token):
+                raise web.HTTPUnauthorized(text='手机会话无效')
+            token = value
+        auth = self._mobile_authorize(token=token)
+        if not auth:
+            raise web.HTTPUnauthorized(text='请重新连接小屋')
+        return auth, token
 
     def _mobile_room_upstream(self, service: str) -> str:
         if service not in {"together", "game", "ext_game"}:
@@ -3795,9 +3966,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         raw_path_only, raw_query, reject_status = self._validate_mobile_proxy_path(aio_request, service)
         if reject_status:
             logger.warning(
-                '[RealityCompanion] 拒绝非法房间代理路径: service=%s raw_path=%s status=%s',
+                '[RealityCompanion] 拒绝非法房间代理路径: service=%s status=%s',
                 service,
-                _clean(getattr(aio_request, 'raw_path', ''), 120),
                 reject_status,
             )
             return web.Response(status=reject_status, text='非法代理路径', content_type='text/plain')
@@ -3812,7 +3982,22 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if parsed_target.scheme != parsed_upstream.scheme or parsed_target.netloc != parsed_upstream.netloc:
             return web.Response(status=400, text='非法代理路径', content_type='text/plain')
         forward_headers = self._mobile_room_proxy_headers(aio_request, upstream)
-        body = await aio_request.read() if aio_request.can_read_body else None
+        auth, token = None, ''
+        if service == 'together':
+            forward_headers.pop('Authorization', None)
+            forward_headers.pop('Referer', None)
+            auth, token = self._mobile_room_pairing(aio_request.headers)
+            if auth and raw_path_only == '/api/novels/import':
+                forward_headers['X-Together-Scope'] = scope_id(self, auth, device=True)
+        if service == 'together' and raw_path_only == '/api/novels/import' and aio_request.can_read_body:
+            async def stream_novel():
+                async for chunk in aio_request.content.iter_chunked(64 * 1024):
+                    if auth and not self._mobile_request_current(auth, token):
+                        raise web.HTTPForbidden(text='导入期间配对已变更')
+                    yield chunk
+            body = stream_novel()
+        else:
+            body = await aio_request.read() if aio_request.can_read_body else None
         shared_session = self._mobile_proxy_session
         if shared_session is not None and not getattr(shared_session, 'closed', False):
             session = shared_session
@@ -3853,16 +4038,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                                 else isinstance(aio_request, web.Request))
                 if disconnected:
                     logger.debug(
-                        '[RealityCompanion] 房间代理客户端提前断开: service=%s path=%s',
-                        service, _clean(raw_path_only, 120),
+                        '[RealityCompanion] 房间代理客户端提前断开: service=%s', service,
                     )
                     return stream if prepared else web.Response(status=499)
             logger.warning(
-                '[RealityCompanion] 房间代理转发失败: service=%s path=%s prepared=%s error=%s',
-                service,
-                _clean(raw_path_only, 120),
-                prepared,
-                _clean(exc, 160),
+                '[RealityCompanion] 房间代理转发失败: service=%s prepared=%s error=%s',
+                service, prepared, type(exc).__name__,
             )
             if prepared and stream is not None:
                 try:
@@ -4044,9 +4225,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             raise
         except Exception as exc:
             logger.warning(
-                '[RealityCompanion] 网关扩展处理失败 ns=%s subpath=%s error=%s',
+                '[RealityCompanion] 网关扩展处理失败 ns=%s error=%s',
                 entry.namespace,
-                _clean(subpath, 120),
                 type(exc).__name__,
             )
             return self._mobile_aiohttp_response(self._mobile_json_error('网关扩展处理失败', 502))
@@ -4062,15 +4242,15 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         upstream = self._mobile_room_upstream(service)
         if not upstream:
             return web.Response(status=503, text='together 房间服务不可用', content_type='text/plain')
+        auth, token = self._mobile_room_pairing(aio_request.headers) if service == 'together' else (None, '')
         server_ws = web.WebSocketResponse(heartbeat=20.0, autoping=True, max_msg_size=MOBILE_PROXY_MAX_WS_BYTES)
         await server_ws.prepare(aio_request)
         session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=10.0))
         upstream_ws = None
         try:
             headers = {'Origin': upstream}
-            for key, value in aio_request.headers.items():
-                if key.lower().startswith('x-together'):
-                    headers[key] = value
+            if auth:
+                headers['X-Together-Scope'] = scope_id(self, auth, device=True)
             target = f'{upstream}/ws'
             if aio_request.query_string:
                 target = f'{target}?{aio_request.query_string}'
@@ -4078,6 +4258,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
 
             async def pump(source: Any, sink: Any) -> None:
                 async for message in source:
+                    if auth and not self._mobile_request_current(auth, token):
+                        await server_ws.close(code=1008, message=b'session changed')
+                        break
                     if message.type == aiohttp.WSMsgType.TEXT:
                         await sink.send_str(message.data)
                     elif message.type == aiohttp.WSMsgType.BINARY:
@@ -4096,8 +4279,13 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 await asyncio.gather(*tasks, return_exceptions=True)
         except asyncio.CancelledError:
             raise
+        except aiohttp.WSServerHandshakeError as exc:
+            if exc.status in {401, 403, 410}:
+                await server_ws.close(code=1008, message=b'room access denied')
+            else:
+                logger.warning('[RealityCompanion] 房间 WS 握手失败: status=%s', exc.status)
         except Exception as exc:
-            logger.warning('[RealityCompanion] 房间 WS 代理失败: %s', _clean(exc, 160))
+            logger.warning('[RealityCompanion] 房间 WS 代理失败: %s', type(exc).__name__)
         finally:
             for closer in (upstream_ws, session):
                 try:
@@ -4112,13 +4300,21 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         return server_ws
 
     async def mobile_location(self) -> tuple[dict[str, Any], int]:
-        auth = self._mobile_authorize()
+        token = self._mobile_token_from_request()
+        auth = self._mobile_authorize(token=token)
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
         payload = await self._mobile_request_payload()
-        auth = self._mobile_authorize()
-        if not auth:
-            return self._mobile_json_error('未授权的移动端请求', 401)
+        if not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        if not identity_matches(self, auth, payload):
+            return self._mobile_json_error_v2('位置与当前窗口不匹配', 409, code='target_changed')
+        request_id = payload.get('request_id') or ''
+        if request_id and (type(request_id) is not str or not _MOBILE_EXT_REQUEST_ID_RE.fullmatch(request_id)
+                           or 'captured_at' not in payload):
+            return self._mobile_json_error_v2('位置采样编号或时间无效', 400, code='invalid_location_request')
+        if any(isinstance(payload.get(key), bool) for key in ('latitude', 'longitude', 'captured_at')):
+            return self._mobile_json_error('定位参数无效', 400)
         latitude = _number(payload.get('latitude'), 999.0)
         longitude = _number(payload.get('longitude'), 999.0)
         if not (math.isfinite(latitude) and math.isfinite(longitude) and (-90.0 <= latitude <= 90.0) and (-180.0 <= longitude <= 180.0)):
@@ -4129,11 +4325,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             payload.get('coord_system'), provider=payload.get('provider'),
         )
         latitude, longitude = normalize_to_wgs84(latitude, longitude, incoming_coord_system)
-        captured_at = _number(payload.get('captured_at'), time.time())
+        captured_at = _number(payload.get('captured_at', time.time()), float('nan'))
         if captured_at > 10000000000:
             captured_at /= 1000.0
         now = time.time()
-        if not math.isfinite(captured_at) or abs(now - captured_at) > 10 * 60:
+        if not math.isfinite(captured_at):
             return self._mobile_json_error('定位时间过旧，请重新获取位置', 400)
         user_id = _clean(auth.get('user_id'), 120)
         accuracy = _number(payload.get('accuracy_m'), 0.0)
@@ -4178,11 +4374,49 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         report_travel_payload = self._extract_mobile_report_travel_payload(payload)
         if report_travel_payload:
             item['_report_travel_payload'] = report_travel_payload
-        with self._mobile_state_lock:
-            auth = self._mobile_authorize()
-            if not auth:
-                return self._mobile_json_error('未授权的移动端请求', 401)
+        try:
+            response, status = await asyncio.to_thread(
+                self._mobile_commit_location, auth, token, request_id, payload, item)
+        except RequestConflict:
+            return self._mobile_json_error_v2('同次采样内容已变化', 409, code='request_id_conflict')
+        if status != 200 or not self._mobile_request_current(auth, token):
+            return (response, status) if status != 200 else self._mobile_json_error('配对已变更', 401)
+        if not response['data'].get('deduplicated') and self._mobile_locations.get(user_id) is item:
+            self._schedule_v2_location_notification(user_id)
+            self._mobile_emit_location_context(user_id, response['data'], now=now, payload=payload)
+        return response, 200
+
+    def _mobile_commit_location(self, auth, token, request_id, payload, item):
+        user_id = auth['user_id']
+        now, captured_at = item['received_at'], item['captured_at']
+        latitude, longitude = item['latitude'], item['longitude']
+        place = item['place']
+        explicit_home_base = item.get('home_base')
+        ledger = self._mobile_receipts
+        owner = scope_id(self, auth)
+        source = scope_id(self, auth, device=True)
+        operation = operation_id('location', request_id)
+        signature = fingerprint(payload) if request_id else ''
+        with self._mobile_state_lock, ledger.transaction() as db:
+            if not self._mobile_request_current(auth, token):
+                return self._mobile_json_error('配对已变更', 401)
+            state = ledger.read(db, owner, 'last_location', {})
+            if captured_at <= state.get('revoked_at', 0):
+                return self._mobile_json_error_v2('已停止共享此前的位置', 409, code='location_revoked')
+            if request_id:
+                previous_receipt = ledger.find(db, source, operation, signature)
+                if previous_receipt:
+                    return {'ok': True, 'data': {**previous_receipt, 'deduplicated': True}}, 200
+            if abs(now - captured_at) > 600:
+                return self._mobile_json_error_v2('采样时间已失效', 409 if request_id else 400,
+                                                  code='stale_location')
             previous = self._mobile_locations.get(user_id)
+            before = _number((previous or {}).get('captured_at'))
+            if captured_at < max(before, state.get('captured_at', 0)):
+                return self._mobile_json_error_v2('已收到更新的位置', 409, code='stale_location')
+            if previous and round(before * 1000) == round(captured_at * 1000) and 'captured_at' in payload:
+                if (previous.get('latitude'), previous.get('longitude')) != (latitude, longitude):
+                    return self._mobile_json_error_v2('同一时刻已有不同的位置', 409, code='location_sample_conflict')
             if explicit_home_base is not None:
                 self._mobile_set_home_base(user_id, explicit_home_base)
             else:
@@ -4220,16 +4454,24 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             item['_source_session_ref'] = _clean(auth.get('snapshot_session_ref'), 120)
             self._mobile_snapshot_owner.stamp(user_id, 'location', item, session=auth)
             self._mobile_locations[user_id] = item
-        await self._mobile_save_persisted_state_async()
-        self._schedule_v2_location_notification(user_id)
-        snapshot = self._mobile_location_snapshot(user_id)
-        self._mobile_emit_location_context(user_id, snapshot, now=now, payload=payload)
-        return ({'ok': True, 'data': snapshot}, 200)
+            if self._mobile_save_persisted_state() is False:
+                if previous:
+                    self._mobile_locations[user_id] = previous
+                else:
+                    self._mobile_locations.pop(user_id, None)
+                return self._mobile_json_error_v2('位置暂时无法保存', 503, code='mobile_state_unavailable')
+            snapshot = self._mobile_location_snapshot(user_id)
+            snapshot.update(accepted=True, request_id=request_id)
+            ledger.write(db, owner, 'last_location', {**state, 'captured_at': captured_at})
+            if request_id:
+                receipt = {k: snapshot[k] for k in ('accepted', 'available', 'request_id', 'captured_at', 'received_at')}
+                ledger.save(db, source, operation, signature, receipt)
+        return {'ok': True, 'data': snapshot}, 200
 
     def _mobile_emit_location_context(
         self, user_id: str, location: dict[str, Any], *, now: float, payload: dict[str, Any] | None = None,
     ) -> None:
-        bus = self._mobile_extension_bus()
+        bus = self._mobile_device_events(user_id)
         if bus is not None and bus.events.has_subscribers('device.context_updated'):
             merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(user_id, payload)
             TravelFusionEngine(extension_bus=bus).emit_nowait(
@@ -4245,16 +4487,23 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
     def _mobile_persona_read(self, user_id: str) -> dict[str, Any]:
         """Use this phone's alias and its current V2 persona identity."""
         user = self._user(user_id, create=False) or {}
-        alias = _clean(user.get('mobile_bot_name'), 12)
+        try:
+            host = self.v2_host_api()
+            identity = host.reality_mobile_context(user_id) or {}
+        except Exception:
+            return {'bot_name': '', 'source': 'unavailable'}
+        window = identity.get('context_key')
+        names = user.get('mobile_bot_names') or {}
+        alias = _clean(names.get(window) if names else user.get('mobile_bot_name'), 12)
         if alias:
             return {'bot_name': alias, 'source': 'v2_mobile_alias'}
         try:
-            resolved = self.v2_host_api().mobile_target_context(user_id)
+            resolved = host.mobile_target_context(user_id)
             if resolved is None:
                 return {'bot_name': '', 'source': 'unavailable'}
             session, application, context = resolved
             from companion_v2.role_profile.context import ConversationRoleProfileContext
-            profile = ConversationRoleProfileContext(application.runtime).capture(context, self.controller.now())
+            profile = ConversationRoleProfileContext(application.runtime).capture(context, application.tasks.now())
             name = profile['fields'].get('name') if profile else ''
             if not name:
                 personas = getattr(getattr(session, 'bridge', None), 'personas', ())
@@ -4263,7 +4512,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 name = getattr(persona, 'persona_id', '')
             return {'bot_name': _mobile_persona_display_name(name, 12), 'source': 'v2_persona'}
         except Exception:
-            return {'bot_name': '', 'source': 'unavailable'}
+            value = _mobile_persona_display_name(identity.get('persona_id'), 12)
+            return {'bot_name': value, 'source': 'v2_persona' if value else 'unavailable'}
 
     async def mobile_get_persona(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -4277,13 +4527,49 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return self._mobile_json_error('未授权的移动端请求', 401)
         payload = await self._mobile_request_payload()
         name = payload.get('bot_name')
-        if type(name) is not str or not name.strip() or len(name.strip()) > 12 or any(char in name for char in '\r\n\x00'):
+        reset = payload.get('reset_alias') is True
+        if type(payload.get('reset_alias', False)) is not bool or (reset and name != ''):
+            return self._mobile_json_error('恢复角色称呼时请明确确认重置并清空自定义名称', 400)
+        if not reset and (type(name) is not str or not name.strip() or len(name.strip()) > 12
+                          or any(ord(char) < 32 or ord(char) == 127 for char in name)):
             return self._mobile_json_error('称呼应为 1 到 12 个字符', 400)
         user_id = _clean(auth.get('user_id'), 120)
-        user = self._user(user_id, create=True)
-        user['mobile_bot_name'] = name.strip()
-        await asyncio.to_thread(self._save_data_sync)
-        return ({'ok': True, 'bot_name': name.strip(), 'source': 'v2_mobile_alias'}, 200)
+        window = auth.get('snapshot_context_key')
+        token = self._mobile_token_from_request()
+        if not window or not identity_matches(self, auth, payload):
+            return self._mobile_json_error_v2('私聊绑定已变化', 409, code='target_changed')
+
+        def save():
+            with self._mobile_state_lock:
+                if not same_session(auth, self._mobile_authorize(token=token)):
+                    return False
+                user = self._user(user_id, create=True)
+                previous = {k: user[k] for k in ('mobile_bot_name', 'mobile_bot_names') if k in user}
+                names = dict(user.get('mobile_bot_names') or {})
+                user.pop('mobile_bot_name', None)
+                if reset:
+                    names.pop(window, None)
+                else:
+                    names[window] = name.strip()
+                if names:
+                    user['mobile_bot_names'] = names
+                else:
+                    user.pop('mobile_bot_names', None)
+                try:
+                    self._save_data_sync()
+                except OSError:
+                    user.pop('mobile_bot_names', None)
+                    user.update(previous)
+                    raise
+                return True
+
+        try:
+            saved = await asyncio.to_thread(save)
+        except OSError:
+            return self._mobile_json_error_v2('小屋暂时无法保存称呼', 503, code='alias_save_failed')
+        if not saved or not same_session(auth, self._mobile_authorize(token=token)):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        return {'ok': True, **self._mobile_persona_read(user_id)}, 200
 
     async def mobile_device_status(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -4317,7 +4603,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             self._mobile_snapshot_owner.stamp(user_id, 'device', item, session=auth)
             self._mobile_device_status[user_id] = item
         device_snap = self._mobile_device_snapshot(user_id)
-        bus = self._mobile_extension_bus()
+        bus = self._mobile_device_events(user_id)
         if bus is not None and bus.events.has_subscribers('device.context_updated'):
             merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(user_id, payload)
             TravelFusionEngine(extension_bus=bus).emit_nowait(
@@ -4402,7 +4688,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             self._mobile_snapshot_owner.stamp(user_id, 'activity', item, session=auth)
             self._mobile_activity[user_id] = item
         activity_snap = self._mobile_activity_snapshot(user_id)
-        bus = self._mobile_extension_bus()
+        bus = self._mobile_device_events(user_id)
         if bus is not None and bus.events.has_subscribers('device.context_updated'):
             merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(user_id)
             TravelFusionEngine(extension_bus=bus).emit_nowait(
@@ -4592,16 +4878,18 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return self._mobile_json_error('未授权的移动端请求', 401)
         if not self._mobile_telemetry_enabled():
             return self._mobile_json_error('身体数据接收未在配置中启用', 409)
-        normalized = self._normalize_mobile_telemetry_payload(await self._mobile_request_payload())
+        payload = await self._mobile_request_payload()
+        if not identity_matches(self, auth, payload):
+            return self._mobile_json_error_v2('设备摘要与当前私聊不符', 409, code='target_changed')
+        normalized = self._normalize_mobile_telemetry_payload(payload)
         if normalized is None:
             return self._mobile_json_error('没有可用的结构化数据，或数据时间已过期', 400)
         with self._mobile_state_lock:
-            auth = self._mobile_authorize()
-            if not auth:
+            if not same_session(auth, self._mobile_authorize()):
                 return self._mobile_json_error('未授权的移动端请求', 401)
             user_id = _clean(auth.get('user_id'), 120)
             telemetry_snap = self._store_mobile_telemetry(user_id, normalized, session=auth)
-        bus = self._mobile_extension_bus()
+        bus = self._mobile_device_events(user_id)
         if bus is not None and bus.events.has_subscribers('device.context_updated'):
             merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(user_id)
             TravelFusionEngine(extension_bus=bus).emit_nowait(
@@ -4615,7 +4903,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 telemetry=telemetry_snap,
                 now=time.time(),
             )
-        return ({'ok': True, 'data': telemetry_snap}, 200)
+        current = {entry['type'] for entry in telemetry_snap.get('measurements', [])}
+        accepted = bool(current.intersection(normalized.get('measurements', {}))
+                        or normalized.get('events') or normalized.get('activity'))
+        return ({'ok': True, 'data': {**telemetry_snap, 'accepted': accepted}}, 200)
 
     async def mobile_screen_heartbeat(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -4687,7 +4978,16 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         loc_received_at = 0.0
         with self._mobile_state_lock:
             stored_travel = dict(self._mobile_travel.get(uid) or {}) if hasattr(self, '_mobile_travel') else {}
-            stored_plan = dict(self._mobile_trip_plans.get(uid) or {}) if hasattr(self, '_mobile_trip_plans') and isinstance(self._mobile_trip_plans.get(uid), dict) else None
+            if stored_travel.get('source') == 'life_signal' and (
+                    stored_travel.get('_source_key') not in self._mobile_signal_owners(uid)
+                    or (stored_travel.get('expires_at') and stored_travel['expires_at'] <= time.time())):
+                self._mobile_travel.pop(uid, None)
+                self._mobile_inferred_plans.pop(uid, None)
+                stored_travel.clear()
+            stored_plan = dict(self._mobile_trip_plans.get(uid) or self._mobile_inferred_plans.get(uid) or {}) or None
+            if stored_plan:
+                stored_plan.pop('_source_key', None)
+            stored_travel.pop('_source_key', None)
             stored_dev = self._mobile_device_status.get(uid) if isinstance(self._mobile_device_status.get(uid), dict) else {}
             stored_anchor = stored_dev.get('wifi_anchor') if isinstance(stored_dev, dict) else None
             if not explicit_payload:
@@ -4775,9 +5075,14 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         auth = self._mobile_authorize()
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
+        token = self._mobile_token_from_request()
         payload = await self._mobile_request_payload()
+        if not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('设备配对已发生变化', 401, code='session_replaced')
         if not isinstance(payload, dict):
             return self._mobile_json_error('生活感知信号请求体必须是 JSON 对象', 400)
+        if not identity_matches(self, auth, payload):
+            return self._mobile_json_error_v2('信号与当前窗口不匹配', 409, code='target_changed')
         user_id = _clean(auth.get('user_id'), 120)
         now = time.time()
         raw_cards = payload.get('cards')
@@ -4802,12 +5107,35 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         from .mobile_life_signals_helper import (
             LifeSignalBuffer,
             MAX_EPHEMERAL_TOKENS,
+            normalize_detail_tier,
+            normalize_system_context,
             render_ephemeral_life_signals_line,
         )
         if not hasattr(self, '_mobile_life_signal_buffer') or self._mobile_life_signal_buffer is None:
             self._mobile_life_signal_buffer = LifeSignalBuffer()
+        owner = auth.get('pairing_id') or user_id
+        detail_level = normalize_detail_tier(detail_level)
+        if detail_level == 'minimal':
+            wifi_anchor = None
+            system_ctx = {key: system_ctx[key] for key in (
+                'captured_at', 'ttl_seconds', 'driving_quiet_shield', 'car_bluetooth_connected',
+                'dnd_active', 'focus_mode_active', 'next_alarm_hour_bucket',
+            ) if key in system_ctx}
+            for card in incoming_cards:
+                raw_id = card.get('card_key') or card.get('key') or card.get('id')
+                card['card_key'] = fingerprint([owner, raw_id or card.get('kind')])
+            removed_keys = [fingerprint([owner, key]) for key in removed_keys]
+        for key in ('driving_quiet_shield', 'car_bluetooth_connected'):
+            if key in system_ctx and type(system_ctx[key]) is not bool:
+                return self._mobile_json_error_v2('设备状态无效', 400, code='invalid_system_context')
+        if system_ctx:
+            normalized = normalize_system_context(system_ctx, now=now)
+            previous = self._mobile_life_signal_buffer.system_context(owner, now=now)
+            if normalized and ((previous and normalized['captured_at'] < previous['captured_at'])
+                               or (normalized['expires_at'] is not None and normalized['expires_at'] <= now)):
+                return self._mobile_json_error_v2('已有更新的设备状态', 409, code='stale_system_context')
         updated = self._mobile_life_signal_buffer.apply_update(
-            user_id,
+            owner,
             raw_cards=incoming_cards,
             removed_card_keys=removed_keys,
             system_context=system_ctx if system_ctx else None,
@@ -4823,42 +5151,86 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'commute', 'transit', 'travel', 'rail', 'train', 'train_ticket',
             'flight', 'flight_ticket', 'travel_tickets',
         }
+        terminal_stages = {'arrived', 'cancelled', 'canceled', 'completed', 'ended', 'finished'}
+        nav_kinds = {'navigation', 'nav'}
+        ticket_kinds = {'rail', 'train', 'train_ticket', 'flight', 'flight_ticket', 'travel_tickets'}
+        ride_kinds = {'ride', 'ride_hailing', 'ridehail', 'taxi'}
+
+        def _travel_card_sort_key(card: dict[str, Any]) -> tuple[int, int, float, str]:
+            c_kind = _clean(card.get('kind') or card.get('card_type') or card.get('category') or card.get('type'), 40).lower()
+            c_stage = _clean(card.get('stage') or card.get('status') or card.get('phase') or card.get('current_phase'), 32).lower()
+            is_terminal = 1 if c_stage in terminal_stages else 0
+            if c_kind in nav_kinds:
+                priority = 0
+            elif c_kind in ticket_kinds:
+                priority = 1
+            elif c_kind in ride_kinds:
+                priority = 2
+            else:
+                priority = 3
+            ts = _number(card.get('updated_at') or card.get('captured_at'), now)
+            return (is_terminal, priority, -ts, _clean(card.get('card_key') or card.get('key') or card.get('id'), 80))
+
+        travel_order = self._mobile_receipts.current(scope_id(self, auth), 'travel_order') or {}
+        order_at = _number(travel_order.get('at')) if isinstance(travel_order, dict) else 0.0
+        order_terminal = bool(travel_order.get('terminal')) if isinstance(travel_order, dict) else False
+
         derived_travel: dict[str, Any] = {}
+        derived_travel_ts: float = now
         derived_plan: dict[str, Any] | None = None
-        for card in active_cards:
+        ordered_cards = sorted(active_cards, key=_travel_card_sort_key)
+        for card in ordered_cards:
             kind = _clean(card.get('kind') or card.get('card_type') or card.get('category') or card.get('type'), 40).lower()
             stage = _clean(card.get('stage') or card.get('status') or card.get('phase') or card.get('current_phase'), 32).lower()
             eta_min = card.get('eta_minutes')
             dest = _clean(card.get('destination') or card.get('dest_city') or card.get('to_station') or card.get('summary') or card.get('raw_title'), 80)
             src, mode = self._infer_life_signal_source(card)
             prog = card.get('progress_percent') if card.get('progress_percent') is not None else card.get('progress_pct')
-            if kind in travel_kinds or eta_min is not None:
-                derived_travel.update({
-                    'active': True,
-                    'source': 'life_signal',
-                    **({'mode': mode} if mode else {}),
-                    **({'current_phase': stage} if stage and stage != 'active' else {'current_phase': 'en_route'}),
-                    **({'destination': dest} if dest else {}),
-                    **({'eta_minutes': eta_min} if eta_min is not None else {}),
-                    **({'eta_at': card.get('eta_at')} if card.get('eta_at') else {}),
-                    **({'eta_source': src} if src else {}),
-                    **({'app_package': card.get('app_package')} if card.get('app_package') else {}),
-                    **({'progress_pct': prog} if prog is not None else {}),
-                })
-                if kind in {'rail', 'train', 'train_ticket', 'flight', 'flight_ticket', 'travel_tickets'} or src == '12306':
-                    derived_plan = {
-                        'plan_id': _clean(card.get('card_key') or card.get('plan_id') or card.get('id'), 80) or f'ls_{uuid4().hex[:10]}',
-                        'title': dest or _clean(card.get('summary') or card.get('raw_title'), 80) or '行程卡片',
-                        'mode': mode or ('flight' if 'flight' in kind else 'rail'),
-                        'status': stage or 'in_transit',
-                        'dest_city': _clean(card.get('dest_city') or dest, 40),
-                        'destination': dest,
-                        'departure_at': card.get('departure_at'),
-                        'eta_at': card.get('eta_at'),
-                        'eta_minutes': eta_min,
-                        'source': src or 'life_signal',
-                    }
+            if kind in travel_kinds and not derived_travel:
+                card_ts = _number(card.get('updated_at') or card.get('captured_at'), now)
+                if order_at > 0.0 and (card_ts < order_at or (card_ts == order_at and order_terminal)):
+                    continue
+                is_terminal_card = stage in terminal_stages
+                derived_travel_ts = card_ts
+                if is_terminal_card:
+                    term_phase = 'cancelled' if stage in {'cancelled', 'canceled'} else 'arrived'
+                    derived_travel.update({
+                        'active': False,
+                        'source': 'life_signal',
+                        'expires_at': card.get('expires_at'),
+                        'current_phase': term_phase,
+                        **({'mode': mode} if mode else {}),
+                        **({'destination': dest} if dest else {}),
+                        **({'app_package': card.get('app_package')} if card.get('app_package') else {}),
+                    })
+                else:
+                    derived_travel.update({
+                        'active': True,
+                        'source': 'life_signal', 'expires_at': card.get('expires_at'),
+                        **({'mode': mode} if mode else {}),
+                        **({'current_phase': stage} if stage and stage != 'active' else {'current_phase': 'en_route'}),
+                        **({'destination': dest} if dest else {}),
+                        **({'eta_minutes': eta_min} if eta_min is not None else {}),
+                        **({'eta_at': card.get('eta_at')} if card.get('eta_at') else {}),
+                        **({'eta_source': src} if src else {}),
+                        **({'app_package': card.get('app_package')} if card.get('app_package') else {}),
+                        **({'progress_pct': prog} if prog is not None else {}),
+                    })
+                    if kind in ticket_kinds or src == '12306':
+                        derived_plan = {
+                            'plan_id': _clean(card.get('card_key') or card.get('plan_id') or card.get('id'), 80) or f'ls_{uuid4().hex[:10]}',
+                            'title': dest or _clean(card.get('summary') or card.get('raw_title'), 80) or '行程卡片',
+                            'mode': mode or ('flight' if 'flight' in kind else 'rail'),
+                            'status': stage or 'in_transit',
+                            'dest_city': _clean(card.get('dest_city') or dest, 40),
+                            'destination': dest,
+                            'departure_at': card.get('departure_at'),
+                            'eta_at': card.get('eta_at'),
+                            'eta_minutes': eta_min,
+                            'source': src or 'life_signal',
+                        }
 
+        effective_signal_travel: dict[str, Any] | None = None
         with self._mobile_state_lock:
             self._mobile_life_signals[user_id] = {
                 'cards': active_cards,
@@ -4867,25 +5239,38 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'proactive_travel_mode': proactive_mode,
                 'updated_at': now,
             }
+            if detail_level == 'minimal':
+                self._mobile_device_status.get(user_id, {}).pop('wifi_anchor', None)
             if wifi_anchor is not None and isinstance(self._mobile_device_status.get(user_id), dict):
                 self._mobile_device_status[user_id]['wifi_anchor'] = wifi_anchor
-            if derived_travel:
-                self._mobile_travel[user_id] = {**self._mobile_travel.get(user_id, {}), **derived_travel, 'updated_at': now}
-            elif removed_count > 0:
-                existing_travel = self._mobile_travel.get(user_id)
-                if isinstance(existing_travel, dict) and existing_travel.get('source') == 'life_signal':
+            existing_travel = self._mobile_travel.get(user_id)
+            suppressed_by_explicit = False
+            if (derived_travel and isinstance(existing_travel, dict)
+                    and existing_travel.get('source') != 'life_signal'
+                    and isinstance(existing_travel.get('last_event'), dict)):
+                ev_at = _number(existing_travel['last_event'].get('occurred_at'))
+                ev_terminal = (
+                    existing_travel.get('active') is False
+                    and existing_travel.get('current_phase') in {'arrived', 'cancelled', 'completed'}
+                )
+                if derived_travel_ts < ev_at or (derived_travel_ts == ev_at and ev_terminal):
+                    suppressed_by_explicit = True
+            if derived_travel and not suppressed_by_explicit:
+                self._mobile_travel[user_id] = {**derived_travel, 'updated_at': derived_travel_ts, '_source_key': owner}
+                effective_signal_travel = derived_travel
+            elif not derived_travel:
+                if (isinstance(existing_travel, dict) and existing_travel.get('source') == 'life_signal'
+                        and existing_travel.get('_source_key') == owner):
                     self._mobile_travel.pop(user_id, None)
-            if derived_plan is not None:
-                self._mobile_trip_plans[user_id] = derived_plan
-            elif removed_count > 0:
-                existing_plan = self._mobile_trip_plans.get(user_id)
-                if isinstance(existing_plan, dict) and existing_plan.get('source') in {'life_signal', '12306'}:
-                    self._mobile_trip_plans.pop(user_id, None)
+            if derived_plan is not None and not suppressed_by_explicit:
+                self._mobile_inferred_plans[user_id] = {**derived_plan, '_source_key': owner}
+            elif (self._mobile_inferred_plans.get(user_id) or {}).get('_source_key') == owner:
+                self._mobile_inferred_plans.pop(user_id, None)
 
-        bus = self._mobile_extension_bus()
+        bus = self._mobile_device_events(user_id)
         merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(
             user_id,
-            {'travel': derived_travel or None, 'trip_plan': derived_plan, 'wifi_anchor': wifi_anchor},
+            {'travel': effective_signal_travel, 'wifi_anchor': wifi_anchor},
         )
         fused = TravelFusionEngine(extension_bus=bus).emit_nowait(
             user_id,
@@ -4924,7 +5309,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
         user_id = _clean(auth.get('user_id'), 120)
-        snap = self._mobile_life_signals_snapshot(user_id)
+        snap = self._mobile_life_signals_snapshot(user_id, device_key=auth.get('pairing_id', ''))
         with self._mobile_state_lock:
             entry = dict(self._mobile_life_signals.get(user_id) or {})
         cards = list(snap.get('cards') or [])
@@ -4950,7 +5335,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         payload = await self._mobile_request_payload()
         if not isinstance(payload, dict):
             return self._mobile_json_error('无效的出行事件请求体', 400)
-        event_id = _clean(payload.get('event_id'), 80)
+        token = self._mobile_token_from_request()
+        if not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('当前配对已失效', 401, code='session_replaced')
+        if not identity_matches(self, auth, payload):
+            return self._mobile_json_error_v2('当前行程对象已变化', 409, code='target_changed')
+        event_id = payload.get('event_id')
         event_type = _clean(payload.get('event_type') or payload.get('type'), 48).lower()
         if not event_id or not event_type:
             return self._mobile_json_error('出行事件缺少 event_id 或 event_type', 400)
@@ -4965,9 +5355,13 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             80,
         )
         mode = _clean(payload.get('mode'), 32).lower()
-        arrived_types = {'arrived', 'arrived_home', 'arrived_destination', 'landed', 'trip_completed', 'cancelled'}
+        cancelled_types = {'cancelled', 'canceled', 'trip_cancelled', 'trip_canceled'}
+        arrived_types = {'arrived', 'arrived_home', 'arrived_destination', 'landed', 'landed_flight', 'trip_completed', 'completed'}
         depart_types = {'departed', 'departed_home', 'departed_origin', 'boarding', 'takeoff', 'commute_started'}
-        if event_type in arrived_types:
+        if event_type in cancelled_types:
+            phase = 'cancelled'
+            active = False
+        elif event_type in arrived_types:
             phase = 'arrived'
             active = False
         elif event_type in depart_types:
@@ -4975,7 +5369,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             active = True
         else:
             phase = _clean(payload.get('current_phase') or payload.get('phase'), 32).lower() or 'en_route'
-            active = phase not in {'idle', 'anchored', 'arrived'}
+            active = phase not in {'idle', 'anchored', 'arrived', 'cancelled', 'canceled', 'completed'}
+        trip_plan_id = _clean(payload.get('trip_plan_id'), 128)
         stored_event = {
             'event_id': event_id,
             'event_type': event_type,
@@ -4983,178 +5378,114 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'destination': dest,
             'occurred_at': _number(payload.get('occurred_at'), now),
             'received_at': now,
+            **({'trip_plan_id': trip_plan_id} if trip_plan_id else {}),
         }
-        deduplicated = False
+        try:
+            result = await asyncio.to_thread(
+                accept_event, self, auth, token, payload,
+                {'event_id': event_id, 'accepted': True, 'phase': phase, 'deduplicated': False},
+            )
+        except RequestConflict:
+            return self._mobile_json_error_v2('事件已变化，请核对当前计划', 409, code='travel_event_conflict')
+        except (TypeError, ValueError):
+            return self._mobile_json_error_v2('行程事件无效', 400, code='invalid_travel_event')
+        if not result or not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('当前配对已失效', 401, code='session_replaced')
+        if result['deduplicated'] or result.get('outdated'):
+            return {'ok': True, 'data': result}, 200
         with self._mobile_state_lock:
-            tstate = dict(self._mobile_travel.get(user_id) or {})
-            seen_ids = list(tstate.get('_seen_event_ids') or [])
-            if event_id in seen_ids:
-                deduplicated = True
-            else:
-                seen_ids.append(event_id)
-                tstate['_seen_event_ids'] = seen_ids[-64:]
-                tstate.update({
-                    'active': active,
-                    'current_phase': phase,
-                    **({'mode': mode} if mode else {}),
-                    **({'destination': dest} if dest else {}),
-                    **({'eta_minutes': payload.get('eta_minutes')} if payload.get('eta_minutes') is not None else {}),
-                    **({'eta_source': payload.get('eta_source')} if payload.get('eta_source') else {}),
-                    **({'distance_km': payload.get('distance_km')} if payload.get('distance_km') is not None else {}),
-                    **({'reaction_mode': _clean(payload.get('reaction_mode'), 32).lower()} if payload.get('reaction_mode') else {}),
-                    'last_event': stored_event,
-                    'updated_at': now,
-                })
-                self._mobile_travel[user_id] = tstate
-        bus = self._mobile_extension_bus()
-        merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(user_id, payload)
-        fused = TravelFusionEngine(extension_bus=bus).emit_nowait(
-            user_id,
-            device_travel=merged_travel,
-            trip_plan=merged_plan,
-            wifi_anchor=merged_anchor,
-            location=self._mobile_location_snapshot(user_id),
-            device=self._mobile_device_snapshot(user_id),
-            now=now,
+            if not self._mobile_request_current(auth, token):
+                return self._mobile_json_error_v2('当前配对已失效', 401, code='session_replaced')
+            previous = self._mobile_travel.get(user_id) or {}
+            previous_at = _number((previous.get('last_event') or {}).get('occurred_at'))
+            if (previous_at > stored_event['occurred_at']
+                    or previous_at == stored_event['occurred_at']
+                    and previous.get('current_phase') in {'arrived', 'cancelled', 'completed'} and active):
+                return {'ok': True, 'data': result}, 200
+            state = {
+                'active': active, 'current_phase': phase, 'mode': stored_event['mode'],
+                'destination': dest, 'last_event': stored_event, 'updated_at': now,
+                **({'trip_plan_id': trip_plan_id} if trip_plan_id else {}),
+            }
+            for key in ('eta_minutes', 'eta_source', 'distance_km', 'reaction_mode'):
+                value = self._sanitize_mobile_travel_scalar(payload.get(key), max_str=40)
+                if value is not None:
+                    state[key] = value
+            self._mobile_travel[user_id] = state
+        fused = self._mobile_emit_trip_update(user_id)
+        return {'ok': True, 'data': {**result, 'event': stored_event, 'travel': fused}}, 200
+
+    def _mobile_emit_trip_update(self, user_id):
+        travel, plan, anchor = self._mobile_collect_travel_inputs(user_id)
+        return TravelFusionEngine(extension_bus=self._mobile_device_events(user_id)).emit_nowait(
+            user_id, device_travel=travel, trip_plan=plan, wifi_anchor=anchor,
+            location=self._mobile_location_snapshot(user_id), device=self._mobile_device_snapshot(user_id),
         )
-        if not deduplicated:
-            await self._mobile_save_persisted_state_async()
-        return ({
-            'ok': True,
-            'data': {
-                'event': stored_event,
-                'deduplicated': deduplicated,
-                'travel': fused,
-            },
-        }, 200)
+
+    async def _mobile_plan_request(self, action):
+        token = self._mobile_token_from_request()
+        auth = self._mobile_authorize(token=token)
+        if not auth:
+            return self._mobile_json_error('未授权的移动端请求', 401)
+        if action == 'delete':
+            state = _mobile_request_state.get()
+            payload = (state.query or state.payload) if state is not None else dict(request.args)
+        else:
+            payload = await self._mobile_request_payload() if action == 'write' else {}
+        if not isinstance(payload, dict):
+            return self._mobile_json_error_v2('请核对计划、版本和操作编号', 400, code='invalid_travel_plan')
+        if not identity_matches(self, auth, payload):
+            return self._mobile_json_error_v2('当前私聊已变化', 409, code='target_changed')
+        try:
+            result = await asyncio.to_thread(change_plan, self, auth, token, action, payload)
+        except RequestConflict:
+            return self._mobile_json_error_v2('请重新读取当前计划后再修改', 409, code='travel_plan_conflict')
+        except (TypeError, ValueError):
+            return self._mobile_json_error_v2('请核对计划、版本和操作编号', 400, code='invalid_travel_plan')
+        if not result or not self._mobile_request_current(auth, token):
+            return self._mobile_json_error_v2('当前配对已失效', 401, code='session_replaced')
+        if action != 'read' and not result.get('deduplicated'):
+            result['travel'] = self._mobile_emit_trip_update(auth['user_id'])
+        return {'ok': True, 'data': result}, 200
 
     async def mobile_get_travel_plan(self) -> tuple[dict[str, Any], int]:
-        auth = self._mobile_authorize()
-        if not auth:
-            return self._mobile_json_error('未授权的移动端请求', 401)
-        user_id = _clean(auth.get('user_id'), 120)
-        self._mobile_cleanup_sessions()
-        with self._mobile_state_lock:
-            plan = self._mobile_trip_plans.get(user_id)
-            plan_copy = dict(plan) if isinstance(plan, dict) else None
-            tstate = self._mobile_travel.get(user_id) if isinstance(self._mobile_travel.get(user_id), dict) else {}
-            reaction_mode = str(tstate.get('reaction_mode') or (plan_copy or {}).get('reaction_mode') or 'milestones')
-        return ({
-            'ok': True,
-            'data': {
-                'available': plan_copy is not None,
-                'plan': plan_copy,
-                'reaction_mode': reaction_mode,
-            },
-        }, 200)
+        return await self._mobile_plan_request('read')
 
     async def mobile_set_travel_plan(self) -> tuple[dict[str, Any], int]:
-        auth = self._mobile_authorize()
-        if not auth:
-            return self._mobile_json_error('未授权的移动端请求', 401)
-        payload = await self._mobile_request_payload()
-        if not isinstance(payload, dict):
-            return self._mobile_json_error('无效的出行计划请求体', 400)
-        title = _clean(payload.get('title'), 80)
-        origin_city = _clean(payload.get('origin_city'), 40)
-        dest_city = _clean(payload.get('dest_city') or payload.get('destination'), 40)
-        flight_no = _clean(payload.get('flight_no'), 24).upper()
-        if not any((title, dest_city, origin_city, flight_no)):
-            return self._mobile_json_error('出行计划至少需要标题、城市或航班号', 400)
-        user_id = _clean(auth.get('user_id'), 120)
-        now = time.time()
-        plan: dict[str, Any] = {
-            **payload,
-            'plan_id': _clean(payload.get('plan_id'), 80) or f'tplan_{uuid4().hex[:12]}',
-            'title': title or (f'{origin_city} → {dest_city}' if origin_city and dest_city else dest_city or flight_no or origin_city),
-            'mode': _clean(payload.get('mode'), 32).lower() or 'flight',
-            'status': _clean(payload.get('status'), 32).lower() or 'planned',
-            'origin_city': origin_city,
-            'dest_city': dest_city,
-            'destination': dest_city or title,
-            'flight_no': flight_no,
-            'source': _clean(payload.get('source'), 32) or 'manual',
-            'updated_at': round(now, 3),
-        }
-        with self._mobile_state_lock:
-            self._mobile_trip_plans[user_id] = plan
-            if plan.get('reaction_mode'):
-                tstate = dict(self._mobile_travel.get(user_id) or {})
-                tstate['reaction_mode'] = _clean(plan['reaction_mode'], 32).lower()
-                tstate['updated_at'] = now
-                self._mobile_travel[user_id] = tstate
-        await self._mobile_save_persisted_state_async()
-        bus = self._mobile_extension_bus()
-        merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(user_id)
-        fused = TravelFusionEngine(extension_bus=bus).emit_nowait(
-            user_id,
-            device_travel=merged_travel,
-            trip_plan=merged_plan,
-            wifi_anchor=merged_anchor,
-            location=self._mobile_location_snapshot(user_id),
-            device=self._mobile_device_snapshot(user_id),
-            now=now,
-        )
-        return ({
-            'ok': True,
-            'data': {
-                'available': True,
-                'plan': dict(plan),
-                'travel': fused,
-            },
-        }, 200)
+        return await self._mobile_plan_request('write')
 
     async def mobile_delete_travel_plan(self) -> tuple[dict[str, Any], int]:
-        auth = self._mobile_authorize()
-        if not auth:
-            return self._mobile_json_error('未授权的移动端请求', 401)
-        user_id = _clean(auth.get('user_id'), 120)
-        now = time.time()
-        with self._mobile_state_lock:
-            removed = self._mobile_trip_plans.pop(user_id, None)
-        if removed is not None:
-            await self._mobile_save_persisted_state_async()
-        bus = self._mobile_extension_bus()
-        if bus is not None and bus.events.has_subscribers('device.context_updated'):
-            merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(user_id)
-            TravelFusionEngine(extension_bus=bus).emit_nowait(
-                user_id,
-                device_travel=merged_travel,
-                trip_plan=merged_plan,
-                wifi_anchor=merged_anchor,
-                location=self._mobile_location_snapshot(user_id),
-                device=self._mobile_device_snapshot(user_id),
-                now=now,
-            )
-        return ({
-            'ok': True,
-            'data': {
-                'deleted': removed is not None,
-                'available': False,
-                'plan': None,
-            },
-        }, 200)
+        return await self._mobile_plan_request('delete')
 
     async def mobile_revoke_location(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
         user_id = _clean(auth.get('user_id'), 120)
-        with self._mobile_state_lock:
+        token = self._mobile_token_from_request()
+        payload = await self._mobile_request_payload()
+        if not isinstance(payload, dict):
+            return self._mobile_json_error('位置撤销请求体必须是 JSON 对象', 400)
+        if not identity_matches(self, auth, payload):
+            return self._mobile_json_error_v2('位置与当前窗口不匹配', 409, code='target_changed')
+        with self._mobile_state_lock, self._mobile_receipts.transaction() as db:
+            if not self._mobile_request_current(auth, token):
+                return self._mobile_json_error('配对已变更', 401)
+            self._mobile_receipts.write(db, scope_id(self, auth), 'last_location', {'revoked_at': time.time()})
             self._mobile_locations.pop(user_id, None)
+            getattr(self, '_mobile_home_bases', {}).pop(user_id, None)
             self._mobile_pending_locations.pop(user_id, None)
             if hasattr(self, '_mobile_travel'):
                 self._mobile_travel.pop(user_id, None)
-            if hasattr(self, '_mobile_trip_plans'):
-                self._mobile_trip_plans.pop(user_id, None)
             self._mobile_location_seq[user_id] = self._mobile_location_seq.get(user_id, 0) + 1
             self._mobile_location_notify_pending.discard(user_id)
             event = self._mobile_location_events.get(user_id)
             if event is not None:
                 event.set()
             self._mobile_snapshot_owner.invalidate(user_id, ('location',))
-        await self._mobile_save_persisted_state_async()
-        bus = self._mobile_extension_bus()
+        if await asyncio.to_thread(self._mobile_save_persisted_state) is False:
+            return self._mobile_json_error_v2('位置清除未确认', 503, code='mobile_state_unavailable')
+        bus = self._mobile_device_events(user_id)
         if bus is not None and bus.events.has_subscribers('device.context_updated'):
             bus.emit_event_nowait('device.context_updated', {
                 'user_id': user_id,
@@ -5183,7 +5514,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not token or not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
         payload = await self._mobile_request_payload()
-        revoke_refresh = bool(payload.get('revoke_refresh'))
+        if not same_session(auth, self._mobile_authorize(token=token)):
+            return self._mobile_json_error_v2('当前配对已变更', 401, code='session_replaced')
+        revoke_refresh = payload.get('revoke_refresh') is True
         user_id = _clean(auth.get('user_id'), 120)
         device_id = _clean_device_id(auth.get('device_id'))
         rt_hash = _clean(auth.get('refresh_token_hash'), 80)
@@ -5215,7 +5548,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                             self._mobile_refresh_tokens.pop(key, None)
                             self._mobile_revoked_refresh_hashes.add(key)
             self._mobile_snapshot_owner.session_changed(user_id)
-        await asyncio.to_thread(self._mobile_save_persisted_state, explicit_empty=True)
+        if await asyncio.to_thread(self._mobile_save_persisted_state, explicit_empty=True) is False:
+            return self._mobile_json_error_v2('暂时无法确认退出状态', 503, code='mobile_state_unavailable')
         return ({'ok': True, 'data': {'closed': True, 'refresh_revoked': revoke_refresh}}, 200)
 
     @staticmethod
@@ -5247,7 +5581,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         else:
             body_limit = MOBILE_MAX_BODY_BYTES
         payload: dict[str, Any] = {}
-        if getattr(aio_request, 'method', '').upper() == 'GET':
+        if getattr(aio_request, 'method', '').upper() in ('GET', 'DELETE'):
             try:
                 payload = {str(k): str(v) for k, v in aio_request.query.items()}
             except Exception:
@@ -5275,7 +5609,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         local_host = str(socket_name[0]) if isinstance(socket_name, tuple) and socket_name else ''
         match_info = getattr(aio_request, 'match_info', None)
         path_params = {str(k): str(v) for k, v in match_info.items()} if match_info else {}
-        state = _MobileRequestState(headers={str(key).lower(): str(value) for key, value in aio_request.headers.items()}, host=local_host, remote_addr=str(aio_request.remote or ''), payload=payload, path_params=path_params)
+        state = _MobileRequestState(headers={str(key).lower(): str(value) for key, value in aio_request.headers.items()},
+                                    host=local_host, remote_addr=str(aio_request.remote or ''), payload=payload,
+                                    path_params=path_params, query=dict(getattr(aio_request, 'query', {}) or {}))
         context_token = _mobile_request_state.set(state)
         try:
             result = await handler()
@@ -5284,7 +5620,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         except web.HTTPException:
             raise
         except Exception as exc:
-            logger.exception('[RealityCompanion] 移动端 API 处理失败: %s', _clean(exc, 180))
+            logger.warning('[RealityCompanion] 移动端 API 处理失败: %s', type(exc).__name__)
             result = self._mobile_json_error('移动端服务处理失败', 500)
         finally:
             _mobile_request_state.reset(context_token)
@@ -5305,7 +5641,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         return self._mobile_aiohttp_response(result)
 
     async def _start_mobile_server(self) -> bool:
-        self._mobile_runtime_stopped = False
+        async with self._mobile_lifecycle_lock:
+            return await self._start_mobile_server_locked()
+
+    async def _start_mobile_server_locked(self) -> bool:
         if not self._mobile_enabled():
             return False
         if self._mobile_server_runner is not None:
@@ -5324,7 +5663,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             logger.warning('[RealityCompanion] 移动端网关监听在通配地址 %s；请确保仅在可信局域网或组网环境中暴露端口 %s', self._mobile_host(), self._mobile_port())
         self._mobile_load_persisted_state()
         prefix = f'/{PLUGIN_NAME}/mobile'
-        app = web.Application(client_max_size=MOBILE_EXTENSION_MAX_BODY_BYTES)
+        app = web.Application(
+            client_max_size=MOBILE_EXTENSION_MAX_BODY_BYTES,
+            middlewares=[web.middleware(request_lifecycle)],
+        )
         canonical_routes = (
             ('GET', '/health', self.mobile_health),
             ('POST', '/pair', self.mobile_pair),
@@ -5340,10 +5682,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ('POST', '/auth/qr-claim', self.mobile_auth_qr_redeem),
             ('GET', '/companion/presence', self.mobile_companion_presence),
             ('GET', '/status', self.mobile_status),
+            ('GET', '/ext/memory/summary', self.mobile_memory_summary),
             ('GET', '/extensions', self.mobile_extensions),
             ('GET', '/persona', self.mobile_get_persona),
             ('POST', '/persona', self.mobile_set_persona),
             ('POST', '/moment', self.mobile_moment),
+            ('GET', '/moment/receipt', self.mobile_moment_receipt),
             ('POST', '/room/create', self.mobile_create_room),
             ('POST', '/room/invite', self.mobile_invite_room),
             ('POST', '/room/join', self.mobile_join_room),
@@ -5388,32 +5732,40 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             app.router.add_route('POST', path, self._mobile_aiohttp_ext_action)
         for path in ('/snapshot', *(f'{route_prefix}/snapshot' for route_prefix in legacy_prefixes)):
             app.router.add_route('GET', path, functools.partial(self._mobile_aiohttp_dispatch, handler=self.mobile_snapshot))
-        if self._mobile_proxy_rooms_enabled() and aiohttp is not None:
+        proxy_rooms = self._mobile_proxy_rooms_enabled() and aiohttp is not None
+        if proxy_rooms:
             proxy_routes = (('*', '/join/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')), ('GET', '/media/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')), ('GET', '/avatar', functools.partial(self._mobile_room_proxy, service='together')), ('*', '/api/novels/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')), ('*', '/assets/{name}', self._mobile_room_assets_proxy), ('*', '/api/room/{tail:.*}', self._mobile_game_room_proxy), ('GET', '/room/{access_token}', self._mobile_game_room_proxy), ('GET', '/ws', self._mobile_room_ws_proxy))
             for method, path, handler in proxy_routes:
                 app.router.add_route(method, path, handler)
-            self._mobile_proxy_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=10.0))
-            logger.info('[RealityCompanion] 移动网关已启用统一房间代理')
         app.router.add_route('*', '/{ext_path:.*}', self._mobile_extension_dispatch)
-        runner = web.AppRunner(app, access_log=None)
+        # Cancel a disconnected protocol before it consumes a queued request
+        # with a cleared request factory. The middleware drains started writes.
+        runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         try:
+            if proxy_rooms:
+                self._mobile_proxy_session = aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=None, connect=10.0), cookie_jar=aiohttp.DummyCookieJar())
+                logger.info('[RealityCompanion] 移动网关已启用统一房间代理')
             await runner.setup()
+            self._mobile_runtime_stopped = False
             site = web.TCPSite(runner, host=self._mobile_host(), port=self._mobile_port())
             await site.start()
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            self._mobile_runtime_stopped = True
             proxy_session = self._mobile_proxy_session
             self._mobile_proxy_session = None
             if proxy_session is not None:
                 try:
                     await proxy_session.close()
                 except Exception as close_exc:
-                    logger.debug('[RealityCompanion] 移动端网关失败后关闭代理会话异常: %s', _clean(close_exc, 160))
+                    logger.debug('[RealityCompanion] 移动端网关失败后关闭代理会话异常: %s', type(close_exc).__name__)
             try:
                 await runner.cleanup()
             except Exception as cleanup_exc:
-                logger.debug('[RealityCompanion] 移动端网关失败后的清理异常: %s', _clean(cleanup_exc, 160))
-            self._mobile_runtime_stopped = True
-            logger.error('[RealityCompanion] 移动端网关启动失败: host=%s port=%s error=%s', self._mobile_host(), self._mobile_port(), _clean(exc, 220))
+                logger.debug('[RealityCompanion] 移动端网关失败后的清理异常: %s', type(cleanup_exc).__name__)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            logger.error('[RealityCompanion] 移动端网关启动失败 (%s)', type(exc).__name__)
             return False
         self._mobile_server_runner = runner
         self._mobile_server_site = site
@@ -5426,11 +5778,17 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             except (AttributeError, IndexError, TypeError, ValueError):
                 pass
         self._mobile_replay_restored_locations()
-        logger.info('[RealityCompanion] Android 移动端网关已监听: http://%s:%s', self._mobile_host(), self._mobile_server_bound_port)
+        logger.info('[RealityCompanion] 移动端网关已启动')
         return True
 
     async def _stop_mobile_server(self) -> None:
-        self._mobile_save_persisted_state()
+        await finish_before_cancel(self._stop_mobile_server_serialized())
+
+    async def _stop_mobile_server_serialized(self) -> None:
+        async with self._mobile_lifecycle_lock:
+            await self._stop_mobile_server_locked()
+
+    async def _stop_mobile_server_locked(self) -> None:
         site = self._mobile_server_site
         runner = self._mobile_server_runner
         self._mobile_server_site = None
@@ -5440,60 +5798,66 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         self._mobile_snapshot_owner.rotate()
         session = self._mobile_proxy_session
         self._mobile_proxy_session = None
-        try:
+        async with AsyncExitStack() as cleanup:
+            # Unwind in reverse order, even if an individual close fails.
+            cleanup.push_async_callback(self._clear_mobile_runtime)
+            cleanup.push_async_callback(self._mobile_save_persisted_state_async)
+            if runner is not None:
+                cleanup.push_async_callback(runner.cleanup)
+            cleanup.push_async_callback(self._mobile_close_event_streams)
             if session is not None:
-                await session.close()
-        except Exception:
-            pass
-        try:
+                cleanup.push_async_callback(session.close)
             if site is not None:
                 await site.stop()
-        finally:
-            try:
-                if runner is not None:
-                    await runner.cleanup()
-            finally:
-                with self._mobile_state_lock:
-                    self._mobile_sessions.clear()
-                    self._mobile_locations.clear()
-                    self._mobile_location_seq.clear()
-                    self._mobile_device_status.clear()
-                    self._mobile_activity.clear()
-                    self._mobile_telemetry.clear()
-                    self._mobile_screen_clients.clear()
-                    self._mobile_pair_attempts.clear()
-                    if hasattr(self, '_mobile_revoked_session_keys'):
-                        self._mobile_revoked_session_keys.clear()
-                    if hasattr(self, '_mobile_user_cookie_epoch'):
-                        self._mobile_user_cookie_epoch.clear()
-                    if hasattr(self, '_mobile_life_signals'):
-                        clear_signals = (
-                            getattr(self._mobile_life_signals, 'clear_all', None)
-                            or getattr(self._mobile_life_signals, 'clear', None)
-                        )
-                        if callable(clear_signals):
-                            clear_signals()
-                    if hasattr(self, '_mobile_life_signal_buffer') and self._mobile_life_signal_buffer is not None:
-                        clear_buf = getattr(self._mobile_life_signal_buffer, 'clear_all', None)
-                        if callable(clear_buf):
-                            clear_buf()
-                    if hasattr(self, '_mobile_trip_plans'):
-                        self._mobile_trip_plans.clear()
-                    if hasattr(self, '_mobile_travel'):
-                        self._mobile_travel.clear()
-                    self._mobile_location_notify_pending.clear()
-                    for event in self._mobile_location_events.values():
-                        event.set()
-                    self._mobile_location_events.clear()
-                tasks_to_cancel = (
-                    list(self._mobile_location_notify_tasks.values())
-                    + list(self._mobile_location_enrich_tasks.values())
-                    + list(self._mobile_amap_inflight.values())
+
+    async def _clear_mobile_runtime(self) -> None:
+        with self._mobile_state_lock:
+            self._mobile_sessions.clear()
+            self._mobile_locations.clear()
+            self._mobile_location_seq.clear()
+            self._mobile_device_status.clear()
+            self._mobile_activity.clear()
+            self._mobile_telemetry.clear()
+            self._mobile_screen_clients.clear()
+            self._mobile_pair_attempts.clear()
+            if hasattr(self, '_mobile_revoked_session_keys'):
+                self._mobile_revoked_session_keys.clear()
+            if hasattr(self, '_mobile_user_cookie_epoch'):
+                self._mobile_user_cookie_epoch.clear()
+            if hasattr(self, '_mobile_life_signals'):
+                clear_signals = (
+                    getattr(self._mobile_life_signals, 'clear_all', None)
+                    or getattr(self._mobile_life_signals, 'clear', None)
                 )
-                for task in tasks_to_cancel:
-                    if isinstance(task, asyncio.Task) and not task.done():
-                        task.cancel()
-                self._mobile_location_notify_tasks.clear()
-                self._mobile_location_enrich_tasks.clear()
-                self._mobile_amap_inflight.clear()
-                await self._mobile_v2_stop_cleanup()
+                if callable(clear_signals):
+                    clear_signals()
+            if hasattr(self, '_mobile_life_signal_buffer') and self._mobile_life_signal_buffer is not None:
+                clear_buf = getattr(self._mobile_life_signal_buffer, 'clear_all', None)
+                if callable(clear_buf):
+                    clear_buf()
+            if hasattr(self, '_mobile_trip_plans'):
+                self._mobile_trip_plans.clear()
+                self._mobile_open_plans.clear()
+                self._mobile_inferred_plans.clear()
+                self._mobile_signal_keys.clear()
+                self._mobile_active_owners.clear()
+            if hasattr(self, '_mobile_travel'):
+                self._mobile_travel.clear()
+            self._mobile_location_notify_pending.clear()
+            for event in self._mobile_location_events.values():
+                event.set()
+            self._mobile_location_events.clear()
+        tasks_to_cancel = (
+            list(self._mobile_location_notify_tasks.values())
+            + list(self._mobile_location_enrich_tasks.values())
+            + list(self._mobile_amap_inflight.values())
+        )
+        pending = {task for task in tasks_to_cancel if isinstance(task, asyncio.Task)}
+        for task in pending:
+            task.cancel()
+        self._mobile_location_notify_tasks.clear()
+        self._mobile_location_enrich_tasks.clear()
+        self._mobile_amap_inflight.clear()
+        self._mobile_v2_stop_cleanup()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)

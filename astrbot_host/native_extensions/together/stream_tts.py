@@ -549,6 +549,8 @@ class StreamingTtsSummary:
     spoken_text: str
     cancelled: bool
     used_direct_tts: bool
+    final_emitted: bool
+    visible_text: str
 
 
 class StreamingTtsPipeline:
@@ -595,6 +597,8 @@ class StreamingTtsPipeline:
         self._after_playback_action = ""
         self._received_chunks = 0
         self._audio_emitted = 0
+        self._final_emitted = False
+        self._visible_sentences: list[str] = []
         self._playback_action_queued = False
         self._spoken_sentences: list[str] = []
 
@@ -817,6 +821,8 @@ class StreamingTtsPipeline:
                 self._pending_slots.release()
                 if emitted_audio:
                     self._audio_emitted += 1
+                    self._final_emitted = is_final
+                    self._visible_sentences.append(result.sentence)
                     self._spoken_sentences.append(result.spoken_text or result.sentence)
                     if action:
                         self._playback_action_queued = True
@@ -832,6 +838,8 @@ class StreamingTtsPipeline:
         return StreamingTtsSummary(
             sentences_queued=self._next_enqueue_seq,
             audio_emitted=self._audio_emitted,
+            final_emitted=self._final_emitted,
+            visible_text=''.join(self._visible_sentences).strip(),
             playback_action_queued=self._playback_action_queued,
             spoken_text=" ".join(self._spoken_sentences).strip(),
             cancelled=self._cancelled,

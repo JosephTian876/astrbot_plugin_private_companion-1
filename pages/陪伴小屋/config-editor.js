@@ -2178,6 +2178,11 @@ window.CompanionConfigEditors = (() => {
    * 一次抛错会让**整条面板挂载链**中断：这一页的配置分区没有，后面所有
    * 工作区也全都不会挂上。用户看到的就是「这些页面完全无法使用」。
    * 读不到就返回 null，由调用方渲染等待态，而不是把整页一起带走。 */
+  // The group-image editor folds all review parameters under its master
+  // switch. Keep the search prerequisite and the actual fold identical.
+  const [reviewSwitch, ...reviewFields] = spec.image_review.order;
+  spec.image_review.visibility = Object.fromEntries(reviewFields.map(key => [key, {[reviewSwitch]: true}]));
+
   const INSTALLATION_KINDS = new Set(["proactive.contact", "reaction", "budget", "private_access_installation"]);
   const SETUP_ENDPOINT = PREFIX + "setup/config";
   const groupOnlyUnavailable = (product, kind, override) => !(typeof override === "string" && override.endsWith("/reply/participation"))
@@ -2593,7 +2598,8 @@ window.CompanionConfigEditors = (() => {
           help: definition.helps?.[field] || "",
           section: section?.id || "", sectionTitle: section?.title || definition.title || group,
           sectionCount: definition.sections?.length || 0,
-          aliases: definition.searchAliases?.[field] || [],
+          aliases: [...(definition.searchAliases?.[field] || []), ...Object.keys(definition.choices?.[field] || {}),
+            ...Object.values(definition.choices?.[field] || {})],
         };
       });
     });

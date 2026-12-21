@@ -1,6 +1,8 @@
 """V2 together rooms services."""
 from __future__ import annotations
 from .common import *
+from .media_access import offer_media_access
+from .turns import correlated, current_turn, remember_transcript, start_turn, still_current
 
 class TogetherRoomsMethods:
 
@@ -11,7 +13,7 @@ class TogetherRoomsMethods:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.error('[TogetherCompanion] 房间服务启动失败: %s', exc, exc_info=True)
+            logger.error('[TogetherCompanion] 房间服务启动失败: %s', type(exc).__name__)
             raise
 
     async def _ensure_mobile_room_access(self, *, via_mobile_gateway: bool=False) -> dict[str, Any]:
@@ -62,7 +64,7 @@ class TogetherRoomsMethods:
                     await result
                 return True
             except Exception as exc:
-                errors.append(_single_line(exc, 160))
+                errors.append(type(exc).__name__)
         api = getattr(bot, 'api', None)
         action = getattr(api, 'call_action', None)
         if callable(action):
@@ -72,8 +74,8 @@ class TogetherRoomsMethods:
                     await result
                 return True
             except Exception as exc:
-                errors.append(_single_line(exc, 160))
-        logger.warning('[TogetherCompanion] 群聊邀请链接私发失败: user=%s errors=%s', sender_id, ' | '.join(errors) or '当前适配器不支持私聊发送')
+                errors.append(type(exc).__name__)
+        logger.warning('[TogetherCompanion] 群聊邀请链接私发失败: errors=%s', ' | '.join(errors) or '当前适配器不支持私聊发送')
         return False
 
     def _revoke_unused_ticket(self, ticket: RoomTicket) -> None:
@@ -117,6 +119,19 @@ class TogetherRoomsMethods:
 
     def _ticket_url(self, ticket: RoomTicket) -> str:
         return f"{self._room_base_url()}/join/{quote(ticket.token, safe='')}?mode={quote(ticket.mode, safe='')}"
+
+    def bind_mobile_ticket(self, url: str, *, user_id: str, persona_id: str, mobile_scope: str) -> bool:
+        """Bind only native mobile proxy tickets. Independent room links remain bearer tickets."""
+        match = re.fullmatch(r'/join/([A-Za-z0-9_-]+)', urlsplit(url).path)
+        ticket = self.ticket_store.get(match[1]) if match else None
+        if not ticket or ticket.user_id != user_id or not mobile_scope:
+            return False
+        if ticket.native_v2 and persona_id and ticket.native_v2.persona_id != persona_id:
+            return False
+        if ticket.mobile_scope and ticket.mobile_scope != mobile_scope:
+            return False
+        ticket.mobile_scope = mobile_scope
+        return True
 
     async def _resolve_native_v2_binding(self, user_id: str) -> dict[str, Any] | None:
         """Resolve an active private V2 room binding when the host session authorizes it."""
@@ -179,7 +194,7 @@ class TogetherRoomsMethods:
                 'scope_kind': str(scope.kind.value),
             }
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 解析 V2 原生房间绑定失败，回退兼容模式: %s', _single_line(exc, 160))
+            logger.debug('[TogetherCompanion] 解析 V2 原生房间绑定失败，回退兼容模式: %s', type(exc).__name__)
             return None
 
     def issue_room_ticket(self, *, mode: str, user_id: str='', native_v2: dict[str, Any] | None=None) -> RoomTicket:
@@ -229,6 +244,8 @@ class TogetherRoomsMethods:
                 raise RoomIdentityError('together_member_already_connected')
             member.websocket = websocket
             self.detached_rooms.pop(member.resume_token, None)
+            member.resume_token = uuid.uuid4().hex
+            member.mobile_scope = ticket.mobile_scope
             close_task = room.detach_close_task
             room.detach_close_task = None
             if isinstance(close_task, asyncio.Task) and (not close_task.done()):
@@ -239,9 +256,10 @@ class TogetherRoomsMethods:
         room = RoomSession(room_id=uuid.uuid4().hex, ticket_token=ticket.token, mode=room_mode, user_id=ticket.user_id, websocket=websocket, native_v2=ticket.native_v2)
         room.call_tts_language = self._normalize_call_tts_language(getattr(self, 'call_tts_language', CALL_TTS_LANGUAGE_FOLLOW))
         room.resume_token = uuid.uuid4().hex
-        room.members[ticket.user_id] = RoomMember(user_id=ticket.user_id, role='owner', websocket=websocket, resume_token=room.resume_token)
+        room.members[ticket.user_id] = RoomMember(user_id=ticket.user_id, role='owner', websocket=websocket,
+                                                 resume_token=room.resume_token, mobile_scope=ticket.mobile_scope)
         self.rooms[room.room_id] = room
-        logger.info('[TogetherCompanion] 房间已连接: room=%s mode=%s user=%s', room.room_id[:10], room.mode, room.user_id or '未指定')
+        logger.info('[TogetherCompanion] 房间已连接: room=%s mode=%s', room.room_id[:10], room.mode)
         await self._prime_astrbot_room_history(room)
         await self._notify_shared_activity_started(room)
         return room
@@ -318,11 +336,31 @@ class TogetherRoomsMethods:
         members = self._ensure_room_members(room)
         member = members.get(subject)
         if member is None:
+            # A newly admitted guest cannot inherit the owner's private prompt
+            # or receive an answer still in flight for the previous audience.
+            room.active_turn = None
+            room.member_revision += 1
+            room.cancel_generation()
+            # Close the owner's private activity before the audience changes.
+            if room.activity_target:
+                self._publish_shared_activity(room, 'end')
+            room.media_offer = None
+            room.cancel_media_resolution()
+            media = getattr(self, 'media_sources', {}).get(room.media_token)
+            if media and media.access is not None:
+                self._drop_room_media(room.room_id)
+                room.reset_watch(media_token='')
+                room.media_state = {}
+            room.recent_transcripts.clear()
+            room.history.clear()
+            room.imported_history_count = room.shared_experience_history_offset = 0
             guest_count = sum((item.role == 'guest' for item in members.values()))
             member = RoomMember(subject, 'guest', resume_token=uuid.uuid4().hex, display_name=f'成员 {guest_count + 1}', scope_key=scope_key)
             members[subject] = member
         elif member.websocket is not None and (not bool(getattr(member.websocket, 'closed', False))):
             raise RoomIdentityError('together_member_already_connected')
+        if scope_key and member.scope_key and member.scope_key != scope_key:
+            raise RoomIdentityError('together_room_member_invalid')
         if scope_key:
             member.scope_key = scope_key
         return member
@@ -350,7 +388,10 @@ class TogetherRoomsMethods:
     def public_room_members(self, room: RoomSession) -> list[dict[str, Any]]:
         result = []
         for member in self._ensure_room_members(room).values():
-            result.append({'name': member.display_name or ('房主' if member.role == 'owner' else '共同成员'), 'role': member.role, 'connected': member.websocket is not None and (not bool(getattr(member.websocket, 'closed', False)))})
+            result.append({'member_id': member.member_id,
+                           'name': member.display_name or ('房主' if member.role == 'owner' else '共同成员'),
+                           'role': member.role, 'connected': member.websocket is not None
+                           and not bool(getattr(member.websocket, 'closed', False))})
         return result
 
     def can_resume_room(self, token: str) -> bool:
@@ -376,6 +417,7 @@ class TogetherRoomsMethods:
         room.call_active = any((item.call_active for item in members.values()))
         if member.role == 'owner':
             room.websocket = None
+            room.media_offer = None
             if not room.call_active:
                 room.update_call_camera('')
         if member.resume_token:
@@ -434,24 +476,23 @@ class TogetherRoomsMethods:
         if member_role == 'owner' and room.mode == 'work':
             await self._send_work_context(room, force=True)
         if member_role == 'owner' and room.mode == 'novel':
-            await self._send_novel_library(room)
             if room.novel_state.get('book_id'):
-                await self._send_novel_chapter(room, str(room.novel_state.get('book_id') or ''), int(room.novel_state.get('chapter_index') or 0))
-        source = self.media_sources.get(room.media_token) if room.media_token else None
-        if room.mode == 'watch' and source is not None and (not source.expired):
-            await self.send_room_payload(room, {'type': 'media_ready', 'url': f'/media/{source.token}', 'title': source.title, 'duration': source.duration, 'quality': source.quality, 'quality_label': source.quality_label, 'source': 'bilibili', 'subtitle_available': bool(source.subtitle_cues), 'subtitle_language': source.subtitle_language, 'resume_time': float(room.media_state.get('current_time') or 0.0)}, websocket=websocket)
-        for item in room.history[-6:]:
-            role = str(item.get('role') or '')
-            content = str(item.get('content') or '').strip()
-            if not content:
-                continue
-            payload_type = 'user_text' if role == 'user' else 'bot_text'
-            await self.send_room_payload(room, {'type': payload_type, 'text': content}, websocket=websocket)
+                async with room.novel_lock:
+                    await self._send_novel_chapter(room, room.novel_state['book_id'],
+                                                    room.novel_state['chapter_index'], replayed=True)
+        source = self._resolved_media_for_room(room) if room.mode == 'watch' else None
+        if source:
+            ready = self._ready_media_payload(source, replayed=True,
+                resume_time=float(room.media_state.get('current_time') or 0.0))
+            await self.send_room_payload(room, ready, websocket=websocket)
+        for item in tuple(room.recent_transcripts):
+            await self.send_room_payload(room, item, websocket=websocket)
 
     async def close_room(self, room: RoomSession) -> None:
         if room.integration_closed:
             return
         room.integration_closed = True
+        await self._notify_shared_activity_ended(room)
         self.detached_rooms.pop(room.resume_token, None)
         detach_task = room.detach_close_task
         room.detach_close_task = None
@@ -480,7 +521,7 @@ class TogetherRoomsMethods:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.debug('[TogetherCompanion] 房间结束时共享经历写入失败: %s', exc)
+                logger.debug('[TogetherCompanion] 房间结束时共享经历写入失败: %s', type(exc).__name__)
         memory_task = room.watch_memory_task
         room.cancel_watch_memory()
         if isinstance(memory_task, asyncio.Task) and memory_task is not asyncio.current_task() and (not memory_task.done()):
@@ -495,7 +536,7 @@ class TogetherRoomsMethods:
                 try:
                     await websocket.close(code=1000, message='房间已结束'.encode('utf-8'))
                 except Exception as exc:
-                    logger.debug('[TogetherCompanion] 关闭成员连接失败: %s', exc)
+                    logger.debug('[TogetherCompanion] 关闭成员连接失败: %s', type(exc).__name__)
         room.websocket = None
         self.rooms.pop(room.room_id, None)
         self._drop_room_media(room.room_id)
@@ -503,7 +544,6 @@ class TogetherRoomsMethods:
         revoke_room_tickets = getattr(self.ticket_store, 'revoke_room', None)
         if callable(revoke_room_tickets):
             revoke_room_tickets(room.room_id)
-        await self._notify_shared_activity_ended(room)
         logger.info('[TogetherCompanion] 房间已关闭: room=%s', room.room_id[:10])
 
     async def room_bootstrap(self, room: RoomSession, *, member_role: str='owner') -> dict[str, Any]:
@@ -520,7 +560,57 @@ class TogetherRoomsMethods:
         scene = {} if room.native_v2 is not None else self._companion_scene(room.user_id)
         relationship = scene.get('relationship') if isinstance(scene.get('relationship'), dict) else {}
         work_context = await self._work_collaboration_context(room, force=True) if is_owner and room.mode == 'work' and (work_capability.get('available') is True) else {}
-        return {'id': room.room_id, 'mode': room.mode, 'invite_available': room.native_v2 is None, 'bot_name': self._room_bot_name(room), 'user_name': _single_line(relationship.get('name'), 60) if is_owner else '', 'avatar_url': f'/avatar?bot_id={room.native_v2.account_id}' if room.native_v2 is not None else '/avatar', 'call': {'proactive_enabled': bool(getattr(self, 'call_proactive_enabled', True)), 'idle_seconds': int(getattr(self, 'call_idle_seconds', 120)), 'camera_available': True, 'camera_vision_available': capabilities['vision']['available'], 'camera_label': capabilities['vision']['label'], 'tts_enabled': bool(room.call_tts_enabled), 'tts_language': call_tts_lang_setting, 'effective_tts_language': effective_tts_lang or 'auto', 'plugin_tts_language': plugin_tts_lang, 'realtime_duplex_enabled': bool(getattr(self, 'realtime_duplex_enabled', False)), 'model_hangup_enabled': bool(getattr(self, 'model_hangup_enabled', True))}, 'stt': {'mode': self.stt_mode, 'server_available': capabilities['stt']['available'], 'server_label': capabilities['stt']['label'], 'browser_language': self.browser_language}, 'tts': {'server_available': capabilities['tts']['available'], 'server_label': capabilities['tts']['label'], 'browser_fallback': self.browser_tts_fallback, 'browser_language': self._companion_tts_browser_language(companion_tts), 'timeout_seconds': room.native_v2.tts_timeout_seconds if room.native_v2 is not None else int(getattr(self, 'tts_timeout_seconds', 60)), 'volume_ratio': _clamp_float(getattr(self, 'tts_volume_ratio', 1.0), 1.0, 0.0, 1.0)}, 'chat': capabilities['chat'], 'vision': capabilities['vision'], 'watch': {'auto_comment': self.watch_auto_comment, 'tts_enabled': bool(room.watch_tts_enabled), 'comment_interval_seconds': self.watch_comment_interval_seconds, 'scene_min_interval_seconds': self.watch_scene_min_interval_seconds, 'duck_video_volume': self.watch_duck_video_volume, 'duck_volume_ratio': self.watch_duck_volume_ratio}, 'novel': {'enabled': bool(self.novel_library_enabled) if is_owner else False, 'books': await asyncio.to_thread(self._novel_library_for(room).list_books, user_id=room.user_id) if is_owner and self.novel_library_enabled else [], 'state': dict(room.novel_state) if is_owner else {}, 'max_upload_mb': int(self.novel_max_upload_mb) if is_owner else 0, 'allowed_formats': ['txt', 'md', 'epub'] if is_owner else [], 'answer_with_sources': bool(self.novel_answer_with_sources) if is_owner else False, 'spoiler_policy': self.novel_spoiler_policy if is_owner else ''}, 'work': {**(work_capability if is_owner else {'available': False, 'label': ''}), 'context': work_context, 'state': dict(room.work_state) if is_owner else {}}}
+        private = is_owner and not any(member.role == 'guest' for member in self._ensure_room_members(room).values())
+        library_enabled = bool(private and self.novel_library_enabled)
+        books = []
+        if library_enabled:
+            library = await self._novel_library_for_async(room)
+            books = await asyncio.to_thread(library.list_books, user_id=room.user_id)
+        return {
+            'id': room.room_id, 'mode': room.mode, 'invite_available': room.native_v2 is None,
+            'bot_name': self._room_bot_name(room),
+            'user_name': _single_line(relationship.get('name'), 60) if is_owner else '',
+            'avatar_url': f'/avatar?bot_id={room.native_v2.account_id}' if room.native_v2 and is_owner else '/avatar',
+            'call': {
+                'proactive_enabled': bool(getattr(self, 'call_proactive_enabled', True)),
+                'idle_seconds': int(getattr(self, 'call_idle_seconds', 120)),
+                'camera_available': True, 'camera_vision_available': capabilities['vision']['available'],
+                'camera_label': capabilities['vision']['label'], 'tts_enabled': bool(room.call_tts_enabled),
+                'tts_language': call_tts_lang_setting, 'effective_tts_language': effective_tts_lang or 'auto',
+                'plugin_tts_language': plugin_tts_lang,
+                'realtime_duplex_enabled': bool(getattr(self, 'realtime_duplex_enabled', False)),
+                'model_hangup_enabled': bool(getattr(self, 'model_hangup_enabled', True)),
+            },
+            'stt': {
+                'mode': self.stt_mode, 'server_available': capabilities['stt']['available'],
+                'server_label': capabilities['stt']['label'], 'browser_language': self.browser_language,
+            },
+            'tts': {
+                'server_available': capabilities['tts']['available'], 'server_label': capabilities['tts']['label'],
+                'browser_fallback': self.browser_tts_fallback,
+                'browser_language': self._companion_tts_browser_language(companion_tts),
+                'timeout_seconds': room.native_v2.tts_timeout_seconds if room.native_v2 else int(self.tts_timeout_seconds),
+                'volume_ratio': float(getattr(self, 'tts_volume_ratio', 1.0)),
+            },
+            'chat': capabilities['chat'], 'vision': capabilities['vision'],
+            'watch': {
+                'auto_comment': self.watch_auto_comment, 'tts_enabled': bool(room.watch_tts_enabled),
+                'comment_interval_seconds': self.watch_comment_interval_seconds,
+                'scene_min_interval_seconds': self.watch_scene_min_interval_seconds,
+                'duck_video_volume': self.watch_duck_video_volume, 'duck_volume_ratio': self.watch_duck_volume_ratio,
+            },
+            'novel': {
+                'enabled': library_enabled, 'books': books, 'state': dict(room.novel_state) if private else {},
+                'max_upload_mb': int(self.novel_max_upload_mb) if private else 0,
+                'allowed_formats': ['txt', 'md', 'epub'] if private else [],
+                'answer_with_sources': bool(self.novel_answer_with_sources) if private else False,
+                'spoiler_policy': self.novel_spoiler_policy if private else '',
+            },
+            'work': {
+                **(work_capability if private else {'available': False, 'label': ''}),
+                'context': work_context if private else {}, 'state': dict(room.work_state) if private else {},
+            },
+        }
 
     @staticmethod
     def _room_umo(room: RoomSession) -> str:
@@ -565,7 +655,37 @@ class TogetherRoomsMethods:
         return self._get_vision_provider()
 
     async def handle_room_payload(self, room: RoomSession, payload: dict[str, Any], *, member: RoomMember | None=None) -> None:
-        member = member or self._ensure_room_members(room).get(room.user_id)
+        members = self._ensure_room_members(room)
+        member = member or members.get(room.user_id)
+        if room.integration_closed or member is None or members.get(member.user_id) is not member:
+            return
+        if not self.member_payload_allowed(member, payload):
+            if member.websocket is not None:
+                await self.send_room_error(room, '当前成员不能更改房间设置或共享素材',
+                                           code='member_permission_denied', websocket=member.websocket)
+            return
+        message_type = _single_line(payload.get('type'), 40).lower()
+        if message_type.startswith('novel_') and (room.mode != 'novel' or len(members) > 1):
+            await self.send_room_error(room, '请先单独进入共读房间', code='novel_room_required', websocket=member.websocket)
+            return
+        if message_type not in {'user_text', 'audio_utterance'}:
+            return await self._handle_member_payload(room, payload, member)
+        if message_type == 'user_text' and not str(payload.get('text') or '').strip():
+            return
+        utterance_id = payload.get('utterance_id') or uuid.uuid4().hex
+        if not isinstance(utterance_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', utterance_id):
+            await self.send_room_error(room, '这条发言的编号无效', code='invalid_utterance', websocket=member.websocket)
+            return
+        if utterance_id in member.received_ids:
+            if member.websocket is not None:
+                await self.send_room_payload(room, {'type': 'utterance_seen', 'utterance_id': utterance_id,
+                                             'member_id': member.member_id, 'replayed': True}, websocket=member.websocket)
+            return
+        member.received_ids.add(utterance_id)
+        with start_turn(room, member, utterance_id, text_only=payload.get('text_only') is True):
+            await self._handle_member_payload(room, {**payload, 'utterance_id': utterance_id}, member)
+
+    async def _handle_member_payload(self, room: RoomSession, payload: dict[str, Any], member: RoomMember) -> None:
         message_type = _single_line(payload.get('type'), 40).lower()
         if message_type == 'call_state':
             was_active = room.call_active
@@ -671,12 +791,20 @@ class TogetherRoomsMethods:
             return
         if message_type == 'set_mode':
             next_mode = normalize_room_mode(payload.get('mode'))
+            if next_mode in {'novel', 'work'} and len(room.members) > 1:
+                await self.send_room_error(room, '共读和协作只在单人房间开放', code='private_mode_required',
+                                           websocket=member.websocket)
+                return
             if next_mode == 'work' and (not self.work_collaboration_available()):
                 await self.send_room_payload(room, {'type': 'notice', 'message': '工作协同当前不可用'})
                 await self.send_room_payload(room, {'type': 'mode', 'mode': room.mode})
                 return
             changed = room.mode != next_mode
             if changed:
+                room.novel_dialogue_position = None
+                room.media_offer = None
+                room.cancel_media_resolution()
+                room.active_turn = None
                 self._cancel_active_tts_pipeline(room)
                 room.cancel_generation()
                 if next_mode != 'call':
@@ -700,47 +828,8 @@ class TogetherRoomsMethods:
         if message_type == 'novel_library_request':
             await self._send_novel_library(room)
             return
-        if message_type in {'novel_open', 'novel_chapter_request'}:
-            if not self.novel_library_enabled:
-                await self.send_room_error(room, '小说书库已关闭', code='novel_disabled')
-                return
-            book_id = _single_line(payload.get('book_id'), 80)
-            if not book_id:
-                await self._send_novel_library(room)
-                return
-            chapter_index = _clamp_int(payload.get('chapter_index', 0), 0, 0, 100000)
-            if message_type == 'novel_open':
-                progress = await asyncio.to_thread(self._novel_library_for(room).progress, room.user_id, book_id)
-                chapter_index = int(progress.get('chapter_index') or chapter_index)
-                room.novel_state = {}
-            await self._send_novel_chapter(room, book_id, chapter_index, include_chapters=message_type == 'novel_open', navigation_sequence=_clamp_int(payload.get('navigation_sequence'), 0, 0, 2147483647))
-            return
-        if message_type == 'novel_progress':
-            book_id = _single_line(payload.get('book_id'), 80)
-            if not book_id or book_id != str(room.novel_state.get('book_id') or ''):
-                return
-            chapter_index = _clamp_int(payload.get('chapter_index'), 0, 0, 100000)
-            paragraph_index = _clamp_int(payload.get('paragraph_index'), 0, 0, 1000000)
-            if chapter_index != int(room.novel_state.get('chapter_index') or 0):
-                return
-            progress_sequence = _clamp_int(payload.get('progress_sequence'), 0, 0, 2147483647)
-            if progress_sequence and progress_sequence < room.novel_progress_sequence:
-                return
-            if progress_sequence:
-                room.novel_progress_sequence = progress_sequence
-            room.novel_state['paragraph_index'] = paragraph_index
-            room.novel_state['progress_sequence'] = int(room.novel_progress_sequence)
-            room.novel_state['updated_at'] = time.time()
-            if self.novel_auto_save_progress and room.user_id:
-                try:
-                    progress = await asyncio.to_thread(self._novel_library_for(room).save_progress, room.user_id, book_id, chapter_index, paragraph_index)
-                    room.novel_state['paragraph_index'] = int(progress.get('paragraph_index') or 0)
-                    room.novel_last_progress_at = time.monotonic()
-                except ValueError as exc:
-                    await self.send_room_error(room, str(exc), code='novel_progress_failed')
-                    return
-            await self.send_room_payload(room, {'type': 'novel_state', 'state': dict(room.novel_state)})
-            await self._notify_shared_activity_updated(room)
+        if message_type in {'novel_open', 'novel_chapter_request', 'novel_progress'}:
+            await self._handle_reading_event(room, payload, message_type)
             return
         if message_type == 'player_state':
             state = self._normalize_media_state(payload.get('state'))
@@ -752,6 +841,12 @@ class TogetherRoomsMethods:
                     self._schedule_shared_experience_record(room, delay_seconds=2.0)
             return
         if message_type == 'interrupt':
+            target = payload.get('utterance_id')
+            if target and (room.active_turn is None or target != room.active_turn.utterance_id):
+                return
+            if member.role != 'owner' and (room.active_turn is None or room.active_turn.member_id != member.member_id):
+                return
+            room.active_turn = None
             pipeline_interrupted = self._cancel_active_tts_pipeline(room)
             interrupted = room.cancel_generation() or pipeline_interrupted
             room.active_utterance_id = ''
@@ -759,9 +854,11 @@ class TogetherRoomsMethods:
             await self._stop_live_mouth_sync(room)
             return
         if message_type == 'exclude_utterance':
-            utterance_id = _single_line(payload.get('id'), 80)
-            excluded = bool(utterance_id and utterance_id == room.active_utterance_id)
+            utterance_id = _single_line(payload.get('id'), 128)
+            excluded = bool(utterance_id and utterance_id == room.active_utterance_id
+                            and room.active_turn and room.active_turn.member_id == member.member_id)
             if excluded:
+                room.active_turn = None
                 room.active_utterance_id = ''
                 self._cancel_active_tts_pipeline(room)
                 room.cancel_generation()
@@ -780,15 +877,12 @@ class TogetherRoomsMethods:
                     room.call_last_user_activity = time.monotonic()
                     room.call_idle_check_count = 0
                 input_source = _single_line(payload.get('source'), 40).lower()
-                speaker_label = (member.display_name or '访客') if member is not None and member.role == 'guest' else ''
-                utterance_id = _single_line(payload.get('utterance_id'), 80) if input_source == 'browser_stt' else ''
-                if input_source == 'browser_stt' and (not utterance_id):
-                    utterance_id = uuid.uuid4().hex
+                speaker_label = member.display_name if member is not None and member.role == 'guest' else ''
+                utterance_id = payload['utterance_id']
                 raw_alternatives = payload.get('alternatives')
                 alternatives = [str(item or '').strip()[:4000] for item in (raw_alternatives[:3] if isinstance(raw_alternatives, list) else []) if str(item or '').strip()]
-                state = self._normalize_media_state(payload.get('state'))
-                if state and room.mode == 'watch':
-                    self._apply_player_state(room, state, '')
+                if room.mode == 'watch' and member.role == 'owner' and isinstance(payload.get('state'), dict):
+                    self._apply_player_state(room, self._normalize_media_state(payload['state']), '')
                 frame = self._normalize_frame_data_url(payload.get('frame'))
                 if room.mode == 'call':
                     if member is not None and member.role == 'guest':
@@ -810,11 +904,13 @@ class TogetherRoomsMethods:
                     self._start_utterance_task(room, utterance_id, self._correct_stt_and_reply(room, text, source=input_source, alternatives=alternatives, image_data_url=frame, utterance_id=utterance_id, speaker_label=speaker_label))
                 else:
                     room_text = f'{speaker_label}说：{text}' if speaker_label else text
-                    self._append_user_watch_event(room, room_text)
+                    self._append_user_watch_event(room, room_text, utterance_id=utterance_id)
                     if room.mode == 'novel':
-                        self._start_room_task(room, self._reply_to_novel_user(room, text, selected_text=selected_text))
+                        self._start_room_task(room, self._reply_to_novel_user(room, text, selected_text=selected_text,
+                                                                              payload=payload))
                     else:
-                        self._start_room_task(room, self._reply_to_user(room, text, image_data_url=frame, speaker_label=speaker_label))
+                        self._start_room_task(room, self._reply_to_user(room, text, image_data_url=frame,
+                            speaker_label=speaker_label, utterance_id=utterance_id, input_source=input_source))
             return
         if message_type == 'audio_utterance':
             self._update_client_time_context(room, payload)
@@ -841,15 +937,37 @@ class TogetherRoomsMethods:
                     frame = ''
             else:
                 frame = ''
-            utterance_id = _single_line(payload.get('utterance_id'), 80) or uuid.uuid4().hex
-            self._start_utterance_task(room, utterance_id, self._transcribe_and_reply(room, audio_bytes, mime_type, image_data_url=frame, utterance_id=utterance_id, speaker_label=(member.display_name or '访客') if member is not None and member.role == 'guest' else ''))
+            utterance_id = payload['utterance_id']
+            self._start_utterance_task(room, utterance_id, self._transcribe_and_reply(room, audio_bytes, mime_type, image_data_url=frame, utterance_id=utterance_id, speaker_label=member.display_name if member is not None and member.role == 'guest' else ''))
+            return
+        if message_type in {'media_access', 'resolve_media'}:
+            request_id = payload.get('request_id', '')
+            if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{0,128}', request_id):
+                await self.send_room_error(room, '这次请求的编号无效', code='invalid_media_request',
+                                           websocket=member.websocket)
+                return
+            receipt = {'request_id': request_id} if request_id else {}
+        if message_type == 'media_access':
+            offer = await offer_media_access(self, room)
+            await self.send_room_payload(room, {
+                **receipt, 'type': 'media_access', 'available': offer is not None,
+                'offer_id': offer.offer_id if offer else '', 'expires_in_seconds': 120 if offer else 0,
+            }, websocket=member.websocket)
             return
         if message_type == 'resolve_media':
+            room.cancel_media_resolution()
+            if room.mode != 'watch':
+                await self.send_room_payload(room, {**receipt, 'type': 'media_error', 'code': 'watch_room_required',
+                                                    'message': '请先进入一起看'}, websocket=member.websocket)
+                return
             page_url = str(payload.get('url') or '').strip()[:2000]
             if not page_url:
-                await self.send_room_payload(room, {'type': 'media_error', 'message': '没有收到需要解析的视频链接'})
+                await self.send_room_payload(room, {**receipt, 'type': 'media_error', 'code': 'missing_media_url',
+                                                    'message': '没有收到需要解析的视频链接'}, websocket=member.websocket)
                 return
-            self._start_media_resolution(room, self._resolve_media_for_room(room, page_url))
+            operation = self._resolve_media_for_room(room, page_url, offer_id=payload.get('offer_id') or '',
+                                                     request_id=request_id)
+            self._spawn_task(room, operation, attr='media_resolution_task', label='视频解析任务失败', warn=True)
             return
         if message_type == 'watch_frame':
             trigger = _single_line(payload.get('trigger'), 40).lower()
@@ -903,6 +1021,8 @@ class TogetherRoomsMethods:
         task.add_done_callback(ensure_operation_closed)
 
     async def send_room_payload(self, room: RoomSession, payload: dict[str, Any], *, websocket: Any=None, exclude_websocket: Any=None) -> bool:
+        turn = current_turn(room)
+        payload = correlated(payload, turn)
         members = self._ensure_room_members(room)
         targets = [websocket] if websocket is not None else [member.websocket for member in members.values() if member.websocket is not None and member.websocket is not exclude_websocket]
         targets = [item for item in targets if item is not None and (not bool(getattr(item, 'closed', False)))]
@@ -910,14 +1030,20 @@ class TogetherRoomsMethods:
             logger.debug('[TogetherCompanion] 房间消息未发送：没有可用 WebSocket: room=%s type=%s', room.room_id[:10], _single_line(payload.get('type'), 40))
             return False
         async with room.send_lock:
+            if not still_current(room, turn):
+                return False
             delivered = False
             for target in targets:
+                if not still_current(room, turn) or self.room_member_for_websocket(room, target) is None:
+                    continue
                 try:
                     await target.send_json(payload, dumps=lambda value: json.dumps(value, ensure_ascii=False))
                     delivered = True
                 except Exception as exc:
-                    logger.warning('[TogetherCompanion] 房间消息发送失败: room=%s type=%s error=%s', room.room_id[:10], _single_line(payload.get('type'), 40), _single_line(exc, 240))
-        return delivered
+                    logger.warning('[TogetherCompanion] 房间消息发送失败: room=%s type=%s error=%s', room.room_id[:10], _single_line(payload.get('type'), 40), type(exc).__name__)
+            if delivered and still_current(room, turn):
+                remember_transcript(room, payload)
+        return delivered and still_current(room, turn)
 
     async def send_room_error(self, room: RoomSession, message: str, *, code: str='room_error', websocket: Any=None) -> None:
         await self.send_room_payload(room, {'type': 'error', 'code': code, 'message': _single_line(message, 500)}, websocket=websocket)
@@ -955,7 +1081,7 @@ class TogetherRoomsMethods:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 读取 AstrBot 历史上下文失败: %s', _single_line(exc, 160))
+            logger.debug('[TogetherCompanion] 读取 AstrBot 历史上下文失败: %s', type(exc).__name__)
 
     @staticmethod
     def prepare_room_for_invitations(room: RoomSession) -> None:

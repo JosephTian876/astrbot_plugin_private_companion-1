@@ -967,7 +967,7 @@ window.CompanionWorkbench = (() => {
         ? "AstrBot 知识库暂不可用" : "暂无 AstrBot 知识库";
       const count = selected.size;
       return `<div class="wb-source-picker" data-wb-source-limit="${e(selectedLimit)}">`
-        + (rows || `<div class="wb-empty-list">${e(empty)}</div>`)
+        + (rows || `<div class="wb-empty-list" role="status" data-search-key="${e(item.name)}">${e(empty)}。请先在 AstrBot 添加可用的知识库，再重新读取。</div>`)
         + `<span class="wb-source-count">已选 ${count} / ${selectedLimit} 项</span></div>`;
     }
     if (item.kind === "text" && item.input === "identity-checklist") {
@@ -1052,7 +1052,7 @@ window.CompanionWorkbench = (() => {
         + chips + "<input class=\"wb-keyword-input\" type=\"text\" data-wb-word-input=\""
         + e(item.name) + "\" maxlength=\"" + e(policy.maxLength || 200)
         + "\" aria-label=\"添加" + e(item.label || "词条") + "\" placeholder=\"" + e(policy.placeholder || "添加词条") + "\""
-        + " title=\"按 Enter 添加\"" + (locked || words.length >= limit ? " disabled" : "") + ">"
+        + (locked ? " disabled" : words.length >= limit ? " readonly title=\"已达上限，移除后可以再添加\"" : " title=\"按 Enter 添加\"") + ">"
         + "<button type=\"button\" class=\"wb-keyword-add\" data-wb-word-add=\"" + e(item.name) + "\""
         + (locked || words.length >= limit ? " disabled" : "") + ">"
         + icon("plus") + "<span>添加</span></button></div>"
@@ -4023,4 +4023,3 @@ window.CompanionWorkbench = (() => {
       } catch { return []; }
     })};
 })();
-

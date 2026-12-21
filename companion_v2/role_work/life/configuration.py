@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import time
+from functools import lru_cache
 import json
 from zoneinfo import ZoneInfo
 
@@ -42,6 +43,7 @@ SLEEP_FIELDS = ROLE_SHARED_LIFE_FIELDS
 AFTERGLOW_MODES = ("auto", "轻", "标准", "明显")
 
 
+@lru_cache(maxsize=1)
 def configuration_fields():
     fields = []
     for name, value in DEFAULTS.items():
@@ -118,9 +120,9 @@ class LifeConfigurationOwner(RoleSharedSettingsOwner):
         return field.field_id == GROUP + ".timezone"
 
     def adopt_window_value_on_write(self, field, changed_fields):
-        if field.field_id in (GROUP + ".timezone_mode", GROUP + ".timezone"):
-            return field.field_id in changed_fields
-        return super().adopt_window_value_on_write(field, changed_fields)
+        # A private reminder or rest preference must not materialize every
+        # inherited sleep setting on the role. Legacy windows remain readable.
+        return field.field_id in changed_fields
 
     def _validate_timezone_mode_changes(self, changes):
         key = GROUP + ".timezone_mode"

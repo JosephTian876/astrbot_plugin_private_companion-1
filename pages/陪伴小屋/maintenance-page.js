@@ -1510,8 +1510,8 @@ window.CompanionMaintenancePage = (() => {
     }
     const clampedTotal = Number(budgetData.clamped_count) || 0;
     const header = '<div class="maint-budget-overview-head">' +
-      '<div><strong>12 项背景模块预算总览（策略值 vs 安全硬上限）</strong>' +
-      '<p>你的设置与程序硬上限严格分离；超出安全上限或父级总预算时自动安全收敛为 <code>effective = min(你的设置, 安全上限)</code>。</p></div>' +
+      '<div><strong>' + number(budgetData.module_count || modules.length) + ' 项背景模块预算总览</strong>' +
+      '<p>点选材料名称可调整用量。安全上限和上级总预算都会影响生效额度。每轮实际用量与截断情况可在本页查看。</p></div>' +
       '<div class="maint-budget-overview-kpis">' +
       '<span>模块 <strong>' + number(budgetData.module_count || modules.length) + '</strong> 个</span>' +
       '<span>参数 <strong>' + number(budgetData.entry_count || 0) + '</strong> 项</span>' +
@@ -1536,6 +1536,9 @@ window.CompanionMaintenancePage = (() => {
         return '<li class="maint-budget-entry' + (entry.clamped ? ' is-clamped' : '') + '" data-budget-field="' + escapeHtml(entry.field_id || entry.key) + '">' +
           '<div class="maint-budget-entry-top">' + labelEl + statusPill + '</div>' +
           '<div class="maint-budget-entry-nums">' +
+          (entry.default != null ? '<span>默认 <b>' + number(entry.default) + '</b> ' + escapeHtml(unit) + '</span>' : '') +
+          (entry.minimum != null ? '<span>最小值 <b>' + number(entry.minimum) + '</b> ' + escapeHtml(unit) + '</span>' : '') +
+          (entry.parent_cap != null ? '<span>上级预算 <b>' + number(entry.parent_cap) + '</b> ' + escapeHtml(unit) + '</span>' : '') +
           '<span>你的设置 <b>' + number(entry.configured) + '</b> ' + escapeHtml(unit) + '</span>' +
           '<span>安全上限 <b>' + number(entry.hard_cap) + '</b> ' + escapeHtml(unit) + '</span>' +
           '<span class="is-effective">实际生效 <b>' + number(entry.effective) + '</b> ' + escapeHtml(unit) + '</span>' +
@@ -1841,11 +1844,15 @@ window.CompanionMaintenancePage = (() => {
       const motion = typeof document !== "undefined" ? document.documentElement?.dataset?.motion : "";
       const reduced = motion === "off" || motion === "low"
         || Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-      root?.querySelector?.(".maint-prompt-editor")?.scrollIntoView?.({
+      (draft || root?.querySelector?.(".maint-prompt-editor"))?.scrollIntoView?.({
         behavior: reduced ? "instant" : "smooth",
-        block: "start",
+        block: "center",
       });
-      draft?.focus?.();
+      draft?.focus?.({preventScroll:true});
+      if(draft){
+        draft.dataset.searchKey="system.prompts."+key;
+        window.CompanionSearchHighlight?.(draft);
+      }
     }
     return true;
   }
@@ -6124,5 +6131,3 @@ window.CompanionMaintenancePage = (() => {
 
   return {mount, unmount, formatCurrencyAmount, setMaintenanceView, selectSystemPrompt};
 })();
-
-

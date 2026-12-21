@@ -21,6 +21,10 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import zoneinfo
 
 from astrbot.api import logger
+from .mobile_lifecycle import finish_before_cancel
+from .mobile_identity import (
+    Rotation, credential_binding, gateway_identity, refresh_credentials, same_session, scoped_identity,
+)
 
 try:
     import aiohttp
@@ -435,10 +439,23 @@ class MobileGatewayAuthV2Mixin:
     """Gateway v2 auth, QR pairing, 30-day sliding refresh, device management,
     presence, and events WebSocket mixed into :class:`MobileGatewayMixin`."""
 
+    def _mobile_capabilities(self) -> dict[str, bool]:
+        return {'refresh_retry_nonce': bool(self._mobile_gateway_id),
+                'health_snapshot_patch': bool(self._mobile_gateway_id and self._mobile_receipts.path),
+                'travel_plan_revision': bool(self._mobile_gateway_id and self._mobile_receipts.path),
+                'location_receipts': bool(self._mobile_gateway_id and self._mobile_receipts.path),
+                'moment_receipts': bool(self._mobile_gateway_id and self._mobile_receipts.path)}
+
     def _mobile_v2_init(self) -> None:
+        try:
+            self._mobile_gateway_id = gateway_identity(getattr(self, 'data_dir', None))
+        except (OSError, ValueError) as error:
+            logger.warning('[RealityCompanion] 网关实例标识不可用 (%s)', type(error).__name__)
+            self._mobile_gateway_id = ''
+        self._mobile_retry_seed = secrets.token_bytes(32)
         self._mobile_refresh_tokens: dict[str, dict[str, Any]] = {}
         self._mobile_revoked_refresh_hashes: set[str] = set()
-        self._mobile_rotated_refresh_devices: dict[str, str] = {}
+        self._mobile_rotated_refresh_devices: dict[str, Rotation] = {}
         self._mobile_pending_locations: dict[str, dict[str, Any]] = {}
         self._mobile_qr_codes: dict[str, dict[str, Any]] = {}
         self._mobile_event_ws_clients: dict[str, set[Any]] = {}
@@ -446,24 +463,24 @@ class MobileGatewayAuthV2Mixin:
         self._mobile_state_disk_protected: bool = False
         self._mobile_state_last_load_error: str = ''
 
-    async def _mobile_v2_stop_cleanup(self) -> None:
+    async def _mobile_close_event_streams(self) -> None:
         sockets: list[Any] = []
         with self._mobile_state_lock:
             for client_set in self._mobile_event_ws_clients.values():
                 sockets.extend(list(client_set))
             self._mobile_event_ws_clients.clear()
             self._mobile_event_ws_meta.clear()
+        if sockets:
+            await asyncio.gather(*(asyncio.wait_for(ws.close(code=1001), timeout=2)
+                                   for ws in sockets if not ws.closed), return_exceptions=True)
+
+    def _mobile_v2_stop_cleanup(self) -> None:
+        with self._mobile_state_lock:
             self._mobile_refresh_tokens.clear()
             self._mobile_revoked_refresh_hashes.clear()
             self._mobile_rotated_refresh_devices.clear()
             self._mobile_pending_locations.clear()
             self._mobile_qr_codes.clear()
-        for ws in sockets:
-            try:
-                if not getattr(ws, 'closed', True):
-                    await ws.close()
-            except Exception:
-                pass
 
     @staticmethod
     def _mobile_json_error_v2(
@@ -573,14 +590,16 @@ class MobileGatewayAuthV2Mixin:
                             origin = (
                                 next((s for s in matching if s.get('snapshot_session_ref') == source_ref), None)
                                 if source_ref else matching[0]
-                            ) or matching[0]
+                            )
+                            if origin is None:
+                                continue
                             self._mobile_snapshot_owner.stamp(user_id, 'location', pending_loc, session=origin)
                             self._mobile_locations[user_id] = pending_loc
         if dirty:
             self._mobile_save_persisted_state()
         return bool(promoted_users)
 
-    def _mobile_store_refresh_token(self, refresh_token: str, entry: dict[str, Any]) -> str:
+    def _mobile_store_refresh_token(self, refresh_token: str, entry: dict[str, Any], *, persist=True) -> str:
         """Persist only the SHA-256 hash of a 30-day sliding refresh token."""
         rt_hash = self._mobile_token_key(refresh_token)
         user_id = _clean_text(entry.get('user_id'), 120)
@@ -612,7 +631,8 @@ class MobileGatewayAuthV2Mixin:
                 existing = [(k, v) for k, v in existing if k != oldest_key]
             self._mobile_refresh_tokens[rt_hash] = stored
             self._mobile_state_disk_protected = False
-        self._mobile_save_persisted_state()
+        if persist:
+            self._mobile_save_persisted_state()
         return rt_hash
 
     def _mobile_issue_device_credentials(
@@ -623,18 +643,24 @@ class MobileGatewayAuthV2Mixin:
         device_id: str = '',
         platform: str = '',
         now: float | None = None,
+        rotation: Rotation | None = None,
+        expected_hash: str = '',
+        host_context: dict | None = None,
     ) -> dict[str, Any]:
         ts = float(time.time() if now is None else now)
         resolved_device_id = _clean_device_id(device_id) or f'dev_{secrets.token_hex(8)}'
         resolved_platform = _clean_client_platform(platform, default='android')
         resolved_name = _clean_text(device_name, 100) or _default_device_name_for_platform(resolved_platform)
-        session_token = secrets.token_urlsafe(32)
-        refresh_token = secrets.token_urlsafe(48)
+        if rotation and rotation.ticket:
+            session_token, refresh_token = refresh_credentials(self._mobile_retry_seed, rotation.ticket)
+        else:
+            session_token, refresh_token = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
         session_expires_at = ts + self._mobile_session_ttl()
         refresh_expires_at = ts + MOBILE_REFRESH_TOKEN_TTL_SECONDS
         rt_hash = self._mobile_token_key(refresh_token)
         session = {
             'user_id': user_id,
+            'pairing_id': rotation.binding[2] if rotation else secrets.token_hex(16),
             'device_id': resolved_device_id,
             'device_name': resolved_name,
             'platform': resolved_platform,
@@ -643,20 +669,32 @@ class MobileGatewayAuthV2Mixin:
             'expires_at': session_expires_at,
             'refresh_token_hash': rt_hash,
         }
-        self._mobile_store_session(session_token, session)
-        refresh_entry = {
-            'user_id': user_id,
-            'device_id': resolved_device_id,
-            'device_name': resolved_name,
-            'platform': resolved_platform,
-            'created_at': ts,
-            'last_used_at': ts,
-            'expires_at': refresh_expires_at,
-            'revoked': False,
-            'snapshot_subject_ref': _clean_text(session.get('snapshot_subject_ref'), 160),
-            'snapshot_context_key': _clean_text(session.get('snapshot_context_key'), 160),
-        }
-        self._mobile_store_refresh_token(refresh_token, refresh_entry)
+        with self._mobile_state_lock:
+            if (self._mobile_runtime_stopped or not self._mobile_enabled() or self._mobile_state_disk_protected
+                    or expected_hash and self._mobile_pairing_scope_hash() != expected_hash):
+                return {}
+            old_sessions = dict(self._mobile_sessions)
+            old_refresh = dict(self._mobile_refresh_tokens)
+            for old_key, old in old_sessions.items():
+                if old.get('user_id') == user_id and old.get('device_id') == resolved_device_id:
+                    if rotation and old.get('snapshot_session_ref') and credential_binding(old) == rotation.binding:
+                        session['snapshot_session_ref'] = old['snapshot_session_ref']
+                    self._mobile_sessions.pop(old_key)
+            self._mobile_store_session(session_token, session, persist=False)
+            refresh_entry = {key: session.get(key, '') for key in (
+                'user_id', 'device_id', 'device_name', 'platform', 'pairing_id', 'created_at',
+                'snapshot_subject_ref', 'snapshot_context_key', 'snapshot_persona_id',
+            )}
+            refresh_entry.update(last_used_at=ts, expires_at=refresh_expires_at, revoked=False)
+            self._mobile_store_refresh_token(refresh_token, refresh_entry, persist=False)
+            changed = host_context is not None and any(
+                (host_context.get(k) or '') != session.get('snapshot_' + k, '')
+                for k in ('subject_ref', 'context_key', 'persona_id'))
+            if (changed or self._mobile_host_auth_state(session) != 'authorized'
+                    or self._mobile_save_persisted_state() is False):
+                self._mobile_sessions, self._mobile_refresh_tokens = old_sessions, old_refresh
+                self._mobile_snapshot_owner.restore_sessions(user_id)
+                return {}
         return {
             'session': session,
             'session_token': session_token,
@@ -676,7 +714,7 @@ class MobileGatewayAuthV2Mixin:
         try:
             api = context_getter() if callable(context_getter) else None
         except Exception as exc:
-            logger.warning('[RealityCompanion] 获取 V2 移动端绑定上下文失败: %s', _clean_text(exc, 160))
+            logger.warning('[RealityCompanion] 获取 V2 移动端绑定上下文失败: %s', type(exc).__name__)
             return None, self._mobile_json_error_v2('暂时无法校验陪伴用户授权', 503, code='host_not_ready')
         checker = getattr(api, 'reality_mobile_context', None) if api is not None else None
         if not callable(checker):
@@ -684,7 +722,7 @@ class MobileGatewayAuthV2Mixin:
         try:
             host_context = checker(user_id)
         except Exception as exc:
-            logger.warning('[RealityCompanion] 校验 V2 移动端绑定用户失败: %s', _clean_text(exc, 160))
+            logger.warning('[RealityCompanion] 校验 V2 移动端绑定用户失败: %s', type(exc).__name__)
             return None, self._mobile_json_error_v2('暂时无法校验陪伴用户授权', 503, code='host_not_ready')
         if (
             not isinstance(host_context, dict)
@@ -699,140 +737,93 @@ class MobileGatewayAuthV2Mixin:
         return await self.mobile_pair()
 
     async def mobile_auth_refresh(self) -> tuple[dict[str, Any], int]:
-        """Rotate a 30-day sliding refresh token into a fresh session + refresh pair."""
-        if self._mobile_runtime_stopped or not self._mobile_enabled():
-            return self._mobile_json_error_v2('移动端网关未启用', 503, code='gateway_disabled')
-        if self._mobile_pair_rate_limited():
-            return self._mobile_json_error_v2('刷新请求过于频繁，请稍后再试', 429, code='rate_limited')
+        """Serialize renewal with sign-out; grant only one pair for a matching 15-second retry."""
         payload = await self._mobile_request_payload()
-        raw_refresh = _clean_text(payload.get('refresh_token'), 260)
-        if not raw_refresh:
-            return self._mobile_json_error_v2('刷新令牌无效', 401, code='refresh_token_invalid')
-        req_device_id = _clean_device_id(payload.get('device_id'))
-        req_device_name = _clean_text(payload.get('device_name'), 100)
-        now = time.time()
-        current_pairing_hash = self._mobile_pairing_scope_hash()
-        candidate_hash = self._mobile_token_key(raw_refresh)
+        return await asyncio.to_thread(self._mobile_rotate_credentials, payload)
 
-        matched_hash = ''
-        matched_entry: dict[str, Any] | None = None
-        expired_hit = False
-        revoked_hit = False
-        reused_hit = False
+    def _mobile_refresh_result(self, creds):
+        data = {key: creds[key] for key in (
+            'session_token', 'session_expires_at', 'refresh_token', 'refresh_expires_at',
+            'device_name', 'platform',
+        )}
+        data.update(scoped_identity(self, creds['session']))
+        data.update(api_version=MOBILE_API_VERSION_V2, capabilities=self._mobile_capabilities())
+        return {'ok': True, 'data': data}, 200
+
+    def _mobile_rotate_credentials(self, payload):
+        error = self._mobile_json_error_v2
+        raw = payload.get('refresh_token')
+        nonce = payload.get('retry_nonce') or ''
+        device = _clean_device_id(payload.get('device_id'))
+        invalid = error('刷新令牌无效或已被吊销', 401, code='refresh_token_invalid')
+        if (not isinstance(raw, str) or not raw or len(raw) > 260 or not raw.isascii()
+                or not isinstance(nonce, str) or len(nonce) > 128 or not nonce.isascii()
+                or (payload.get('device_id') and device != payload['device_id'])):
+            return invalid
+        key = self._mobile_token_key(raw)
         with self._mobile_state_lock:
-            reused_device = self._mobile_rotated_refresh_devices.get(candidate_hash, '')
-            if reused_device:
-                reused_hit = True
-                # RFC 6819 / OAuth2 reuse detection: revoke all active sessions & refresh tokens for this device.
-                for tok_hash, tok_entry in list(self._mobile_refresh_tokens.items()):
-                    if isinstance(tok_entry, dict) and _clean_device_id(tok_entry.get('device_id')) == reused_device:
-                        self._mobile_refresh_tokens.pop(tok_hash, None)
-                        self._mobile_revoked_refresh_hashes.add(tok_hash)
-                for sess_hash, sess_entry in list(self._mobile_sessions.items()):
-                    if isinstance(sess_entry, dict) and _clean_device_id(sess_entry.get('device_id')) == reused_device:
-                        self._mobile_sessions.pop(sess_hash, None)
-            elif candidate_hash in self._mobile_revoked_refresh_hashes:
-                revoked_hit = True
-            else:
-                for stored_hash, item in list(self._mobile_refresh_tokens.items()):
-                    if hmac.compare_digest(stored_hash, candidate_hash):
-                        matched_hash = stored_hash
-                        matched_entry = dict(item) if isinstance(item, dict) else None
-                        break
-                if matched_entry is not None:
-                    if (
-                        matched_entry.get('revoked') is True
-                        or not self._mobile_session_matches_pairing(matched_entry, current_pairing_hash)
-                    ):
-                        self._mobile_refresh_tokens.pop(matched_hash, None)
-                        matched_entry = None
-                        revoked_hit = True
-                    elif _safe_num(matched_entry.get('expires_at')) <= now:
-                        self._mobile_refresh_tokens.pop(matched_hash, None)
-                        matched_entry = None
-                        expired_hit = True
-        self._mobile_reconcile_pending_state()
-        if reused_hit:
-            self._mobile_save_persisted_state(explicit_empty=True)
-            return self._mobile_json_error_v2(
-                '检测到已轮换刷新令牌被重放，已吊销该设备会话，请重新扫码配对',
-                401,
-                code='refresh_token_reused',
-            )
-        if expired_hit:
-            self._mobile_save_persisted_state()
-            return self._mobile_json_error_v2('刷新令牌已过期，请重新扫码配对', 401, code='refresh_token_expired')
-        if revoked_hit or matched_entry is None:
-            if revoked_hit:
-                self._mobile_save_persisted_state()
-            return self._mobile_json_error_v2('刷新令牌无效或已被吊销', 401, code='refresh_token_invalid')
-
-        stored_device_id = _clean_device_id(matched_entry.get('device_id'))
-        if req_device_id and stored_device_id and req_device_id != stored_device_id:
-            return self._mobile_json_error_v2('设备标识与刷新令牌不匹配', 401, code='refresh_token_invalid')
-
-        user_id = _clean_text(matched_entry.get('user_id'), 120)
-        configured_user = self._mobile_allowed_user_id()
-        if configured_user and user_id != configured_user:
-            with self._mobile_state_lock:
-                self._mobile_refresh_tokens.pop(matched_hash, None)
-                self._mobile_revoked_refresh_hashes.add(matched_hash)
-            self._mobile_save_persisted_state(explicit_empty=True)
-            return self._mobile_json_error_v2('绑定用户已变更，请重新配对', 401, code='refresh_token_invalid')
-
-        _host_context, host_err = self._mobile_verify_v2_pairing_user(user_id)
-        if host_err is not None:
-            if host_err[1] == 403:
-                with self._mobile_state_lock:
-                    self._mobile_refresh_tokens.pop(matched_hash, None)
-                    self._mobile_revoked_refresh_hashes.add(matched_hash)
+            if self._mobile_runtime_stopped or not self._mobile_enabled():
+                return error('移动端网关未启用', 503, code='gateway_disabled')
+            now = time.time()
+            rotation = self._mobile_rotated_refresh_devices.get(key)
+            if rotation is not None:
+                repeated = rotation.repeat(self, key, nonce, device, now)
+                if repeated:
+                    return self._mobile_refresh_result(repeated)
+            if self._mobile_pair_rate_limited():
+                return error('刷新请求过于频繁，请稍后再试', 429, code='rate_limited')
+            if rotation is not None:
+                # Reuse only revokes the original pairing. A later pairing can have the same device name and ID.
+                if device and device != rotation.binding[1]:
+                    return invalid
+                for collection in (self._mobile_sessions, self._mobile_refresh_tokens):
+                    for item_key, item in list(collection.items()):
+                        if credential_binding(item) == rotation.binding:
+                            collection.pop(item_key)
+                self._mobile_snapshot_owner.session_changed(rotation.binding[0])
                 self._mobile_save_persisted_state(explicit_empty=True)
-            return host_err
-
-        device_id = stored_device_id or req_device_id or f'dev_{secrets.token_hex(8)}'
-        req_platform = payload.get('platform') or payload.get('client_platform') or matched_entry.get('platform')
-        resolved_platform = _clean_client_platform(req_platform, default='android')
-        device_name = (
-            req_device_name
-            or _clean_text(matched_entry.get('device_name'), 100)
-            or _default_device_name_for_platform(resolved_platform)
-        )
-        with self._mobile_state_lock:
-            self._mobile_refresh_tokens.pop(matched_hash, None)
-            self._mobile_rotated_refresh_devices[matched_hash] = device_id
+                return error('当前凭证已轮换，请重新配对', 401, code='refresh_token_reused')
+            previous = self._mobile_refresh_tokens.get(key)
+            if not previous or previous.get('revoked') or key in self._mobile_revoked_refresh_hashes:
+                return invalid
+            pairing_hash = self._mobile_pairing_scope_hash()
+            if not self._mobile_session_matches_pairing(previous, pairing_hash):
+                return invalid
+            if _safe_num(previous.get('expires_at')) <= now:
+                self._mobile_refresh_tokens.pop(key)
+                self._mobile_save_persisted_state(explicit_empty=True)
+                return error('刷新令牌已过期，请重新配对', 401, code='refresh_token_expired')
+            uid, original_device, _ = credential_binding(previous)
+            if not uid or not original_device or (device and original_device != device):
+                return invalid
+            auth_state = self._mobile_host_auth_state(previous)
+            if auth_state == 'pending':
+                return error('小屋暂时无法核实原配对', 503, code='host_not_ready')
+            if auth_state != 'authorized':
+                self._mobile_refresh_tokens.pop(key)
+                self._mobile_save_persisted_state(explicit_empty=True)
+                return invalid
+            host, problem = self._mobile_verify_v2_pairing_user(uid)
+            if problem:
+                return problem
+            if (host.get('context_key') != previous.get('snapshot_context_key')
+                    or host.get('subject_ref') != previous.get('snapshot_subject_ref')
+                    or previous.get('snapshot_persona_id') and host.get('persona_id') != previous['snapshot_persona_id']):
+                return invalid
+            previous['pairing_id'] = previous.get('pairing_id') or secrets.token_hex(16)
+            rotation = Rotation.capture(previous, key, nonce if device else '')
+            creds = self._mobile_issue_device_credentials(
+                uid, device_id=original_device, platform=previous.get('platform', ''),
+                device_name=_clean_text(payload.get('device_name'), 100) or previous.get('device_name', ''),
+                now=now, rotation=rotation, expected_hash=pairing_hash, host_context=host,
+            )
+            if not creds:
+                return error('续期未能保存，请稍后再试', 503, code='mobile_state_unavailable')
+            self._mobile_rotated_refresh_devices[key] = rotation
             if len(self._mobile_rotated_refresh_devices) > 256:
-                for stale_key in list(self._mobile_rotated_refresh_devices.keys())[:64]:
-                    self._mobile_rotated_refresh_devices.pop(stale_key, None)
-            for old_sess_hash, old_sess in list(self._mobile_sessions.items()):
-                if (
-                    isinstance(old_sess, dict)
-                    and _clean_text(old_sess.get('user_id'), 120) == user_id
-                    and _clean_device_id(old_sess.get('device_id')) == device_id
-                ):
-                    self._mobile_sessions.pop(old_sess_hash, None)
-
-        creds = self._mobile_issue_device_credentials(
-            user_id,
-            device_name=device_name,
-            device_id=device_id,
-            platform=resolved_platform,
-            now=now,
-        )
-        self._mobile_pair_rate_limited(succeeded=True)
-        return ({
-            'ok': True,
-            'data': {
-                'api_version': MOBILE_API_VERSION_V2,
-                'user_id': user_id,
-                'device_id': creds['device_id'],
-                'device_name': creds['device_name'],
-                'platform': creds['platform'],
-                'session_token': creds['session_token'],
-                'session_expires_at': creds['session_expires_at'],
-                'refresh_token': creds['refresh_token'],
-                'refresh_expires_at': creds['refresh_expires_at'],
-            },
-        }, 200)
+                self._mobile_rotated_refresh_devices.pop(next(iter(self._mobile_rotated_refresh_devices)))
+            self._mobile_pair_rate_limited(succeeded=True)
+            return self._mobile_refresh_result(creds)
 
     def _mobile_list_devices_for_user(
         self,
@@ -909,6 +900,8 @@ class MobileGatewayAuthV2Mixin:
                 if rt.get('revoked') is True or _safe_num(rt.get('expires_at')) <= now:
                     continue
                 if not self._mobile_session_matches_pairing(rt, current_pairing_hash):
+                    continue
+                if self._mobile_host_auth_state(rt) != 'authorized':
                     continue
                 dev_id = _clean_device_id(rt.get('device_id')) or f'rt_{rt_hash[:12]}'
                 rt_exp = _safe_num(rt.get('expires_at'))
@@ -996,8 +989,9 @@ class MobileGatewayAuthV2Mixin:
                     meta = self._mobile_event_ws_meta.get(id(ws), {})
                     if meta.get('device_id') == target_dev:
                         sockets_to_close.append(ws)
+        saved = True
         if sessions_revoked or refresh_revoked:
-            self._mobile_save_persisted_state(explicit_empty=True)
+            saved = self._mobile_save_persisted_state(explicit_empty=True) is not False
             for ws in sockets_to_close:
                 try:
                     loop = asyncio.get_running_loop()
@@ -1007,6 +1001,7 @@ class MobileGatewayAuthV2Mixin:
                     pass
         return {
             'found': bool(sessions_revoked or refresh_revoked),
+            'persisted': saved,
             'device_id': target_dev,
             'sessions_revoked': sessions_revoked,
             'refresh_tokens_revoked': refresh_revoked,
@@ -1026,6 +1021,7 @@ class MobileGatewayAuthV2Mixin:
                     affected_users.add(_clean_text(rt.get('user_id'), 120))
             self._mobile_sessions.clear()
             self._mobile_refresh_tokens.clear()
+            self._mobile_rotated_refresh_devices.clear()
             self._mobile_qr_codes.clear()
             self._mobile_state_disk_protected = False
             for uid in affected_users:
@@ -1045,11 +1041,18 @@ class MobileGatewayAuthV2Mixin:
         if not auth:
             return self._mobile_json_error_v2('未授权的移动端请求', 401, code='unauthorized')
         payload = await self._mobile_request_payload()
+        if not same_session(auth, self._mobile_authorize()):
+            return self._mobile_json_error_v2('当前配对已变更', 401, code='session_replaced')
         device_id = _clean_device_id(payload.get('device_id'))
-        if not device_id:
+        if not device_id or device_id != payload.get('device_id'):
             return self._mobile_json_error_v2('请提供有效的 device_id', 400, code='device_id_required')
         user_id = _clean_text(auth.get('user_id'), 120)
+        return self._mobile_revoke_result(user_id, device_id)
+
+    def _mobile_revoke_result(self, user_id, device_id):
         res = self._mobile_revoke_device_for_user(user_id, device_id)
+        if not res['persisted']:
+            return self._mobile_json_error_v2('无法确认设备撤销状态', 503, code='mobile_state_unavailable')
         if not res['found']:
             return self._mobile_json_error_v2('未找到该已配对设备', 404, code='device_not_found')
         return ({'ok': True, 'data': {'revoked': True, **res}}, 200)
@@ -1059,13 +1062,10 @@ class MobileGatewayAuthV2Mixin:
         if not auth:
             return self._mobile_json_error_v2('未授权的移动端请求', 401, code='unauthorized')
         clean_id = _clean_device_id(device_id)
-        if not clean_id:
+        if not clean_id or clean_id != device_id:
             return self._mobile_json_error_v2('请提供有效的 device_id', 400, code='device_id_required')
         user_id = _clean_text(auth.get('user_id'), 120)
-        res = self._mobile_revoke_device_for_user(user_id, clean_id)
-        if not res['found']:
-            return self._mobile_json_error_v2('未找到该已配对设备', 404, code='device_not_found')
-        return ({'ok': True, 'data': {'revoked': True, **res}}, 200)
+        return self._mobile_revoke_result(user_id, clean_id)
 
     async def _mobile_aiohttp_delete_device(self, aio_request: Any) -> Any:
         device_id = _clean_device_id(aio_request.match_info.get('device_id', ''))
@@ -1364,7 +1364,7 @@ class MobileGatewayAuthV2Mixin:
         configured_user = self._mobile_allowed_user_id() or _clean_text(matched_entry.get('user_id'), 120)
         if not configured_user:
             return self._mobile_json_error_v2('未配置可配对的主要用户 ID', 400, code='user_not_configured')
-        if requested_user and requested_user != configured_user:
+        if matched_entry.get('user_id') != configured_user or (requested_user and requested_user != configured_user):
             return self._mobile_json_error_v2('请求绑定的用户与网关配置不一致', 403, code='user_mismatch')
 
         _host_ctx, host_err = self._mobile_verify_v2_pairing_user(configured_user)
@@ -1380,8 +1380,10 @@ class MobileGatewayAuthV2Mixin:
             device_name=_clean_text(payload.get('device_name'), 100) or _default_device_name_for_platform(req_platform),
             device_id=_clean_device_id(payload.get('device_id')),
             platform=req_platform,
-            now=now,
+            now=now, host_context=_host_ctx, expected_hash=matched_entry['pairing_hash'],
         )
+        if not creds:
+            return self._mobile_json_error_v2('无法保存配对，请稍后重试', 503, code='mobile_state_unavailable')
         with self._mobile_state_lock:
             if matched_hash in self._mobile_qr_codes:
                 self._mobile_qr_codes[matched_hash]['claimed_device_id'] = creds['device_id']
@@ -1398,11 +1400,9 @@ class MobileGatewayAuthV2Mixin:
         result['data']['platform'] = creds['platform']
         result['data']['api_version'] = MOBILE_API_VERSION_V2
         result['data']['role_name'] = _clean_text(persona_info.get('bot_name'), 24)
-        logger.info(
-            '[RealityCompanion] Android 移动端已通过二维码完成配对: user=%s device=%s',
-            configured_user,
-            creds['device_id'],
-        )
+        if not self._mobile_authorize(token=creds['session_token']):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        logger.info('[RealityCompanion] 扫码配对已完成')
         return (result, 200)
 
     # ------------------------------------------------------------------
@@ -1550,7 +1550,8 @@ class MobileGatewayAuthV2Mixin:
         data = await self._mobile_build_presence(user_id)
         return ({'ok': True, 'data': data}, 200)
 
-    def _mobile_broadcast_event(self, user_id: str, event_type: str, data: dict[str, Any]) -> int:
+    def _mobile_broadcast_event(self, user_id: str, event_type: str, data: dict[str, Any], *,
+                                window_id: str = '', authorized=None) -> int:
         uid = _clean_text(user_id, 120)
         if not uid:
             return 0
@@ -1558,10 +1559,14 @@ class MobileGatewayAuthV2Mixin:
             clients = [
                 (ws, self._mobile_event_ws_meta.get(id(ws), {}).get('loop'))
                 for ws in self._mobile_event_ws_clients.get(uid, ())
+                if not window_id or self._mobile_event_ws_meta.get(id(ws), {}).get('window_id') == window_id
             ]
         if not clients:
             return 0
-        payload = json.dumps({'type': event_type, 'data': data, 'ts': time.time()}, ensure_ascii=False)
+        try:
+            payload = json.dumps({'type': event_type, 'data': data, 'ts': time.time()}, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return 0
 
         def _forget(ws: Any) -> None:
             with self._mobile_state_lock:
@@ -1574,6 +1579,21 @@ class MobileGatewayAuthV2Mixin:
             try:
                 with self._mobile_state_lock:
                     registered = ws in self._mobile_event_ws_clients.get(uid, ())
+                    meta = self._mobile_event_ws_meta.get(id(ws), {})
+                key = meta.get('session_key')
+                if key and not self._mobile_is_session_key_active(key):
+                    _forget(ws)
+                    await ws.close(code=4001, message=b'session_inactive')
+                    return
+                if window_id:
+                    if not key or meta.get('window_id') != window_id or not callable(authorized):
+                        return
+                    try:
+                        allowed = bool(authorized())
+                    except Exception:
+                        return
+                    if not allowed:
+                        return
                 if registered and not getattr(ws, 'closed', True):
                     await ws.send_str(payload)
             except Exception:
@@ -1630,6 +1650,9 @@ class MobileGatewayAuthV2Mixin:
         session_token = self._extract_explicit_aiohttp_token(aio_request, allow_query_token=True)
         ws = web.WebSocketResponse(heartbeat=25.0, autoping=True, max_msg_size=65536)
         await ws.prepare(aio_request)
+        if not self._mobile_authorize(token=session_token):
+            await ws.close(code=4001, message=b'session_inactive')
+            return ws
 
         evicted_ws = None
         with self._mobile_state_lock:
@@ -1642,6 +1665,8 @@ class MobileGatewayAuthV2Mixin:
             self._mobile_event_ws_meta[id(ws)] = {
                 'user_id': user_id,
                 'device_id': device_id,
+                'session_key': self._mobile_token_key(session_token) if auth.get('snapshot_context_key') else '',
+                'window_id': auth.get('snapshot_context_key', ''),
                 'loop': asyncio.get_running_loop(),
                 'connected_at': time.time(),
             }
@@ -1659,6 +1684,11 @@ class MobileGatewayAuthV2Mixin:
             })
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
+                    current_auth = self._mobile_authorize(token=session_token)
+                    if not current_auth:
+                        await ws.send_json({'ok': False, 'code': 'unauthorized'})
+                        await ws.close(code=4001, message=b'session_inactive')
+                        break
                     raw = msg.data.strip()
                     if raw.lower() == 'ping':
                         await ws.send_json({'type': 'pong', 'server_time': time.time()})
@@ -1673,6 +1703,9 @@ class MobileGatewayAuthV2Mixin:
                             await ws.send_json({'type': 'pong', 'server_time': time.time()})
                         elif mtype == 'request_presence':
                             presence = await self._mobile_build_presence(user_id)
+                            if not self._mobile_authorize(token=session_token):
+                                await ws.close(code=4001, message=b'session_inactive')
+                                break
                             await ws.send_json({'type': 'presence_update', 'data': presence})
                         elif mtype == 'ext_action':
                             ns = _clean_text(parsed.get('namespace'), 65).lower()
@@ -1683,18 +1716,13 @@ class MobileGatewayAuthV2Mixin:
                                 'namespace': ns,
                                 'action': act,
                             }
-                            current_auth = self._mobile_authorize(token=session_token)
-                            if not current_auth:
-                                body, _ = self._mobile_json_error_v2(
-                                    '未授权的移动端请求', 401, code='unauthorized',
-                                )
-                                await ws.send_json({**reply, **body})
-                                await ws.close(code=4001, message=b'session_inactive')
-                                break
-                            body, _ = await self._mobile_invoke_extension_action(
+                            body, _ = await finish_before_cancel(self._mobile_invoke_extension_action(
                                 ns, act, parsed.get('data', {}), auth=current_auth,
                                 session_token=session_token,
-                            )
+                            ))
+                            if not self._mobile_authorize(token=session_token):
+                                await ws.close(code=4001, message=b'session_inactive')
+                                break
                             if body['ok']:
                                 body = {'ok': True, 'data': body['data']['result']}
                             await ws.send_json({**reply, **body})

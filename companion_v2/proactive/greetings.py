@@ -295,9 +295,9 @@ class GreetingContactEvents:
                 role_local = at.astimezone(ZoneInfo(tz_policy.effective_role_timezone))
                 role_period = period_label(role_local.hour)
                 cross_tz_hint = (
-                    f"（对方时区 {tz_policy.user_timezone} 的问候窗口；角色自身当前当地时间为 "
+                    f"（异地时区问候，按对方的 {tz_policy.user_timezone} 安排。角色当地时间为 "
                     f"{role_local.strftime('%H:%M')}（{role_period}，{tz_policy.effective_role_timezone}），"
-                    "不要因为对方的时段而写成角色刚醒或刚起床。）"
+                    "切勿因对方是早上就写成角色刚醒或刚起床。）"
                 )
             summary = (
                 f"现在是本地日期 {marker['local_date']} 的「{topic}」时段：{why}。"

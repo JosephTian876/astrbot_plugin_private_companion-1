@@ -7,6 +7,7 @@
 
   const STATUS_META = {
     sent: {label: "已送达", cls: "is-ok"},
+    generated: {label: "已出图", cls: "is-ok"},
     skipped: {label: "已跳过", cls: "is-warn"},
     failed: {label: "投递失败", cls: "is-risk"},
     queued: {label: "等待回执", cls: "is-accent"},
@@ -17,6 +18,7 @@
     outbound: "回复发送",
     proactive: "主动联系",
     background: "后台投递",
+    image: "生图回执",
   };
   const SCOPE_LABELS = {
     private: "私聊",
@@ -26,6 +28,7 @@
   };
   const OWNER_LABELS = {
     "conversation.reply": "前台对话回复",
+    "image.nai": "NAI 生图",
     "proactive.contact": "主动联系",
     "proactive.greeting": "主动问候",
     "inbound.intake": "入站准入过滤",
@@ -34,6 +37,20 @@
   };
   const REASON_LABELS = {
     native_reply_sent: "回复已正常送达",
+    image_result_received: "已收到产物，发送情况请看对应聊天记录",
+    image_request_pending: "正在等待生图结果",
+    nai_connect_failed: "连接生图服务失败",
+    nai_generation_timed_out: "等待生图结果超时",
+    nai_generation_failed: "生图调用未完成",
+    nai_generation_unconfirmed: "原任务缺少确定回执",
+    nai_upstream_unavailable: "上游服务暂不可用",
+    nai_request_rejected: "上游拒绝了请求参数",
+    nai_upstream_policy_blocked: "上游额度或策略限制",
+    nai_plugin_unavailable: "生图插件或授权不可用",
+    backend_rate_limited: "上游限流",
+    nai_output_unavailable: "无法读取已生成的文件",
+    nai_output_invalid: "图片解码失败",
+    image_usage_unavailable: "无法核实费用上限，已停止调用",
     completed_without_send: "本轮已生成但未触发发送",
     merged_into_newer_turn: "已并入后续连续消息一并回复",
     native_generation_failed: "回复生成异常中断",
@@ -110,12 +127,13 @@
     const summary = data?.summary || {total: 0, sent: 0, skipped: 0, failed: 0, queued: 0, unknown: 0, avg_latency_ms: null, p95_latency_ms: null};
     const items = Array.isArray(data?.items) ? data.items : [];
 
+    const images = data?.kind === "image";
     const kpiHtml = `
       <div class="audit-kpi-grid" aria-label="投递审计汇总">
         <div class="audit-kpi-card"><span>近期记录</span><strong>${escapeHtml(summary.total || 0)}</strong></div>
-        <div class="audit-kpi-card is-ok"><span>已送达</span><strong>${escapeHtml(summary.sent || 0)}</strong></div>
-        <div class="audit-kpi-card is-warn"><span>已跳过</span><strong>${escapeHtml(summary.skipped || 0)}</strong></div>
-        <div class="audit-kpi-card is-risk"><span>投递失败</span><strong>${escapeHtml(summary.failed || 0)}</strong></div>
+        <div class="audit-kpi-card is-ok"><span>${images ? "已出图" : "已送达"}</span><strong>${escapeHtml((images ? summary.generated : summary.sent) || 0)}</strong></div>
+        ${images ? "" : `<div class="audit-kpi-card is-warn"><span>已跳过</span><strong>${escapeHtml(summary.skipped || 0)}</strong></div>`}
+        <div class="audit-kpi-card is-risk"><span>${images ? "未执行" : "投递失败"}</span><strong>${escapeHtml(summary.failed || 0)}</strong></div>
         <div class="audit-kpi-card"><span>等待回执</span><strong>${escapeHtml(summary.queued || 0)}</strong></div>
         <div class="audit-kpi-card"><span>待核实</span><strong>${escapeHtml(summary.unknown || 0)}</strong></div>
         <div class="audit-kpi-card"><span>平均 / P95 耗时</span><strong>${escapeHtml(formatLatency(summary.avg_latency_ms))} / ${escapeHtml(formatLatency(summary.p95_latency_ms))}</strong></div>
@@ -123,7 +141,8 @@
     `;
 
     if (!items.length) {
-      return kpiHtml + '<div class="audit-empty">当前筛选条件下暂无收发与主动投递审计记录。</div>';
+      return kpiHtml + (images ? '<div class="audit-empty">未查到匹配的生图记录。请检查筛选范围或核对原请求编号。</div>'
+        : '<div class="audit-empty">当前筛选条件下暂无收发与主动投递审计记录。</div>');
     }
 
     const rowsHtml = items.map(item => {
@@ -131,9 +150,22 @@
       const kindLabel = KIND_LABELS[item.kind] || "其他事件";
       const scopeLabel = SCOPE_LABELS[item.scope_kind] || "未知";
       const reasonText = formatReason(item.reason_code);
+      const http = images && Number.isInteger(item.http_status) ? ` · HTTP ${item.http_status}` : "";
+      const pending = images && item.status === "unknown";
+      const trace = images && /^image-model-[0-9a-f]{64}$/.test(item.id)
+        ? `<button class="audit-btn audit-review" type="button" data-audit-review="${item.id}">复查原任务 · ${item.id.slice(-8)}</button>` : "";
       const ownerText = formatOwner(item.owner);
       const rawReasonAttr = item.reason_code ? ` title="诊断码：${escapeHtml(item.reason_code)}"` : "";
       const rawOwnerAttr = item.owner ? ` title="${escapeHtml(item.owner)}"` : "";
+      if (images) return `
+        <li class="audit-image-entry">
+          <div><time class="audit-code">${escapeHtml(formatTime(item.timestamp))}</time>
+            <strong${rawReasonAttr}>${escapeHtml(reasonText + http)}</strong>
+            <span class="audit-code">${escapeHtml(ownerText)} · ${escapeHtml(scopeLabel)} · ${escapeHtml(formatLatency(item.latency_ms))}</span>
+          </div>
+          <div><span class="audit-pill ${st.cls}">${item.status === "failed" ? "未执行" : escapeHtml(st.label)}</span>
+            ${pending ? '<small class="audit-pending">费用未核实，未自动重试。</small>' : ""}${trace}</div>
+        </li>`;
       return `
         <tr>
           <td class="audit-nowrap">${escapeHtml(formatTime(item.timestamp))}</td>
@@ -147,6 +179,7 @@
       `;
     }).join("");
 
+    if (images) return kpiHtml + `<ol class="audit-images" aria-label="生图回执">${rowsHtml}</ol>`;
     return kpiHtml + `
       <div class="audit-table-wrap">
         <table class="audit-table" aria-label="投递审计时间线">
@@ -193,7 +226,10 @@
 
   function render() {
     if (!root || !state) return;
+    const active = root.ownerDocument?.activeElement;
+    const focus = active && root.contains(active) ? active.id || active.dataset?.auditReview : "";
     const scopes = Array.isArray(state.data?.scopes) ? state.data.scopes : [];
+    const images = state.kind === "image";
     const scopeOptions = [
       `<option value="all"${state.scope === "all" ? " selected" : ""}>全部范围</option>`,
       `<option value="private"${state.scope === "private" ? " selected" : ""}>仅私聊</option>`,
@@ -215,6 +251,7 @@
             <p>集中排查入站消息、前台回复与主动联系的送达状态、跳过原因与耗时分布，只读呈现不影响线上收发。</p>
           </div>
           <div class="audit-panel-actions">
+            ${images && state.q.startsWith("image-model-") ? '<button type="button" class="audit-btn" data-audit-recent>返回近期回执</button>' : ""}
             <button type="button" class="audit-btn is-primary" data-audit-refresh>刷新账本</button>
           </div>
         </header>
@@ -226,7 +263,8 @@
           <div class="audit-field">
             <label for="auditKind">事件类型</label>
             <select id="auditKind" data-audit-kind>
-              <option value="all"${state.kind === "all" ? " selected" : ""}>全部类型</option>
+              <option value="all"${state.kind === "all" ? " selected" : ""}>全部收发</option>
+              <option value="image"${images ? " selected" : ""}>生图回执</option>
               <option value="inbound"${state.kind === "inbound" ? " selected" : ""}>入站消息</option>
               <option value="outbound"${state.kind === "outbound" ? " selected" : ""}>回复发送</option>
               <option value="proactive"${state.kind === "proactive" ? " selected" : ""}>主动联系</option>
@@ -234,12 +272,13 @@
             </select>
           </div>
           <div class="audit-field">
-            <label for="auditStatus">投递状态</label>
+            <label for="auditStatus">${images ? "生图状态" : "投递状态"}</label>
             <select id="auditStatus" data-audit-status>
               <option value="all"${state.status === "all" ? " selected" : ""}>全部状态</option>
-              <option value="sent"${state.status === "sent" ? " selected" : ""}>已送达</option>
-              <option value="skipped"${state.status === "skipped" ? " selected" : ""}>已跳过</option>
-              <option value="failed"${state.status === "failed" ? " selected" : ""}>投递失败</option>
+              ${images ? `<option value="generated"${state.status === "generated" ? " selected" : ""}>已出图</option>`
+                : `<option value="sent"${state.status === "sent" ? " selected" : ""}>已送达</option>
+                   <option value="skipped"${state.status === "skipped" ? " selected" : ""}>已跳过</option>`}
+              <option value="failed"${state.status === "failed" ? " selected" : ""}>${images ? "未执行" : "投递失败"}</option>
               <option value="queued"${state.status === "queued" ? " selected" : ""}>等待回执</option>
               <option value="unknown"${state.status === "unknown" ? " selected" : ""}>待核实</option>
             </select>
@@ -250,10 +289,15 @@
           </div>
           <button type="button" class="audit-btn" data-audit-apply>筛选</button>
         </section>
+        ${images ? '<p class="audit-status-bar">查看近期模型调用中的 NAI 回执。复查只读取本地原任务，不会重新生图或发送。上游费用请以服务商账单为准。</p>' : ""}
         ${notice}
-        ${renderLedgerMarkup(state.data)}
+        ${state.data ? renderLedgerMarkup(state.data) : ""}
       </div>
     `;
+    if (focus && /^[a-zA-Z0-9-]+$/.test(focus)) {
+      const control = root.querySelector(`#${focus},[data-audit-review="${focus}"]`);
+      control?.focus({preventScroll: true});
+    }
   }
 
   async function load() {
@@ -288,6 +332,18 @@
 
   function onClick(event) {
     if (!state) return;
+    if (event.target.closest("[data-audit-recent]")) {
+      state.q = "";
+      void load();
+      return;
+    }
+    const review = event.target.closest("[data-audit-review]");
+    if (review && state.kind === "image") {
+      state.q = review.dataset.auditReview;
+      state.status = "all";
+      void load();
+      return;
+    }
     if (event.target.closest("[data-audit-refresh]") || event.target.closest("[data-audit-apply]")) {
       void load();
     }
@@ -300,6 +356,11 @@
       state.scope = el.value;
       void load();
     } else if (el.matches("[data-audit-kind]")) {
+      if ((state.kind === "image") !== (el.value === "image")) {
+        state.status = state.scope = "all";
+        state.q = "";
+        state.data = null;
+      }
       state.kind = el.value;
       void load();
     } else if (el.matches("[data-audit-status]")) {

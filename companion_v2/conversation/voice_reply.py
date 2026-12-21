@@ -414,7 +414,7 @@ class VoiceReplyPolicy:
     asmr_qq_stereo_mode: str = "voice_bubble_mono_safe"
     asmr_room_tone: str = "off"
     # 群聊语音漂移衔接方式（persona_llm / minimal / off）、群聊自发语音超时放弃秒数与流式读取空闲超时秒数。
-    drift_bridge_mode: str = "persona_llm"
+    drift_bridge_mode: str = "off"
     group_ambient_max_stale_seconds: int = 55
     stream_read_idle_timeout_seconds: int = 20
 
@@ -1887,6 +1887,14 @@ def classify_voice_intent_tier(
     slot_context=None,
 ) -> VoiceIntentTier:
     """Classify a voice turn into EXPLICIT vs AMBIENT using strictly structured signals (zero wordlists)."""
+    if isinstance(slot_context, dict):
+        # A group reply can serve different senders with opposite voice intents.
+        explicit_request = slot_context.get("slot_voice_explicit_request", slot_context.get("voice_explicit_request"))
+        primary_mention = slot_context.get("slot_voice_primary_mention", slot_context.get("voice_primary_mention"))
+        turn_intent_bundle = slot_context.get("slot_laya_turn_bundle", slot_context.get("laya_turn_bundle"))
+        gate = slot_context.get("slot_voice_gate") or slot_context.get("voice_gate")
+        if isinstance(gate, dict) and gate.get("tier") == "explicit_override":
+            return VoiceIntentTier.EXPLICIT
     if explicit_request or primary_mention or singing:
         return VoiceIntentTier.EXPLICIT
     if isinstance(policy, VoiceReplyPolicy) and policy.trigger_mode == "request":
@@ -1900,17 +1908,6 @@ def classify_voice_intent_tier(
             return VoiceIntentTier.EXPLICIT
         if bundle.has_head("voice_lang") and bundle.voice_lang not in {"", "auto"}:
             return VoiceIntentTier.EXPLICIT
-
-    if isinstance(slot_context, dict):
-        if slot_context.get("voice_explicit_request") or slot_context.get("voice_primary_mention"):
-            return VoiceIntentTier.EXPLICIT
-        slot_gate = slot_context.get("voice_gate") or slot_context.get("slot_voice_gate")
-        if isinstance(slot_gate, dict) and slot_gate.get("tier") == "explicit_override":
-            return VoiceIntentTier.EXPLICIT
-        slot_bundle = coerce_turn_intent_bundle(slot_context.get("laya_turn_bundle"))
-        if slot_bundle is not None and slot_bundle.is_authoritative:
-            if slot_bundle.has_head("media_request") and slot_bundle.media_request in {"voice", "voice_sing"}:
-                return VoiceIntentTier.EXPLICIT
 
     # Inspect structured delivery cues / ASMR markup tags on authored speech.
     candidates = [speech] if isinstance(speech, str) and speech else []

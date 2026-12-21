@@ -7,8 +7,10 @@ untrusted plugin code needs process isolation and is not supported by this runne
 from __future__ import annotations
 
 import asyncio
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 import inspect
 from logging import getLogger
 from time import perf_counter
@@ -16,6 +18,7 @@ from types import MappingProxyType
 from typing import Awaitable, Callable, Mapping
 
 from companion_v2.foundation.outcome import Outcome
+from companion_v2.identity_policy.models import FailureCode as IdentityFailure
 
 from .models import Lane, QUEUED, TaskClaim, TaskDeferred, TaskError, TaskRecord, TaskResult, require
 from .service import TaskSupervisor
@@ -38,6 +41,21 @@ _SAFE_ERROR_DETAIL_KEYS = (
     "upstream_error_type",
     "hint",
 )
+
+
+_PERMISSION_FAILURES = frozenset(code.value for code in IdentityFailure) | {
+    "permission_changed", "authorization_missing", "role_binding_changed", "task_context_mismatch",
+    "group_task_audience_required", "private_task_required", "group_action_unavailable",
+}
+
+
+def _stop_reason(code):
+    """Keep stop states bounded. RunResult carries the specific owner validation code."""
+    if code == "task_attempt_expired":
+        return "timeout"
+    if code == "task_cancellation_requested":
+        return "cancelled"
+    return "permission_changed" if code in _PERMISSION_FAILURES else "worker_error"
 
 
 def _safe_error_detail_suffix(error: BaseException) -> str:
@@ -109,12 +127,42 @@ class TaskRun:
         return require(self.supervisor.record_operation(self.claim, operation_id))
 
 
+async def _run_db(fn, *args, **kwargs):
+    """Run a synchronous SQLite supervisor call on a worker thread cleanly under cancellation.
+
+    Shields the worker thread future and awaits its completion before propagating
+    ``CancelledError`` so an in-flight claim/abandon/stop settles deterministically.
+    """
+    loop = asyncio.get_running_loop()
+    ctx = copy_context()
+    fut = loop.run_in_executor(None, partial(ctx.run, fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        try:
+            await fut
+        except BaseException:
+            pass
+        raise
+
+
+def _preselected(outcome):
+    def _select():
+        return outcome
+
+    _select._is_preselected = True
+    return _select
+
+
 class _TaskRunner:
     def __init__(self, supervisor: TaskSupervisor,
                  handlers: Mapping[str, Callable[[TaskRun], Awaitable[TaskResult]]], *,
-                 check_interval: float = 0.05, stop_grace: float = 0.1):
+                 check_interval: float = 0.05, stop_grace: float = 0.1,
+                 offload_supervisor: bool = True):
         if not 0.001 <= check_interval <= 1 or not 0 <= stop_grace <= 1:
             raise ValueError("runner cancellation intervals must be bounded")
+        if type(offload_supervisor) is not bool:
+            raise ValueError("supervisor offload must be an explicit boolean choice")
         if (not handlers or not set(handlers).issubset(supervisor.registrations)
                 or not all(inspect.iscoroutinefunction(h) for h in handlers.values())):
             raise ValueError("handlers must be registered trusted asynchronous functions")
@@ -122,9 +170,15 @@ class _TaskRunner:
         self.handlers = MappingProxyType(dict(handlers))
         self.check_interval = check_interval
         self.stop_grace = stop_grace
+        self.offload_supervisor = offload_supervisor
         self._handles: dict[str, tuple[TaskClaim, asyncio.Task]] = {}
         self._abandoned: dict[str, str] = {}
         self._closed = False
+
+    async def _call_supervisor(self, fn, *args, **kwargs):
+        if self.offload_supervisor:
+            return await _run_db(fn, *args, **kwargs)
+        return fn(*args, **kwargs)
 
     @property
     def active_handles(self) -> tuple[str, ...]:
@@ -148,12 +202,12 @@ class _TaskRunner:
     async def _abort(self, claim, worker, reason):
         self._abandoned[claim.attempt_id] = reason
         abandon_reason = "runner_cancelled" if reason == "cancelled" else reason
-        abandoned = self.supervisor.abandon(claim, reason=abandon_reason)
+        abandoned = await self._call_supervisor(self.supervisor.abandon, claim, reason=abandon_reason)
         worker.cancel()
         await asyncio.wait((worker,), timeout=self.stop_grace)
         if worker.done():
             self._abandoned.pop(claim.attempt_id, None)
-            return self._stopped(claim, reason)
+            return await self._call_supervisor(self._stopped, claim, reason)
         return abandoned
 
     async def _run(self, select) -> Outcome[RunResult]:
@@ -161,12 +215,27 @@ class _TaskRunner:
             return Outcome.failed("task_runner_closed", "runner no longer accepts work")
         claim = None
         worker = None
+        selected_box: list[TaskClaim] = []
         try:
-            claim_result = require(select())
+            if getattr(select, "_is_preselected", False) or not self.offload_supervisor:
+                claim_result = require(select())
+            else:
+                def _select_and_capture():
+                    outcome = select()
+                    if outcome.is_success and outcome.unwrap().claim is not None:
+                        selected_box.append(outcome.unwrap().claim)
+                    return outcome
+
+                claim_result = require(await _run_db(_select_and_capture))
             claim = claim_result.claim
             if claim is None:
                 return Outcome.success(RunResult(None, refused=claim_result.refused))
-            task = require(self.supervisor.begin(claim))
+            lifecycle = getattr(self.supervisor, "worker_lifecycle", None)
+            if lifecycle is not None:
+                ownership = lifecycle.capture()
+                task = require(await self._call_supervisor(self.supervisor.begin, claim, ownership=ownership))
+            else:
+                task = require(await self._call_supervisor(self.supervisor.begin, claim))
             definition = self.supervisor.registrations[task.spec.kind].definition
             budget = min(definition.timeout_seconds, (task.spec.deadline_at - self.supervisor.now()).total_seconds())
             started = perf_counter()
@@ -181,7 +250,7 @@ class _TaskRunner:
                 done, _ = await asyncio.wait((worker,), timeout=min(self.check_interval, remaining))
                 if done:
                     if worker.cancelled():
-                        return Outcome.success(RunResult(require(self._stopped(claim, "cancelled"))))
+                        return Outcome.success(RunResult(require(await self._call_supervisor(self._stopped, claim, "cancelled"))))
                     try:
                         result = worker.result()
                     except (Exception, asyncio.CancelledError) as error:
@@ -190,36 +259,42 @@ class _TaskRunner:
                             label = "后台任务等待账号重连" if code == "host_account_offline" else "后台任务等待本地预算"
                             logger.info("[CompanionV2] %s task=%s kind=%s code=%s retry_at=%s",
                                         label, task.task_id, task.spec.kind, code, error.retry_at.isoformat())
-                            return Outcome.success(RunResult(require(self._stopped(claim, "worker_error")),
+                            return Outcome.success(RunResult(require(await self._call_supervisor(self._stopped, claim, "worker_error")),
                                                              code, error.retry_at))
                         if code in _EXPECTED_DEFERRAL_CODES:
                             logger.info("[CompanionV2] 后台任务因前台活跃让路暂缓 task=%s kind=%s code=%s",
                                         task.task_id, task.spec.kind, code)
                             logger.debug("[CompanionV2][开发者追踪] 后台任务让路细节 task=%s kind=%s code=%s",
                                          task.task_id, task.spec.kind, code, exc_info=True)
-                            return Outcome.success(RunResult(require(self._stopped(claim, "worker_error")), code))
+                            return Outcome.success(RunResult(require(await self._call_supervisor(self._stopped, claim, "worker_error")), code))
                         detail_suffix = _safe_error_detail_suffix(error)
                         logger.error("[CompanionV2] 后台任务执行失败 task=%s kind=%s code=%s error_type=%s%s",
                                      task.task_id, task.spec.kind, code, type(error).__name__, detail_suffix)
                         logger.debug("[CompanionV2][开发者追踪] 后台任务异常 task=%s kind=%s code=%s",
                                      task.task_id, task.spec.kind, code, exc_info=True)
-                        return Outcome.success(RunResult(require(self._stopped(claim, "worker_error")), code))
+                        return Outcome.success(RunResult(require(await self._call_supervisor(self._stopped, claim, "worker_error")), code))
                     if not isinstance(result, TaskResult):
-                        return Outcome.success(RunResult(require(self._stopped(claim, "worker_error")),
+                        return Outcome.success(RunResult(require(await self._call_supervisor(self._stopped, claim, "worker_error")),
                                                          "worker_result_invalid"))
-                    finished = self.supervisor.finish(claim, result, execution_ms=(perf_counter() - started) * 1000)
+                    finished = await self._call_supervisor(
+                        self.supervisor.finish, claim, result, execution_ms=(perf_counter() - started) * 1000
+                    )
                     if finished.failure:
-                        reason = "timeout" if finished.failure.code == "task_attempt_expired" else "permission_changed"
-                        return Outcome.success(RunResult(require(self._stopped(claim, reason))))
+                        code = finished.failure.code
+                        return Outcome.success(RunResult(require(await self._call_supervisor(self._stopped, claim, _stop_reason(code))), code))
                     return Outcome.success(RunResult(finished.unwrap()))
-                valid = self.supervisor.validate(claim)
+                valid = await self._call_supervisor(self.supervisor.validate, claim)
                 if valid.failure:
-                    reason = ("cancelled" if valid.failure.code == "task_cancellation_requested" else
-                              "timeout" if valid.failure.code == "task_attempt_expired" else "permission_changed")
-                    return Outcome.success(RunResult(require(await self._abort(claim, worker, reason))))
+                    code = valid.failure.code
+                    return Outcome.success(RunResult(require(await self._abort(claim, worker, _stop_reason(code))), code))
         except asyncio.CancelledError:
-            if claim is not None and worker is not None:
-                await self._abort(claim, worker, "runner_cancelled")
+            if claim is None and selected_box:
+                claim = selected_box[0]
+            if claim is not None:
+                if worker is not None:
+                    await self._abort(claim, worker, "runner_cancelled")
+                else:
+                    await self._call_supervisor(self.supervisor.abandon, claim, reason="runner_cancelled")
             raise
         except TaskError as error:
             logger.warning("[CompanionV2] 后台任务启动失败 task=%s code=%s",
@@ -227,7 +302,10 @@ class _TaskRunner:
             logger.debug("[CompanionV2][开发者追踪] 后台任务启动异常 task=%s code=%s",
                          claim.task_id if claim is not None else "unclaimed", error.code, exc_info=True)
             if claim is not None and worker is None:
-                self.supervisor.abandon(claim, reason="permission_changed")
+                reason = _stop_reason(error.code)
+                await self._call_supervisor(
+                    self.supervisor.abandon, claim, reason="runner_cancelled" if reason == "cancelled" else reason
+                )
             return Outcome.failed(error.code, str(error))
         except Exception as error:
             logger.error("[CompanionV2] 后台任务调度失败 task=%s error_type=%s",
@@ -236,7 +314,7 @@ class _TaskRunner:
                          claim.task_id if claim is not None else "unclaimed", type(error).__name__, exc_info=True)
             if claim is not None:
                 if worker is None:
-                    self.supervisor.abandon(claim, reason="worker_error")
+                    await self._call_supervisor(self.supervisor.abandon, claim, reason="worker_error")
                 else:
                     await self._abort(claim, worker, "worker_error")
             return Outcome.failed("task_runner_error", "local execution failed; private error details omitted")
@@ -247,7 +325,7 @@ class _TaskRunner:
         handles = tuple(self._handles.values())
         for claim, worker in handles:
             self._abandoned[claim.attempt_id] = "runner_cancelled"
-            self.supervisor.abandon(claim, reason="runner_cancelled")
+            await self._call_supervisor(self.supervisor.abandon, claim, reason="runner_cancelled")
             worker.cancel()
         if handles:
             await asyncio.wait(tuple(worker for _, worker in handles), timeout=self.stop_grace)
@@ -291,14 +369,15 @@ class ExactTaskRunner(_TaskRunner):
     """Run one submitted child; share cancellation/fencing semantics with queue workers."""
 
     def __init__(self, supervisor, kinds: frozenset[str], handler, *, check_interval=None, stop_grace=0.1,
-                 waiting=None, retain_refusals=False):
+                 waiting=None, retain_refusals=False, offload_supervisor: bool = True):
         resolved_interval = (
             _default_exact_check_interval(supervisor, kinds)
             if check_interval is None
             else check_interval
         )
         super().__init__(supervisor, {kind: handler for kind in kinds},
-                         check_interval=resolved_interval, stop_grace=stop_grace)
+                         check_interval=resolved_interval, stop_grace=stop_grace,
+                         offload_supervisor=offload_supervisor)
         if waiting is not None and waiting.supervisor is not supervisor:
             raise ValueError("waiting must use the original task supervisor")
         if type(retain_refusals) is not bool:
@@ -315,7 +394,7 @@ class ExactTaskRunner(_TaskRunner):
     async def run(self, context, task_id: str) -> Outcome[RunResult]:
         if self._closed:
             return Outcome.failed("task_runner_closed", "runner no longer accepts work")
-        current = self.supervisor.read(context, task_id)
+        current = await self._call_supervisor(self.supervisor.read, context, task_id)
         if current.failure:
             return Outcome(failure=current.failure)
         if current.unwrap().spec.kind not in self.handlers:
@@ -329,9 +408,9 @@ class ExactTaskRunner(_TaskRunner):
                 selected = await self.waiting.claim(context, task_id)
             finally:
                 self._waiting.pop(invocation, None)
-            result = await self._run(lambda: selected)
+            result = await self._run(_preselected(selected))
         if result.is_success and result.unwrap().task is None:
-            return self._unrun(context, task_id, result.unwrap())
+            return await self._call_supervisor(self._unrun, context, task_id, result.unwrap())
         return result
 
     def _unrun(self, context, task_id: str, attempt: RunResult) -> Outcome[RunResult]:

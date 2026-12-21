@@ -4,12 +4,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import logging
 import math
 import re
 
 import regex
 
-from .segment_control import LLM_SEGMENT_MARKER, controlled_parts, protected_ranges
+from .segment_control import LLM_SEGMENT_MARKER, controlled_parts
 from .text_processing import literal_ranges
 
 
@@ -658,13 +659,17 @@ class SegmentationPolicy:
         return prompt
 
     def parts(self, text):
+        return self.parts_with_policy(text)[1]
+
+    def parts_with_policy(self, text):
+        """Split a reply and retain its effective rule across subsequent media."""
         if not isinstance(text, str) or not text.strip() or len(text) > 65536:
             raise ValueError("segmentation needs a bounded complete reply")
         parts, _ = controlled_parts(text, split_inline=self.enabled and self.llm_controlled)
         if not parts:
             raise ValueError("reply contains only control tokens")
         if not self.enabled:
-            return ("".join(parts),)
+            return self, ("".join(parts),)
         if not self.llm_controlled:
             parts = ("".join(parts),)
         # Excess boundaries are merged, never dropped or rejected. Balanced
@@ -677,8 +682,8 @@ class SegmentationPolicy:
         # overall segmentation switch is on.  ``rules_enabled`` remains a
         # compatibility field for old profiles, but it is no longer a user
         # choice and must never disable the deterministic fallback.
-        apply_rules = within_rule_limit
-        if apply_rules:
+        policy = self
+        if within_rule_limit:
             # Split natural units first, then merge adjacent units into balanced
             # groups within the remaining budget.
             while True:
@@ -687,13 +692,14 @@ class SegmentationPolicy:
                 if count >= self.max_segments or not candidates:
                     break
                 index = max(candidates, key=lambda i: (len(parts[i]), -i))
-                rule_parts = self._rule_parts(parts[index], self.max_segments - count + 1)
+                policy, boundaries = policy.stream_rule_boundaries(parts[index])
+                rule_parts = policy._rule_parts(parts[index], self.max_segments - count + 1, boundaries)
                 parts[index] = tuple(self._merge_short_parts(rule_parts))
             parts = [item for p in parts for item in (p if isinstance(p, tuple) else (p,))]
         raw_parts = tuple(parts)
         if self.strip_trailing_bubble_comma:
-            return strip_trailing_bubble_commas(raw_parts, source="".join(raw_parts), enabled=True)
-        return raw_parts
+            return policy, strip_trailing_bubble_commas(raw_parts, source="".join(raw_parts), enabled=True)
+        return policy, raw_parts
 
     def _merge_short_parts(self, parts):
         if len(parts) <= 1:
@@ -728,6 +734,12 @@ class SegmentationPolicy:
         return merged
 
     def rule_boundaries(self, text):
+        return self.stream_rule_boundaries(text)[1]
+
+    def stream_rule_boundaries(self, text):
+        """Return the remaining stream policy and the complete set of safe boundaries."""
+        if self.rule_mode == "words" and self.split_words == "[]":
+            return self, ()
         protected = _merge_ranges((
             *literal_ranges(text),
             *_structured_card_ranges(text),
@@ -745,18 +757,19 @@ class SegmentationPolicy:
             try:
                 boundaries = [(match.start(), match.end()) for match in regex.finditer(
                     pattern, text, timeout=0.05) if match.end() > 0]
-            except TimeoutError as error:
-                raise ValueError("segmentation regex exceeded its execution budget") from error
+            except TimeoutError:
+                # Drop incomplete matches. Never retry a slow pattern on each new
+                # chunk or reprocess a prefix already published by this stream.
+                logging.getLogger(__name__).warning("回复分段规则超时，本轮剩余正文保留原文，跳过自动分段")
+                return replace(self, rule_mode="words", split_words="[]"), ()
         boundaries = tuple(end for boundary in boundaries
                            if (end := boundary if isinstance(boundary, int) else boundary[1]) > 0
                            and (isinstance(boundary, int) or not any(a < end <= b for a, b in protected)))
-        return _coalesce_punctuation_boundaries(text, boundaries)
+        return self, _coalesce_punctuation_boundaries(text, boundaries)
 
-    def _rule_parts(self, text, limit):
-        if limit <= 1:
-            return (text,)
+    def _rule_parts(self, text, limit, boundaries):
         start, parts = 0, []
-        for end in self.rule_boundaries(text):
+        for end in boundaries:
             if end <= start:
                 continue
             if (_visible_length(text[start:end]) < self.min_segment_chars

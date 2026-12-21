@@ -1032,6 +1032,16 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
                         normalized[full_key] = preset_field_value
         return normalized
 
+    def debounce_overrides(self, target, fields):
+        """Return stored settings before preset inference and legacy mode projection."""
+        target = self._stable_group_target(target)
+        keys = {*GROUP_DEBOUNCE_DEFAULTS, "private_debounce_semantic_mode", "private_debounce_semantic_enabled"}
+        selected = tuple(field for field in fields if field.field_id.removeprefix(GROUP + ".") in keys)
+        local = self.read_local(target, selected)
+        values = self._legacy_group_values(target, selected)
+        values.update({key: item for key, item in local.fields.items() if item.explicit})
+        return {key.removeprefix(GROUP + "."): item.value for key, item in values.items()}
+
     @staticmethod
     def _normalize_semantic_debounce_changes(normalized):
         debounce_legacy_key = GROUP + ".private_debounce_semantic_enabled"
@@ -1087,11 +1097,22 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
         reset_fields = list(reset)
         debounce_legacy_key = GROUP + ".private_debounce_semantic_enabled"
         debounce_mode_key = GROUP + ".private_debounce_semantic_mode"
-        if debounce_mode_key in reset_fields and debounce_legacy_key not in reset_fields:
+        if (debounce_mode_key in reset_fields and debounce_legacy_key not in reset_fields
+                and debounce_legacy_key not in changes):
             reset_fields.append(debounce_legacy_key)
-        elif debounce_legacy_key in reset_fields and debounce_mode_key not in reset_fields:
+        elif (debounce_legacy_key in reset_fields and debounce_mode_key not in reset_fields
+                and debounce_mode_key not in changes):
             reset_fields.append(debounce_mode_key)
+        # A user-selected reset wins over every value synthesized by a preset.
+        for key in reset_fields:
+            normalized.pop(key, None)
         with self.store.transaction():
+            generated = normalized.keys() - changes.keys()
+            if generated:
+                current = self.read(target, fields)
+                for key in generated:
+                    if current.fields[key].value == normalized[key]:
+                        normalized.pop(key)
             result = super().write(target, fields, changes=normalized, reset=reset_fields,
                 expected_revision=expected_revision, observed_at=observed_at)
             legacy_cleared = self._clear_legacy_group_values(target, reset_fields)

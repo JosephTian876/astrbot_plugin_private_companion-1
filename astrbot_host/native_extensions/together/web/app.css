@@ -1431,6 +1431,12 @@ dialog input {
   color: var(--text);
 }
 dialog input:focus { border-color: color-mix(in srgb, var(--blue) 55%, var(--line)); }
+dialog .toggle-row { min-height: 44px; margin: 8px 0 0; }
+dialog .toggle-row input { flex: none; padding: 0; }
+dialog .toggle-row input:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) {
+  .toggle-row input, .toggle-row input::after { transition: none; }
+}
 dialog footer { display: flex; justify-content: flex-end; gap: 9px; margin-top: 20px; }
 
 .invite-link-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 9px; }
@@ -1449,7 +1455,7 @@ dialog footer { display: flex; justify-content: flex-end; gap: 9px; margin-top: 
 
 .text-button:hover { background: var(--surface-2); }
 .text-button.primary-text {
-  color: #fff;
+  color: var(--surface);
   border-color: transparent;
   background: linear-gradient(140deg, var(--green), var(--green-strong));
   box-shadow: 0 8px 18px color-mix(in srgb, var(--green) 32%, transparent);

@@ -70,10 +70,11 @@ def _task_umo(context):
     scope = getattr(context, "scope", None)
     kind = getattr(getattr(scope, "kind", None), "value", getattr(scope, "kind", None))
     platform = getattr(scope, "platform", "")
-    scope_id = getattr(scope, "native_scope_id", "")
-    if kind != "private" or type(platform) is not str or not platform or type(scope_id) is not str or not scope_id:
+    scope_id = getattr(scope, "session_id", None) or getattr(scope, "native_scope_id", "")
+    message_type = {"private": "FriendMessage", "group": "GroupMessage"}.get(kind)
+    if not message_type or type(platform) is not str or not platform or type(scope_id) is not str or not scope_id:
         return ""
-    return f"{platform}:FriendMessage:{scope_id}"
+    return f"{platform}:{message_type}:{scope_id}"
 
 
 def _provider_api_base(provider):
@@ -652,6 +653,29 @@ def configured_search_port(context, *, query, result_count=8, search_url="", aut
     if deepseek_provider_id:
         return provider_port(deepseek_provider_id) or astrbot_port()
     return astrbot_port() or provider_port("")
+
+
+class ChatSearchPortFactory:
+    """Project host capabilities without contacting a provider or retaining its key."""
+
+    def __init__(self, host, settings):
+        self.host = host
+        self.settings = settings
+
+    def available_for(self, context):
+        provider_id = self.settings.selected_provider_id()
+        if provider_id == "invalid-search-provider-selection":
+            return False
+        umo = _task_umo(context)
+        return astrbot_web_search_available(self.host, umo) or bool(
+            deepseek_api_key(self.host, umo, provider_id=provider_id or None))
+
+    def __call__(self, context, query, result_count):
+        # Never reuse the catalog observation as permission to execute.
+        selected = self.settings.read()
+        return configured_search_port(
+            self.host, query=query, result_count=result_count, task_context=context, topic="general",
+            deepseek_provider_id=selected["deepseek_provider_id"], source_priority=selected["source_priority"])
 
 
 class HotTrendNewsPort:

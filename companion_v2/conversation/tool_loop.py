@@ -764,11 +764,14 @@ class LocalRoleTools:
         offers = self.runtime.read_all("SELECT handle FROM conversation_tool_sources WHERE batch_id = ? ORDER BY handle", (batch["batch_id"],))
         materials = [*request.context.materials,
                      PromptMaterial("conversation.tools", "available_source_handles", encode([r["handle"] for r in offers]))]
-        if self.growth is not None and self.growth.catalog_for(context):
+        growth_catalog = self.growth.catalog_for(context) if self.growth is not None else ()
+        calendar_catalog = self.calendar.catalog_for(context) if self.calendar is not None else ()
+        relationships_catalog = self.relationships.catalog_for(context) if self.relationships is not None else ()
+        if growth_catalog:
             materials.append(self.growth.sources.material(context, batch["batch_id"]))
-        elif self.calendar is not None and self.calendar.catalog_for(context):
+        elif calendar_catalog:
             materials.append(self.calendar.sources.material(context, batch["batch_id"]))
-        if self.relationships is not None and self.relationships.catalog_for(context):
+        if relationships_catalog:
             materials.append(self.relationships.sources.material(context, batch["batch_id"]))
         visible = []
         for row in self._rows(batch["batch_id"]):
@@ -779,11 +782,14 @@ class LocalRoleTools:
         if visible:
             materials.append(PromptMaterial("conversation.tools", "actual_tool_results", encode(visible)))
         instructions = TOOL_INSTRUCTION + CONTINUATION_INSTRUCTION
-        if self.external is not None and any(
-                tool.action.startswith("game.") for tool in self.external.catalog_for(context)):
+        external_catalog = self.external.catalog_for(context) if self.external is not None else ()
+        external_actions = {tool.action for tool in external_catalog}
+        if any(action.startswith("game.") for action in external_actions):
             instructions += "\n" + GAME_PLAY_INSTRUCTION
+        offered_actions: set[str] = set()
         if self.external is not None:
-            offered_actions = {tool.action for tool in self.catalog_for(context)}
+            offered_external = self._filter_disabled_qzone_external(context, external_catalog)
+            offered_actions = {tool.action for tool in offered_external}
             device_control_actions = {"reality.device.control", "reality.device.action"}
             if offered_actions & device_control_actions:
                 instructions += "\n" + REALITY_DEVICE_INSTRUCTION
@@ -795,13 +801,13 @@ class LocalRoleTools:
         memory = self.memory if not self._memory_is_external(context) else None
         if memory is not None and memory.catalog_for(context):
             instructions += memory.instruction
-        if self.growth is not None and self.growth.catalog_for(context):
+        if growth_catalog:
             instructions += self.growth.instruction
-        if self.relationships is not None and self.relationships.catalog_for(context):
+        if relationships_catalog:
             instructions += self.relationships.instruction
         if self.timeline is not None and self.timeline.catalog_for(context):
             instructions += self.timeline.instruction
-        if self.calendar is not None and self.calendar.catalog_for(context):
+        if calendar_catalog:
             instructions += self.calendar.instruction
         if self.weather.catalog_for(context):
             instructions += "\n" + WEATHER_INSTRUCTION
@@ -811,8 +817,7 @@ class LocalRoleTools:
             from .diagnostic_tools import DIAGNOSTIC_INSTRUCTION
             instructions += DIAGNOSTIC_INSTRUCTION
         if self.authoring is not None and self.external is not None:
-            instructions += self.authoring.instruction_for(
-                context, {tool.action for tool in self.external.catalog_for(context)})
+            instructions += self.authoring.instruction_for(context, external_actions)
         # 与工具目录同一道门：只有这一轮真的能发空间时，主题与场景目录才进提示词。
         # 目录本身是固定的判断依据（如何判断、何时发布、如何处理来源），分类由模型
         # 依据它完成；这里不解读任何具体词句。

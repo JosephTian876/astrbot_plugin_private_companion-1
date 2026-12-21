@@ -188,3 +188,13 @@ def resolve_bootstrap_provider(context, expected_type, configured_id: str = "") 
         first = catalog[0]
         return BootstrapProvider(first["id"], first["name"], "fallback" if configured else "auto")
     return BootstrapProvider("", "", "unavailable")
+
+
+def lookup_staging_provider(context, native_types, requested_id: str) -> tuple[str, object | None]:
+    """Resolve an automatic selection, but never substitute an unavailable explicit ID."""
+    from .live_provider_catalog import get_live_provider
+
+    provider_id = requested_id or resolve_bootstrap_provider(
+        context, text_provider_predicate(native_types)
+    ).provider_id
+    return provider_id, get_live_provider(context, provider_id, kind="text")

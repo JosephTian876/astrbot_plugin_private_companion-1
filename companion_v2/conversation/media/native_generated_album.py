@@ -13,7 +13,7 @@ from companion_v2.conversation.native_tool_results import (
     PREFIX, PREFIX_END, match_core_tool_definition, operation_row,
 )
 from companion_v2.sources.models import GovernanceState
-from companion_v2.storage.image_payloads import PURGED_MARKER_PREFIX, is_purged_marker, load_image
+from companion_v2.storage.image_payloads import is_purged_marker, load_image
 
 
 class _RoleAlbumSourceAccess:
@@ -631,7 +631,7 @@ def count(owner, context, *, hidden_ids=(), include_groups=False, origin_kind=No
         active_positions = {
             item["position"]
             for item in owner.runtime.read_all(
-                """SELECT p.position, substr(p.content, 1, ?) AS content FROM conversation_image_payloads p
+                """SELECT p.position, p.content FROM conversation_image_payloads p
                    JOIN sources s
                      ON s.source_id = p.source_id
                     AND s.lineage_id = p.source_lineage
@@ -643,7 +643,7 @@ def count(owner, context, *, hidden_ids=(), include_groups=False, origin_kind=No
                     AND a.asset_revision = p.asset_revision
                     AND a.state = 'active'
                    WHERE p.parent_id = ? AND p.parent_lineage = ? AND p.parent_revision = ?""",
-                (len(PURGED_MARKER_PREFIX), parent.source_id, parent.version.lineage_id, parent.version.revision),
+                (parent.source_id, parent.version.lineage_id, parent.version.revision),
             )
             if not is_purged_marker(item["content"])
         }

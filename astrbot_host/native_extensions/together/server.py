@@ -225,7 +225,7 @@ class TogetherRoomServer:
 
             timeout = ClientTimeout(total=None, connect=15, sock_connect=15, sock_read=90)
             connector = aiohttp.TCPConnector(resolver=_PublicMediaResolver())
-            self._proxy_session = ClientSession(connector=connector, timeout=timeout)
+            self._proxy_session = ClientSession(connector=connector, timeout=timeout, cookie_jar=aiohttp.DummyCookieJar())
         return self._proxy_session
 
     async def stop(self) -> None:
@@ -236,18 +236,18 @@ class TogetherRoomServer:
             try:
                 await self._proxy_session.close()
             except Exception as exc:
-                logger.debug("[TogetherCompanion] 关闭媒体转发会话失败: %s", exc)
+                logger.debug("[TogetherCompanion] 关闭媒体转发会话失败: %s", type(exc).__name__)
         self._proxy_session = None
         if site is not None:
             try:
                 await site.stop()
             except Exception as exc:
-                logger.debug("[TogetherCompanion] 停止房间站点失败: %s", exc)
+                logger.debug("[TogetherCompanion] 停止房间站点失败: %s", type(exc).__name__)
         if runner is not None:
             try:
                 await runner.cleanup()
             except Exception as exc:
-                logger.debug("[TogetherCompanion] 清理房间服务失败: %s", exc)
+                logger.debug("[TogetherCompanion] 清理房间服务失败: %s", type(exc).__name__)
 
     @staticmethod
     def _security_headers(content_type: str = "") -> dict[str, str]:
@@ -421,6 +421,8 @@ class TogetherRoomServer:
         initial_origin = (urlsplit(current_url).scheme.lower(), (urlsplit(current_url).hostname or "").lower(), urlsplit(current_url).port)
         hop_headers = dict(upstream_headers)
         for hop in range(_MEDIA_MAX_REDIRECTS + 1):
+            if source.access and self.plugin.resolve_media_source(token) is not source:
+                raise web.HTTPForbidden(text="房间账号授权已改变")
             async with session.request(
                 request.method,
                 current_url,
@@ -473,6 +475,12 @@ class TogetherRoomServer:
                     return response
                 try:
                     async for chunk in upstream.content.iter_chunked(256 * 1024):
+                        if source.access:
+                            room = self.plugin.rooms.get(source.room_id)
+                            if (room is None or room.media_token != source.token
+                                    or not source.access.valid_for(self.plugin, room, check_window=False)):
+                                response.force_close()
+                                break
                         await response.write(chunk)
                     await response.write_eof()
                 except (ConnectionError, ClientConnectionError):
@@ -500,6 +508,13 @@ class TogetherRoomServer:
         if room is None:
             room = self.plugin.detached_rooms.get(resume_token)
         if room is None or room.room_id != room_id or room.resume_token != resume_token:
+            return None
+        if room.integration_closed or room.mode != "novel" or len(room.members) != 1:
+            return None
+        owner = room.members.get(room.user_id)
+        if owner is None or owner.role != "owner" or owner.websocket is None or owner.websocket.closed:
+            return None
+        if owner.mobile_scope and request.headers.get("X-Together-Scope") != owner.mobile_scope:
             return None
         return room
 
@@ -539,6 +554,9 @@ class TogetherRoomServer:
                         await asyncio.to_thread(handle.write, chunk)
                 finally:
                     await asyncio.to_thread(handle.close)
+                if self._authorized_room(request) is not room or (
+                        callable(checker) and not await asyncio.to_thread(checker, room)):
+                    raise web.HTTPForbidden(text="房间或导入权限已改变")
                 if hasattr(library, "import_file"):
                     result = await asyncio.to_thread(
                         library.import_file,
@@ -551,6 +569,8 @@ class TogetherRoomServer:
                         field.filename,
                         await asyncio.to_thread(stage_path.read_bytes),
                     )
+        except web.HTTPException:
+            raise
         except ValueError as exc:
             return web.json_response(
                 {"ok": False, "message": str(exc)},
@@ -558,19 +578,17 @@ class TogetherRoomServer:
                 headers=self._security_headers("application/json"),
             )
         except Exception as exc:
-            logger.warning("[TogetherCompanion] 小说导入失败: %s", exc, exc_info=True)
+            logger.warning("[TogetherCompanion] 小说导入失败: %s", type(exc).__name__)
             return web.json_response(
                 {"ok": False, "message": "小说导入失败，请检查文件格式"},
                 status=500,
                 headers=self._security_headers("application/json"),
             )
-        await self.plugin.send_room_payload(
-            room,
-            {
-                "type": "novel_library",
-                "books": await asyncio.to_thread(library.list_books, user_id=room.user_id),
-            },
-        )
+        books = await asyncio.to_thread(library.list_books, user_id=room.user_id)
+        if self._authorized_room(request) is not room:
+            raise web.HTTPForbidden(text="房间已改变，请重新核对书架")
+        await self.plugin.send_room_payload(room, {"type": "novel_library", "books": books},
+                                            websocket=room.websocket)
         return web.json_response(
             {"ok": True, "book": result},
             headers=self._security_headers("application/json"),
@@ -615,11 +633,22 @@ class TogetherRoomServer:
 
         resume_token = str(request.query.get("resume") or "").strip()
         token = str(request.query.get("ticket") or "").strip()
-        resuming = bool(resume_token) and self.plugin.can_resume_room(resume_token)
-        if not resuming:
+        resuming = bool(resume_token)
+        if resuming:
+            pending = self.plugin.detached_rooms.get(resume_token)
+            if pending is None or not self.plugin.can_resume_room(resume_token):
+                raise web.HTTPUnauthorized(text="房间已结束或恢复票据已失效")
+            member = next((m for m in pending.members.values() if m.resume_token == resume_token), None)
+            if member is None:
+                raise web.HTTPUnauthorized(text="房间成员身份无效")
+            expected = member.mobile_scope
+        else:
             ticket = self.plugin.ticket_store.get(token)
             if ticket is None:
                 raise web.HTTPUnauthorized(text="房间链接无效或已过期")
+            expected = ticket.mobile_scope
+        if expected and request.headers.get("X-Together-Scope") != expected:
+            raise web.HTTPForbidden(text="请从原配对设备重新进入房间")
 
         websocket = web.WebSocketResponse(
             heartbeat=20,
@@ -664,6 +693,7 @@ class TogetherRoomServer:
                     "resumed": resumed,
                     "joined": joined_room,
                     "member_role": member.role,
+                    "member_id": member.member_id,
                     "resume_token": member.resume_token,
                 },
                 websocket=websocket,
@@ -677,11 +707,13 @@ class TogetherRoomServer:
                     "members": self.plugin.public_room_members(room),
                 })
             async for message in websocket:
+                if member.websocket is not websocket or room.integration_closed:
+                    break
                 if message.type == WSMsgType.TEXT:
                     try:
                         payload = json.loads(message.data)
                     except json.JSONDecodeError:
-                        await self.plugin.send_room_error(room, "收到的房间消息不是有效 JSON")
+                        await self.plugin.send_room_error(room, "收到的房间消息不是有效 JSON", websocket=websocket)
                         continue
                     if not isinstance(payload, dict):
                         await self.plugin.send_room_error(room, "房间消息格式无效", websocket=websocket)
@@ -699,7 +731,7 @@ class TogetherRoomServer:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("[TogetherCompanion] 房间连接异常: %s", exc, exc_info=True)
+            logger.warning("[TogetherCompanion] 房间连接异常: %s", type(exc).__name__)
         finally:
             await self.plugin.detach_room(room, websocket=websocket)
         return websocket

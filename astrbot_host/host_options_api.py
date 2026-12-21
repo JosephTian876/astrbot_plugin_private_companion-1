@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from dataclasses import asdict, fields as dataclass_fields
+from dataclasses import asdict
 import hmac
 import json
 from math import isfinite
@@ -155,38 +155,6 @@ RESETTABLE_HOST_GROUPS = frozenset((
 ))
 
 
-_POKE_POLICY_FIELDS = frozenset(f.name for f in dataclass_fields(PokePolicy))
-_EXTENDED_POKE_TRIGGER_MODES = frozenset(("laya_semantic", "hybrid", "probability"))
-
-
-def _validate_and_parse_poke(raw_poke):
-    if raw_poke is None:
-        raw_poke = {}
-    if type(raw_poke) is not dict:
-        raise ValueError("poke settings must be a mapping")
-    if set(raw_poke) - POKE_FIELDS:
-        raise ValueError("poke settings contain unknown fields")
-    back_only = raw_poke.get("super_poke_back_only_enabled", False)
-    trigger_mode = raw_poke.get("super_poke_trigger_mode", "laya_semantic")
-    tool_max = raw_poke.get("tool_max_times", 5)
-    tool_rate = raw_poke.get("tool_rate_limit_per_min", 12)
-    pace_min = raw_poke.get("poke_pacing_min_ms", 350)
-    pace_max = raw_poke.get("poke_pacing_max_ms", 700)
-    if (
-        type(back_only) is not bool
-        or type(trigger_mode) is not str
-        or trigger_mode not in _EXTENDED_POKE_TRIGGER_MODES
-        or type(tool_max) is not int or not 1 <= tool_max <= 5
-        or type(tool_rate) is not int or not 0 <= tool_rate <= 60
-        or type(pace_min) is not int or not 100 <= pace_min <= 2000
-        or type(pace_max) is not int or not 100 <= pace_max <= 3000
-        or pace_min > pace_max
-    ):
-        raise ValueError("extended poke settings are invalid")
-    core_section = {k: v for k, v in raw_poke.items() if k in _POKE_POLICY_FIELDS}
-    return PokePolicy.parse(core_section)
-
-
 def _spec_runtime_view(config, specs):
     """Read typed knobs declared in a spec map; malformed stored values fall back to defaults."""
     view = {}
@@ -273,6 +241,24 @@ def _document(raw, *, allow_reset=False):
     return value
 
 
+def overview_switches(config):
+    """The feature page reads these statuses only after management authorization."""
+    from .search_catalog import plugin_schema_visible_items
+
+    allowed = {"storage.auto_backup_enabled", "model.fallback_on_refusal", "model.streaming",
+               "runtime.enable_daily_model_hard_limit"}
+    switches = {}
+    for item in plugin_schema_visible_items():
+        path = item["path"]
+        if path not in allowed or item["type"] != "bool":
+            continue
+        section, field = path.split(".", 1)
+        group = config.get(section) if isinstance(config, dict) else None
+        value = group.get(field) if isinstance(group, dict) else None
+        switches[path] = value if type(value) is bool else item["default"]
+    return switches
+
+
 class HostOptionsWebAPI:
     """Keep this narrow write surface separate from arbitrary plugin config edits."""
 
@@ -331,7 +317,7 @@ class HostOptionsWebAPI:
             voice_switches = {key: voice_config.get(key, False) for key in VOICE_SWITCHES}
             if any(type(value) is not bool for value in voice_switches.values()):
                 raise ValueError("voice switches must be boolean")
-            poke_policy = _validate_and_parse_poke(config.get("poke"))
+            poke_policy = PokePolicy.parse(config.get("poke"))
             runtime_config = self._config_group(config, "runtime")
             defaults = ForwardIntakePolicy()
             forward_policy = ForwardIntakePolicy(
@@ -364,7 +350,6 @@ class HostOptionsWebAPI:
         voice = {**voice_switches, "probability": policy.probability,
                  "private_probability": policy.private_probability,
                  "group_probability": policy.group_probability}
-        raw_poke = config.get("poke") if isinstance(config.get("poke"), dict) else {}
         poke = {"enabled": poke_policy.enabled, "trigger_probability": poke_policy.trigger_probability,
                 "replies": list(poke_policy.replies), "back_probability": poke_policy.back_probability,
                 "back_times": poke_policy.back_times, "model_reply_enabled": poke_policy.model_reply_enabled,
@@ -374,39 +359,17 @@ class HostOptionsWebAPI:
                 "poke_response_mode": poke_policy.poke_response_mode,
                 "poke_decision_engine": poke_policy.poke_decision_engine,
                 "super_poke_enabled": poke_policy.super_poke_enabled,
+                "super_poke_back_only_enabled": poke_policy.super_poke_back_only_enabled,
                 "super_poke_probability": poke_policy.super_poke_probability,
                 "super_poke_times": poke_policy.super_poke_times,
                 "super_poke_cooldown_seconds": poke_policy.super_poke_cooldown_seconds,
-                "super_poke_back_only_enabled": getattr(
-                    poke_policy, "super_poke_back_only_enabled",
-                    bool(raw_poke.get("super_poke_back_only_enabled", False)),
-                ),
-                "super_poke_trigger_mode": getattr(
-                    poke_policy, "super_poke_trigger_mode",
-                    raw_poke.get("super_poke_trigger_mode", "laya_semantic")
-                    if raw_poke.get("super_poke_trigger_mode") in ("laya_semantic", "hybrid", "probability")
-                    else "laya_semantic",
-                ),
-                "tool_max_times": getattr(
-                    poke_policy, "tool_max_times",
-                    raw_poke.get("tool_max_times", 5) if type(raw_poke.get("tool_max_times")) is int else 5,
-                ),
-                "tool_rate_limit_per_min": getattr(
-                    poke_policy, "tool_rate_limit_per_min",
-                    raw_poke.get("tool_rate_limit_per_min", 12)
-                    if type(raw_poke.get("tool_rate_limit_per_min")) is int else 12,
-                ),
-                "poke_pacing_min_ms": getattr(
-                    poke_policy, "poke_pacing_min_ms",
-                    raw_poke.get("poke_pacing_min_ms", 350)
-                    if type(raw_poke.get("poke_pacing_min_ms")) is int else 350,
-                ),
-                "poke_pacing_max_ms": getattr(
-                    poke_policy, "poke_pacing_max_ms",
-                    raw_poke.get("poke_pacing_max_ms", 700)
-                    if type(raw_poke.get("poke_pacing_max_ms")) is int else 700,
-                )}
+                "super_poke_trigger_mode": poke_policy.super_poke_trigger_mode,
+                "tool_max_times": poke_policy.tool_max_times,
+                "tool_rate_limit_per_min": poke_policy.tool_rate_limit_per_min,
+                "poke_pacing_min_ms": poke_policy.poke_pacing_min_ms,
+                "poke_pacing_max_ms": poke_policy.poke_pacing_max_ms}
         forward_intake = asdict(forward_policy)
+        raw_poke = config.get("poke") if isinstance(config.get("poke"), dict) else {}
         raw_qq_reaction = self._config_group(config, "qq_pre_reply_reaction")
         parsed_qq_reaction = read_qq_pre_reply_reaction_settings({"qq_pre_reply_reaction": raw_qq_reaction})
         qq_pre_reply_reaction = {
@@ -475,6 +438,7 @@ class HostOptionsWebAPI:
                    "edit_token": digest([installation_id, "service_balance", balance_config])}
         return {"voice_reply": voice, "poke": poke, "forward_intake": forward_intake,
                 "group_tool_budget": group_tool_budget,
+                "overview_switches": overview_switches(config),
                 "qq_pre_reply_reaction": qq_pre_reply_reaction,
                 "qq_emoji_react": qq_emoji_react,
                 "service_balance": balance,
@@ -483,7 +447,7 @@ class HostOptionsWebAPI:
                 "dsh_tasks": dsh_tasks,
                 "forward_bounds": {"max_forwards": MAX_FORWARDS, "max_nodes": MAX_NODES, "max_depth": MAX_DEPTH},
                 "override_fields": overrides,
-                "group_tool_budget_bounds": {"max_steps": GROUP_MAX_TOOL_STEPS_MAX},
+                "group_tool_budget_bounds": {"max_steps": GROUP_MAX_TOOL_STEPS_MAX, **TOOL_RESULT_LIMITS},
                 "edit_tokens": {"voice": digest([installation_id, "voice_reply", voice, overrides["voice"]]),
                                 "poke": digest([installation_id, "poke", poke, overrides["poke"]]),
                                 "forward_intake": digest([installation_id, "forward_intake", forward_intake]),
@@ -495,7 +459,7 @@ class HostOptionsWebAPI:
                                 "qq_emoji_react": digest([installation_id, "qq_emoji_react", qq_emoji_react,
                                                           overrides["qq_emoji_react"]]),
                                 "laya_runtime": digest([installation_id, "laya_runtime", laya_runtime,
-                                                        overrides["laya_runtime"]]),
+                                                       overrides["laya_runtime"]]),
                                 "model_runtime": digest([installation_id, "model_runtime", model_runtime,
                                                          overrides["model_runtime"]]),
                                 "balance": balance["edit_token"]},
@@ -582,7 +546,7 @@ class HostOptionsWebAPI:
         if data["edit_token"] != token:
             raise TaskError("host_options_conflict", "settings changed in another editor; reload before saving")
         changes = data["changes"]
-        reset = data.get("reset", ())
+        reset = data.get("reset", [])
         if group == "balance":
             return self._configure_balance(changes)
         if group == "laya_runtime":
@@ -786,7 +750,7 @@ class HostOptionsWebAPI:
                 apply_mode = "immediate_next_input"
             if group == "poke":
                 try:
-                    policy = _validate_and_parse_poke(section)
+                    policy = PokePolicy.parse(section)
                 except (TypeError, ValueError) as error:
                     raise TaskError("host_options_invalid", "check the received-poke replies, probabilities and back count") from error
                 apply_mode = "immediate"

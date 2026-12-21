@@ -77,7 +77,8 @@ def _read_user_timezone(store, context):
         )
 
         owner = ContactConfigurationOwner(store)
-        fields = contact_fields()
+        target_field_id = CONTACT_GROUP + ".quiet_timezone"
+        fields = tuple(f for f in contact_fields() if f.field_id == target_field_id) or contact_fields()
         try:
             target = contact_target_for(context)
         except Exception:
@@ -88,7 +89,7 @@ def _read_user_timezone(store, context):
                 return None
             target = ConfigTarget(installation_id, ConfigLayer.INSTALLATION, role)
         snapshot = owner.read(target, fields)
-        field = snapshot.fields.get(CONTACT_GROUP + ".quiet_timezone")
+        field = snapshot.fields.get(target_field_id)
         return valid_timezone(field.value if field is not None else None)
     except Exception:
         return None
@@ -100,7 +101,9 @@ def _read_life_snapshot(store, context):
     try:
         from .configuration import LifeConfigurationOwner, configuration_fields, target_for
 
-        return LifeConfigurationOwner(store).read(target_for(context), configuration_fields())
+        wanted = frozenset({"role.life.timezone_mode", "role.life.sleep_timezone", "role.life.timezone"})
+        fields = tuple(f for f in configuration_fields() if f.field_id in wanted) or configuration_fields()
+        return LifeConfigurationOwner(store).read(target_for(context), fields)
     except Exception:
         return None
 
@@ -116,8 +119,10 @@ def _read_planning_timezone_field(store, context):
             target_for as state_target_for,
         )
 
-        snapshot = StateConfigurationOwner(store).read(state_target_for(context), state_fields())
-        field = snapshot.fields.get(STATE_GROUP + ".planning_timezone")
+        target_field_id = STATE_GROUP + ".planning_timezone"
+        fields = tuple(f for f in state_fields() if f.field_id == target_field_id) or state_fields()
+        snapshot = StateConfigurationOwner(store).read(state_target_for(context), fields)
+        field = snapshot.fields.get(target_field_id)
         if field is None:
             return None, False
         return valid_timezone(field.value), field.source is not None

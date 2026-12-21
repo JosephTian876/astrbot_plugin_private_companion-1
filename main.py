@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import ExitStack
 import inspect
 import time
 from collections.abc import Mapping
@@ -43,6 +44,7 @@ from .astrbot_host.breeze_provider import ensure_breeze_provider
 ensure_breeze_provider(logger)
 
 from .astrbot_host.multi_controller import AstrBotMultiController
+from .astrbot_host.group_preflight import group_event_ref, group_phase
 from .astrbot_host.conversation_reset import install_native_reset_marker
 from .astrbot_host.core_reply import (
     CORE_REPLY_CONTEXT_EXTRA,
@@ -761,8 +763,10 @@ class PrivateCompanionV2StagingPlugin(Star):
             watchdog.start()
         return watchdog
 
-    def _record_silent_group_bare_image(self, event, *, group_target: str, group_sender: str, prepared=None) -> bool:
-        if not group_target or not group_sender:
+    def _record_silent_group_bare_image(self, event, *, group_target: str, group_sender: str, context_key="", prepared=None) -> bool:
+        context_key = (context_key or event.get_extra("_companion_group_image_context")
+                       or getattr((prepared or {}).get("context"), "key", ""))
+        if not group_target or not group_sender or not context_key:
             return False
         from .astrbot_host.group_debounce import extract_bare_image_locators
         locators = extract_bare_image_locators(event)
@@ -777,6 +781,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             group_sender,
             message_id=mid,
             locators=locators,
+            context_key=context_key,
         )
         if recorded:
             logger.debug(
@@ -795,26 +800,38 @@ class PrivateCompanionV2StagingPlugin(Star):
         cache = getattr(self, "_recent_bare_image_cache_store", None)
         if not message_id or cache is None or not is_bare_image_followup(event, trigger):
             return False
+        count = 1
         if not trigger.get("bare_mention"):
             bundle = get_event_turn_intent_bundle(event)
             if (bundle is None or not bundle.has_head("group_image_reference")
-                    or bundle.group_image_reference != "recent_image"):
+                    or bundle.group_image_reference not in {"recent_image", "recent_pair"}):
                 return False
+            if bundle.group_image_reference == "recent_pair":
+                count = 2
 
         context = prepared["context"]
         sender = prepared["native_input"].principal.native_account_id
+        entries = cache.peek(prepared["target_id"], sender)
+        if (not entries or entries[-1].message_id != message_id
+                or entries[-1].context_key != getattr(context, "key", "")):
+            return False
+        selected = [(item.message_id, locator) for item in entries for locator in item.locators][-count:]
+        if len(selected) != count:
+            return False
+        message_ids, locators = zip(*selected)
         recalls = application.messages.recalls
-        if await asyncio.to_thread(recalls.recalled, context.scope, message_id, sender):
-            cache.evict_message(message_id, group_target=prepared["target_id"])
+        for mid in dict.fromkeys(message_ids):
+            if await asyncio.to_thread(recalls.recalled, context.scope, mid, sender):
+                cache.evict_message(mid, group_target=prepared["target_id"])
+                return False
+        if cache.peek(prepared["target_id"], sender) != entries:
             return False
-        entries = cache.consume(prepared["target_id"], sender, message_id=message_id)
-        if not entries:
+        if not cache.consume(prepared["target_id"], sender, message_id=message_id):
             return False
-        latest = entries[-1]
         event.set_extra(RECENT_BARE_IMAGE_EXTRA, {
-            "locators": latest.locators[-1:],
-            "message_ids": (latest.message_id,),
-            "age_seconds": max(1.0, time.monotonic() - latest.recorded_at),
+            "locators": locators,
+            "message_ids": message_ids,
+            "age_seconds": max(1.0, time.monotonic() - entries[-1].recorded_at),
         })
         return True
 
@@ -870,13 +887,16 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     def _evict_recalled_group_bare_image(self, event) -> int:
         cache = getattr(self, "_recent_bare_image_cache_store", None)
-        if cache is None:
-            return 0
         getter = getattr(event, "get_extra", None)
         record = getter("_companion_v2_authenticated_recall") if callable(getter) else None
         if record is None or getattr(getattr(record, "kind", None), "value", None) != "group":
             return 0
         session = getattr(self.staging, "session", None)
+        rhythm = getattr(session, "group_rhythm", None)
+        if rhythm is not None:
+            rhythm.admission.withdraw_observation(record)
+        if cache is None:
+            return 0
         groups = getattr(getattr(session, "bridge", None), "groups", None)
         lookup = getattr(groups, "target_for_route", None)
         target = lookup(record.platform, record.account_id, record.native_scope_id) if callable(lookup) else None
@@ -917,11 +937,18 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     def _private_delivery_duplicate(self, event, target):
         """Whether the platform delivered this exact native message twice."""
-        raw_id = getattr(getattr(event, "message_obj", None), "message_id", None)
+        message = getattr(event, "message_obj", None)
+        raw_id = getattr(message, "message_id", None)
         normalized_id = str(raw_id).strip() if raw_id is not None else ""
         if not normalized_id or normalized_id.casefold() in {"none", "null"}:
             return False
-        key = (str(getattr(target, "target_id", "") or ""), normalized_id)
+        key = (
+            str(getattr(target, "target_id", "") or ""),
+            str(getattr(event, "unified_msg_origin", "") or ""),
+            str(getattr(message, "self_id", "") or ""),
+            str(getattr(getattr(message, "sender", None), "user_id", "") or ""),
+            normalized_id,
+        )
         return self._private_delivery_dedup().duplicate(key)
 
     def _private_reply_followups(self):
@@ -1910,7 +1937,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._dsh_tasks = DshTasks(self).start()
         if self._session_settings_warm_task is None or self._session_settings_warm_task.done():
             self._session_settings_warm_task = asyncio.create_task(
-                warm_session_settings(), name="companion-v2-session-settings-warmup")
+                warm_session_settings(getattr(self, "context", None)), name="companion-v2-session-settings-warmup")
         # Start both drivers before host startup; each checks its own readiness.
         if getattr(self, "_automatic_backup", None) is None:
             from .astrbot_host.automatic_backup import AutomaticBackup
@@ -2258,28 +2285,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         """
         if _is_host_wakeup_event(event) or is_notice_event(event):
             return
-        # Track monotonic per-group scroll distance for adaptive auto-quoting.
-        try:
-            import time
-            from .astrbot_host.core_reply_outbound import (
-                GROUP_INBOUND_MONOTONIC_EXTRA,
-                GROUP_INBOUND_SEQ_EXTRA,
-                _observe_inbound_group_stickers,
-                group_scroll_distance_tracker,
-            )
-            scroll_key = str(getattr(event, "unified_msg_origin", "") or "").strip()
-            if scroll_key:
-                seq = group_scroll_distance_tracker().observe_message(scroll_key)
-                setter = getattr(event, "set_extra", None)
-                if callable(setter):
-                    setter(GROUP_INBOUND_SEQ_EXTRA, seq)
-                    setter(GROUP_INBOUND_MONOTONIC_EXTRA, time.monotonic())
-                try:
-                    _observe_inbound_group_stickers(event, None, scroll_key)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        received_at = time.monotonic()
         # AstrBot has already resolved command filters before invoking adapter
         # handlers.  Let another plugin's explicit group command continue down
         # the normal dispatch chain; observing it here would add work and make
@@ -2293,11 +2299,15 @@ class PrivateCompanionV2StagingPlugin(Star):
             pass
         result = await self.staging.observe_group_early(event)
         if result is not None and result.failure is None:
+            from .astrbot_host.core_reply_outbound import observe_group_arrival
+            observe_group_arrival(event, result.unwrap(), self._event_platform_message_id(event), received_at)
             try:
                 target = self.staging.target_for_event(event)
+                event.set_extra("_companion_group_image_context", getattr(result.unwrap(), "key", ""))
                 processor = getattr(self.staging, "process_relay_group_presence", None)
                 if callable(processor):
-                    await processor(event, target, result.unwrap())
+                    with group_phase(event, "relay"):
+                        await processor(event, target, result.unwrap())
             except Exception:
                 logger.warning("[CompanionV2] 延迟跨群转述触发失败", exc_info=True)
         if result is not None and result.failure is not None:
@@ -2643,6 +2653,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         if _should_skip_hijacked_external_stt(event):
             logger.debug("[CompanionV2] 外部 hear_voice/gemini_stt 已接管本轮语音回复，跳过重复受理")
             return
+        if getattr(event, "response_handled", False):
+            logger.debug("[CompanionV2] 本轮已有插件请求接管，跳过重复受理")
+            return
         if not self.staging.claims(event):
             # 不是本插件的目标：这条消息从来没有进入它的预期范围，回复与否都不是
             # 它的失败，既不写台账也不出日志——平台日志不该被别人的群消息刷屏。
@@ -2679,10 +2692,10 @@ class PrivateCompanionV2StagingPlugin(Star):
         if target is None:
             return
         # AstrBot owns the persona and reply; V2 contributes optional background.
-        event_ref = uuid4().hex
         origin_key = self._origin_key_for_event(event)
         kind = getattr(getattr(getattr(event, "message_obj", None), "type", None), "value", None)
         channel = "private" if kind == "FriendMessage" else "group" if kind == "GroupMessage" else "unknown"
+        event_ref = group_event_ref(event) if channel == "group" else uuid4().hex
         if channel != "unknown":
             # This turn belongs to a conversation the plugin serves, even when V2
             # later declines it and AstrBot's own pipeline writes the reply. The
@@ -2690,16 +2703,30 @@ class PrivateCompanionV2StagingPlugin(Star):
             # is made, because a declined turn is exactly where the model echoes a
             # companion tool name our own history taught it.
             mark_managed_turn(event, channel=channel, event_ref=event_ref)
-        if channel == "private" and self._private_delivery_duplicate(event, target):
+        if channel in {"private", "group"} and self._private_delivery_duplicate(event, target):
             # AstrBot can surface one platform message twice (adapter reconnect,
             # duplicate file acknowledgement).  The first delivery already owns
             # the reply; the duplicate must not start a second model turn.
             suppress_default_reply(event)
             logger.info("[CompanionV2] 重复投递已忽略 event_ref=%s message_id=%s", event_ref,
                         getattr(getattr(event, "message_obj", None), "message_id", ""))
-            self._record_no_reply(event, "duplicate_private_delivery", origin_key=origin_key,
+            self._record_no_reply(event, f"duplicate_{channel}_delivery", origin_key=origin_key,
                                   channel=channel, event_ref=event_ref, stage="intake", expected=False)
             return
+        if channel == "private":
+            # A slow image is not yet visible to the core follow-up queue. Do
+            # not let a later question fold into the text preceding the image.
+            lock = self._private_reply_followups().preparation_lock(
+                getattr(target, "target_id", None), media=event_requires_media_serialization(event))
+            if lock is not None:
+                with ExitStack() as preparation:
+                    await lock.acquire()
+                    preparation.callback(lock.release)
+                    return await self._receive_target_message(
+                        event, target, event_ref, origin_key, channel, preparation=preparation)
+        return await self._receive_target_message(event, target, event_ref, origin_key, channel)
+
+    async def _receive_target_message(self, event, target, event_ref, origin_key, channel, *, preparation=None):
         if channel == "private":
             now = self.staging.now()
             mentions, media = self._harassment_features(event)
@@ -2887,6 +2914,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         media_attachments = unified_debounce_input.attachments if unified_debounce_input is not None else ()
         can_coalesce = unified_debounce_input is not None
         coalesce_text = unified_debounce_input.plain_text if unified_debounce_input is not None else ""
+        has_followup_content = bool(coalesce_text.strip() or event_has_forward or media_attachments)
         forward_policy = (resolve_forward_intake_policy(self.staging)
                           if event_has_forward else None)
         target_key = getattr(target, "target_id", None) if channel == "private" else None
@@ -2913,6 +2941,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         debounce_manager = None
         debounce_pending = None
         voice_drained_entries = None
+        core_reply_plan = None
         if can_coalesce and isinstance(target_key, str) and target_key:
             candidate_manager = self._private_debounce_manager()
             if not candidate_manager.has_active(target_key):
@@ -2950,8 +2979,15 @@ class PrivateCompanionV2StagingPlugin(Star):
             existing_debounce = getattr(self, "_private_debounce", None)
             if isinstance(existing_debounce, PrivateDebounce):
                 if self._is_private_voice_message(event):
+                    if (existing_debounce.has_held_images(target_key)
+                            or existing_debounce.has_active_pure_image(target_key)):
+                        resolve = getattr(self.staging, "prepare_core_reply_context", None)
+                        if callable(resolve):
+                            plan_result = await resolve(event, target, group_admission=None)
+                            if plan_result.is_success:
+                                core_reply_plan = plan_result.unwrap()
                     drained_entries, drained_attachments = await existing_debounce.drain_images_for_non_text_event(
-                        target_key, event,
+                        target_key, event, context=getattr(core_reply_plan, "context", None),
                     )
                     if drained_attachments:
                         voice_text = str(getattr(event, "message_str", "") or "")
@@ -3008,7 +3044,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                     if folded is not None:
                         suppress_default_reply(event)
                         return
-            group_debounce_cfg = await self._resolve_group_debounce_settings(event, target)
+            with group_phase(event, "debounce_settings"):
+                group_debounce_cfg = await self._resolve_group_debounce_settings(event, target)
             if group_debounce_cfg is not None and not group_debounce_cfg.active:
                 existing_group_debounce = getattr(self, "_group_debounce", None)
                 if existing_group_debounce is not None and group_target:
@@ -3041,7 +3078,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                         bare_image_wait_enabled = (
                             bare_plan.reason == "bare_image_wait_caption" and bare_plan.wait_seconds > 0
                         )
-                    mention_account_id = account_id
+                    mention_account_id = (
+                        group_route_account_id if resolved_group_policy.preset == "smart_natural" else account_id
+                    )
                     if (
                         mention_account_id is None
                         and bare_image_wait_enabled
@@ -3104,7 +3143,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                         )
             if group_pending is not None:
                 try:
-                    status = await group_debounce_manager.wait_for_quiet(group_pending, event)
+                    # Ordinary mention settling can take up to 1.8 seconds.
+                    with group_phase(event, "debounce_wait", threshold=2.0):
+                        status = await group_debounce_manager.wait_for_quiet(group_pending, event)
                     if status == "ready":
                         group_debounced_entries = await group_debounce_manager.finish(group_pending, event)
                         if group_debounced_entries is None:
@@ -3195,6 +3236,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             if not group_admission["admitted"]:
                 self._record_silent_group_bare_image(
                     event, group_target=group_target, group_sender=group_sender,
+                    context_key=group_admission.get("context_key"),
                 )
                 suppress_default_reply(event)
                 # 群聊「故意不说话」不写台账（那是 SUPPRESSED 的语义），但也不能
@@ -3209,8 +3251,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 from .astrbot_host.group_debounce import is_bare_image_followup
                 if is_bare_image_followup(event, group_admission.get("trigger_facts") or {}):
                     recent = image_cache.peek(group_target, group_sender)
-                    if recent and recent[-1].message_id:
-                        group_admission = {**group_admission, "recent_bare_image_id": recent[-1].message_id}
+                    if (recent and recent[-1].message_id
+                            and recent[-1].context_key == group_admission.get("context_key")):
+                        group_admission = {
+                            **group_admission, "recent_bare_image_id": recent[-1].message_id,
+                            "recent_bare_image_count": min(2, sum(len(item.locators) for item in recent)),
+                        }
             if candidate_kwargs.get("merged_event_ids"):
                 group_admission = dict(group_admission)
                 group_admission["debounced_event_ids"] = candidate_kwargs["merged_event_ids"]
@@ -3267,7 +3313,6 @@ class PrivateCompanionV2StagingPlugin(Star):
         # model must never receive a repeat candidate as ordinary conversation.
         if channel == "group" and group_admission is not None and group_admission.get("reason") == "repeat":
             suppress_default_reply(event)
-        core_reply_plan = None
         debounced_entries = voice_drained_entries
         private_assessment = None
         private_decision_settings = None
@@ -3535,8 +3580,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                 getattr(event, "message_str", ""),
                 target=getattr(target, "target_id", ""),
             )
-        if (channel == "private" and can_coalesce and isinstance(target_key, str) and target_key
-                and not tentatively_silent
+        if (channel == "private" and can_coalesce and has_followup_content
+                and isinstance(target_key, str) and target_key and not tentatively_silent
                 and self._private_reply_followups().active_for_event(event) is None
                 and not self._core_reply_followup_guard().has_active_turn(event)
                 and event_will_enter_astrbot_llm(event)):
@@ -3765,10 +3810,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if decision.get("suppress_reply"):
                     action = decision["applied_decision"]["action"]
                     observe_core_group_participation(event, {
-                        "mode": "skip", "reason": "Laya 判断本轮行动为 " + action,
+                        "mode": "skip", "reason": ("自然旁听未获得有效判断，本条保持安静"
+                                                  if decision.get("natural_view_unjudged")
+                                                  else "Laya 判断本轮行动为 " + action),
                         "act": "", "signature": "", "source": "laya", "decision_action": action,
                         "wait_until": (decision.get("wait_watch") or {}).get("wake_at")})
-                    reason_code, stage = "laya_" + action, "decision"
+                    reason_code = "natural_view_unjudged" if decision.get("natural_view_unjudged") else "laya_" + action
+                    stage = "decision"
                 elif private_silent:
                     reason_code, stage = "private_reply_decision_silent", "decision"
                 else:
@@ -3852,6 +3900,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                             logger.info(
                                 "[CompanionV2] 投递期追发判定为新话题，排在当前轮次之后 event_ref=%s",
                                 event_ref)
+            if preparation is not None:
+                # enter() registers the turn synchronously before its first wait.
+                preparation.close()
             guard_outcome = await self._enter_core_reply_followup_guard(
                 event, event_ref=event_ref, channel=channel, prepared=prepared,
                 defer_text_behind_active=defer_text_behind_active)
@@ -3912,7 +3963,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             event.is_at_or_wake_command = True
             if (channel == "private" and not guard_outcome.get("had_active_turn")
                     and event_will_enter_astrbot_llm(event)
-                    and (can_coalesce or bool(str(prepared.get("text") or "").strip()))):
+                    and (has_followup_content or bool(str(prepared.get("text") or "").strip()))):
                 if self._private_reply_followups().active_for_event(event) is None:
                     entries = (debounced_entries if debounced_entries is not None else
                                ((event, str(prepared.get("text") or event.message_str or ""),
@@ -4783,9 +4834,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.core_reply_wire_projection import restore_core_reply_wire_projection
         try:
             restore_core_reply_wire_projection(event, run_context)
-            if is_soft_barge_in_aborted(event) or is_steering_aborted(event):
-                abort_reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "steering_aborted"
-                self._finish_private_followup_event(event, reason=abort_reason)
+            if is_soft_barge_in_aborted(event):
+                self._finish_private_followup_event(event, reason="soft_barge_in")
             else:
                 self._private_reply_followups().finish(event)
             self._finish_private_turn_lifecycle(event)
@@ -5036,7 +5086,6 @@ class PrivateCompanionV2StagingPlugin(Star):
             else True
         )
         compaction = parse_runtime_compaction_settings(raw_config, strict=False)
-        trim_signed = isinstance(raw_config, dict) and raw_config.get("trim_signed_historical_reasoning") is True
         layered_image_budget = parse_layered_image_budget_policy(raw_config, strict=False)
         thinking_recovery = parse_thinking_recovery_policy(raw_config, strict=False)
         core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -5046,7 +5095,9 @@ class PrivateCompanionV2StagingPlugin(Star):
             event,
             run_context,
             trim_historical_reasoning=trim_historical_reasoning,
-            trim_signed_historical_reasoning=trim_signed,
+            trim_signed_historical_reasoning=(
+                isinstance(raw_config, dict) and raw_config.get("trim_signed_historical_reasoning") is True
+            ),
             config=compaction,
             compaction_runtime=self._wire_compaction_runtime() if compaction.any_enabled else None,
             layered_image_budget=layered_image_budget,
@@ -5054,8 +5105,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         ):
             return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history
-        repair_run_context_history(event, run_context, trim_historical_reasoning=trim_historical_reasoning,
-                                   trim_signed_historical_reasoning=trim_signed)
+        repair_run_context_history(event, run_context, trim_historical_reasoning=trim_historical_reasoning)
 
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
@@ -5071,9 +5121,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             followup_guard = getattr(self, "_core_followup_guard", None)
             if followup_guard is not None:
                 followup_guard.finish_turn(event)
-            if is_soft_barge_in_aborted(event) or is_steering_aborted(event):
-                abort_reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "steering_aborted"
-                self._finish_private_followup_event(event, reason=abort_reason)
+            if is_soft_barge_in_aborted(event):
+                self._finish_private_followup_event(event, reason="soft_barge_in")
             else:
                 self._private_reply_followups().finish(event)
             self._finish_private_turn_lifecycle(event)

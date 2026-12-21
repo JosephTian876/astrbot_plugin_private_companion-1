@@ -344,6 +344,14 @@ window.CompanionLayaControlCenter = (() => {
     { text: "别发表情包了", tag: "多模态边界", scope: "private" },
   ]);
 
+  // Engine selection must not change how often the role speaks or sends media.
+  const PRESERVE_BEHAVIOR = Object.freeze({
+    group_talk_value: undefined,
+    group_natural_view_without_laya_enabled: undefined,
+    "runtime.post_reply_sticker_enabled": undefined,
+    "qq_pre_reply_reaction.semantics_mode": undefined,
+    "poke.context_reply_enabled": undefined,
+  });
   const PRESETS = Object.freeze([
     {
       id: "auto_laya",
@@ -352,6 +360,7 @@ window.CompanionLayaControlCenter = (() => {
       badge: "推荐",
       description: "所有支持模块优先走 Laya / JEV 毫秒判断，并开启单次意图汇总加速；离线时静默回退本地规则。",
       targets: Object.freeze({
+        ...PRESERVE_BEHAVIOR,
         turn_intent_bundle_enabled: true,
         private_debounce_semantic_mode: "laya",
         private_reply_decision_enabled: true,
@@ -382,6 +391,7 @@ window.CompanionLayaControlCenter = (() => {
       badge: "通用模型",
       description: "多模式门控切到任务路由轻量 LLM，防骚扰开启语义分诊；无需部署独立 Laya 服务。",
       targets: Object.freeze({
+        ...PRESERVE_BEHAVIOR,
         turn_intent_bundle_enabled: false,
         private_debounce_semantic_mode: "off",
         private_reply_decision_enabled: false,
@@ -412,6 +422,7 @@ window.CompanionLayaControlCenter = (() => {
       badge: "零外部调用",
       description: "全部切为本地规则或固定行为，彻底关闭包括私聊接话判断在内的 Laya / 轻量 LLM 辅助决策调用。",
       targets: Object.freeze({
+        ...PRESERVE_BEHAVIOR,
         turn_intent_bundle_enabled: false,
         private_debounce_semantic_mode: "off",
         private_reply_decision_enabled: false,
@@ -503,7 +514,7 @@ window.CompanionLayaControlCenter = (() => {
           step: 0.05,
           title: "群聊自然旁听与搭话活跃度",
           codeLabel: "group_talk_value",
-          description: "没人专门 @ 她时，她有多大兴致顺便看一眼群里在聊什么、遇到合适话头随口接一句；自带轮数冷却，不会连着抢话刷屏。",
+          description: "没人点名时，活跃度越高越常看群，是否接话还要由 Laya 判断。0 关闭自然看群。AstrBot 主动回复另看全局和当前群的设置。",
           jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与" },
         },
         {
@@ -515,7 +526,7 @@ window.CompanionLayaControlCenter = (() => {
           options: BOOL_OPTIONS,
           title: "未开 Laya 时也保留低频自然看群",
           codeLabel: "group_natural_view_without_laya_enabled",
-          description: "当全局 Laya 关闭或暂不可用时，仍允许她以很克制的低频率顺手看群；关闭则仅在 Laya 在线把关时才启用自然看群。",
+          description: "默认关闭。只在未启用 Laya 时允许低频旁听，活跃度上限为 0.15。已启用但本轮判断失败时，仅由自然旁听触发的消息会保持静默。",
           jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与" },
         },
         {
@@ -1581,7 +1592,7 @@ window.CompanionLayaControlCenter = (() => {
     if (spec.id === "group_natural_view_without_laya_enabled") {
       const talkVal = Number(replySnap?.settings?.group_talk_value ?? 0);
       if (!Number.isFinite(talkVal) || talkVal <= 0) {
-        return { label: "需先提高自然活跃度", detail: "群聊自然旁听与搭话活跃度当前为 0，提高后自然看群回退才会触发", scrollRow: "group_talk_value" };
+        return { label: "需先提高自然活跃度", detail: "当前活跃度为 0。调高后，未启用 Laya 时才能使用备用旁听。", scrollRow: "group_talk_value" };
       }
       return null;
     }
@@ -2857,7 +2868,7 @@ window.CompanionLayaControlCenter = (() => {
         } else if (bucketKey === "harassment") {
           const snap = state.snapshots.harassment;
           if (!snap?.route || !snap.settings) throw new Error("防骚扰配置未就绪");
-          const body = { changes: { ...snap.settings, ...fields } };
+          const body = { changes: fields };
           if (snap.editToken) body.edit_token = snap.editToken;
           await apiRequest("POST", snap.route + "/settings", body);
         } else if (bucketKey === "qq_reaction") {
@@ -4649,6 +4660,74 @@ window.CompanionLayaControlCenter = (() => {
     emitPipLayoutChange();
   }
 
+  function guardSearchEntries() {
+    return [
+      {
+        group: "decision.harassment",
+        groupTitle: "决策 · 防骚扰",
+        section: "detect",
+        sectionTitle: "防骚扰守卫",
+        field: "enabled",
+        label: "启用防骚扰守卫（私聊入站拦截总开关）",
+        help: "开启私聊防骚扰总闸，综合强弱关键词、正则、行为频率与可选 Laya 边界语义分诊保护私聊体验。",
+        aliases: ["防骚扰", "防骚扰总开关", "骚扰拦截", "拉黑防骚扰", "私聊防骚扰", "harassment"],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "guard",
+          decisionView: "guard",
+          root: "#decisionWorkspace",
+          selector: '[data-guard-field="enabled"], #decision-panel-guard, #decisionWorkspace',
+          scopeRequirement: "private",
+          scopeHint: "防骚扰守卫仅对私聊窗口生效；请先切换到私聊窗口后编辑。",
+        },
+      },
+      {
+        group: "decision.harassment",
+        groupTitle: "决策 · 防骚扰",
+        section: "detect",
+        sectionTitle: "防骚扰边界语义分诊",
+        field: "judge_enabled",
+        label: "防骚扰边界语义分诊（Laya / JEV）",
+        help: "私聊入站四类边界分诊（友好玩笑不误拦，越界试探与明确骚扰按阶梯处置）。",
+        aliases: [
+          "防骚扰", "防骚扰语义判断", "防骚扰边界语义分诊", "骚扰分诊", "边界语义分诊",
+          "judge_enabled", "laya", "jev", "决策模型", "Laya 防骚扰",
+        ],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "laya",
+          decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: '[data-search-key="judge_enabled"], [data-laya-hub-row="judge_enabled"], #layaControlCenter',
+        },
+      },
+      {
+        group: "decision.harassment",
+        groupTitle: "决策 · 防骚扰",
+        section: "detect",
+        sectionTitle: "防骚扰边界语义分诊",
+        field: "judge_threshold",
+        label: "防骚扰判定灵敏度（语义分诊置信阈值）",
+        help: "Laya 边界语义分诊触发拦截的最低置信度（0.05–0.99，默认 0.70）；数值越低越敏感，越高越保守。",
+        aliases: [
+          "防骚扰", "骚扰阈值", "防骚扰阈值", "防骚扰判定灵敏度", "边界分诊阈值",
+          "语义分诊阈值", "judge_threshold", "harassment.judge_threshold",
+          "laya", "jev", "决策模型",
+        ],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "laya",
+          decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: '[data-search-key="harassment.judge_threshold"], [data-laya-adv-field="harassment.judge_threshold"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter',
+        },
+      },
+    ];
+  }
+
   function searchEntries() {
     const counts = summaryCounts();
     const dedicatedSwitchIds = new Set(["judge_enabled", "multimodal_gate_engine"]);
@@ -4797,69 +4876,7 @@ window.CompanionLayaControlCenter = (() => {
         },
       },
       ...switchEntries,
-      {
-        group: "decision.harassment",
-        groupTitle: "决策 · 防骚扰",
-        section: "detect",
-        sectionTitle: "防骚扰守卫",
-        field: "enabled",
-        label: "启用防骚扰守卫（私聊入站拦截总开关）",
-        help: "开启私聊防骚扰总闸，综合强弱关键词、正则、行为频率与可选 Laya 边界语义分诊保护私聊体验。",
-        aliases: ["防骚扰", "防骚扰总开关", "骚扰拦截", "拉黑防骚扰", "私聊防骚扰", "harassment"],
-        location: {
-          next: "manage",
-          tab: "decision",
-          subtab: "guard",
-          decisionView: "guard",
-          root: "#decisionWorkspace",
-          selector: '[data-guard-field="enabled"], #decision-panel-guard, #decisionWorkspace',
-          scopeRequirement: "private",
-          scopeHint: "防骚扰守卫仅对私聊窗口生效；请先切换到私聊窗口后编辑。",
-        },
-      },
-      {
-        group: "decision.harassment",
-        groupTitle: "决策 · 防骚扰",
-        section: "detect",
-        sectionTitle: "防骚扰边界语义分诊",
-        field: "judge_enabled",
-        label: "防骚扰边界语义分诊（Laya / JEV）",
-        help: "私聊入站四类边界分诊（友好玩笑不误拦，越界试探与明确骚扰按阶梯处置）。",
-        aliases: [
-          "防骚扰", "防骚扰语义判断", "防骚扰边界语义分诊", "骚扰分诊", "边界语义分诊",
-          "judge_enabled", "laya", "jev", "决策模型", "Laya 防骚扰",
-        ],
-        location: {
-          next: "manage",
-          tab: "decision",
-          subtab: "laya",
-          decisionView: "laya",
-          root: "#layaControlCenter",
-          selector: '[data-search-key="judge_enabled"], [data-laya-hub-row="judge_enabled"], #layaControlCenter',
-        },
-      },
-      {
-        group: "decision.harassment",
-        groupTitle: "决策 · 防骚扰",
-        section: "detect",
-        sectionTitle: "防骚扰边界语义分诊",
-        field: "judge_threshold",
-        label: "防骚扰判定灵敏度（语义分诊置信阈值）",
-        help: "Laya 边界语义分诊触发拦截的最低置信度（0.05–0.99，默认 0.70）；数值越低越敏感，越高越保守。",
-        aliases: [
-          "防骚扰", "骚扰阈值", "防骚扰阈值", "防骚扰判定灵敏度", "边界分诊阈值",
-          "语义分诊阈值", "judge_threshold", "harassment.judge_threshold",
-          "laya", "jev", "决策模型",
-        ],
-        location: {
-          next: "manage",
-          tab: "decision",
-          subtab: "laya",
-          decisionView: "laya",
-          root: "#layaControlCenter",
-          selector: '[data-search-key="harassment.judge_threshold"], [data-laya-adv-field="harassment.judge_threshold"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter',
-        },
-      },
+      ...(window.CompanionDecisionPage?.guardSearchEntries ? [] : guardSearchEntries()),
       {
         group: "decision.laya",
         groupTitle: "决策 · Laya 控制中心",
@@ -4922,6 +4939,7 @@ window.CompanionLayaControlCenter = (() => {
     summaryCounts,
     openCollapsibleGroup,
     searchEntries,
+    guardSearchEntries,
     _helpers: {
       PRESETS,
       SWITCH_GROUPS,

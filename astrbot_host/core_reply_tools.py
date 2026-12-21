@@ -1440,11 +1440,14 @@ class CoreReplyToolSession:
 
         from .core_reply import is_core_reply_turn_discarded
         from .core_reply_idempotency import record_turn_delivery
-        from .core_reply_steering import is_steering_aborted, mark_steering_side_effect_executed
+        from .core_reply_steering import (
+            is_steering_aborted,
+            mark_steering_side_effect_executed,
+        )
 
         async with poke_lock:
             self.assert_current()
-            if is_core_reply_turn_discarded(self.event):
+            if is_core_reply_turn_discarded(self.event) or is_steering_aborted(self.event):
                 raise TaskError("interaction_poke_aborted", "当前回复已中止，取消戳一戳。")
             unconfirmed = self.state.setdefault("interaction_poke_unconfirmed", set())
             turn_delivered = int(self.state.get("interaction_poke_delivered", 0) or 0)
@@ -1490,13 +1493,6 @@ class CoreReplyToolSession:
             if scope.kind is ScopeKind.GROUP:
                 params["group_id"] = int(scope.native_scope_id)
 
-            # Resolving a group member may yield to a newer turn. Claim the
-            # side effect immediately before the first platform call.
-            if is_steering_aborted(self.event) or is_core_reply_turn_discarded(self.event):
-                raise TaskError("interaction_poke_aborted", "当前回复已中止，取消戳一戳。")
-            mark_steering_side_effect_executed(
-                self.event, "interaction.poke", side_effect=SideEffect.MESSAGE_DELIVERY, effect="unknown",
-            )
             delivered = 0
             failed_midway = False
             aborted_midway = False
@@ -1512,9 +1508,16 @@ class CoreReplyToolSession:
                         except TaskError:
                             aborted_midway = True
                             break
-                        if is_core_reply_turn_discarded(self.event):
+                        if is_core_reply_turn_discarded(self.event) or is_steering_aborted(self.event):
                             aborted_midway = True
                             break
+                    if step == 0:
+                        mark_steering_side_effect_executed(
+                            self.event,
+                            "interaction.poke",
+                            side_effect=SideEffect.MESSAGE_DELIVERY,
+                            effect="unknown",
+                        )
                     in_flight_call = True
                     try:
                         await asyncio.wait_for(call(action, **params), timeout=10.0)
@@ -1767,15 +1770,19 @@ class CoreReplyToolSession:
                     )
             if offered is None:
                 raise TaskError("core_tool_unavailable", "this tool is no longer authorized for this event")
-            native_arguments = arguments
+            # Match the assistant's original call, including an explicit empty
+            # caption. Only the execution copy may be enriched or stripped.
+            requested = arguments
             hitchhike_caption = ""
-            if action in IMAGE_ACTIONS and isinstance(arguments, dict) and "caption" in arguments:
-                raw_caption = arguments.get("caption")
-                arguments = {k: v for k, v in arguments.items() if k != "caption"}
-                if isinstance(raw_caption, str):
-                    hitchhike_caption = " ".join(raw_caption.split()).strip()[:300]
+            if action in IMAGE_ACTIONS and isinstance(arguments, dict):
+                arguments = arguments.copy()
+                if action in {"image.generate", "image.edit"}:
+                    raw_caption = arguments.pop("caption", "")
+                    if not isinstance(raw_caption, str):
+                        raise ValueError("image caption must be a string")
+                    hitchhike_caption = " ".join(raw_caption.split())[:300]
             await _validate_tool_arguments_async(offered.spec.parameters_json, arguments)
-            image_call_id = native_call_id(wrapper, action, native_arguments) if action in IMAGE_ACTIONS else None
+            image_call_id = native_call_id(wrapper, action, requested) if action in IMAGE_ACTIONS else None
             if action in {"image.generate", "image.edit"}:
                 from .core_reply_image_prompt import resolve_identity_reference_call
                 action, arguments = resolve_identity_reference_call(self, action, arguments)
@@ -2027,23 +2034,32 @@ class CoreReplyToolSession:
         ``prepare_core_reply_outbound_message`` and support optional caption
         hitchhiking or bundled image+text delivery.
         """
-        from companion_v2.conversation.media.output_settings import effective_settings
-        try:
-            prefs = await asyncio.to_thread(effective_settings, self.application.runtime, self.context)
-        except Exception:
-            prefs = {"image_delivery_mode": "auto_send", "inspect_generated_image": False}
-        if prefs.get("image_delivery_mode", "auto_send") != "auto_send":
-            return None
+        from .core_reply_image_delivery import claim_auto_image, _read_settings_and_permission_sync
+
         command = self.state.get("functional_command")
         if getattr(command, "intent", None) == "manage_native":
             return None
         send_fn = self.state.get("_original_send") or getattr(self.event, "send", None)
         if not callable(send_fn):
             return None
+        prefs, settings_error, denial = await asyncio.to_thread(
+            _read_settings_and_permission_sync, self.application, self.context)
+        if settings_error or denial:
+            return encode({**result, "delivery_status": "blocked", "delivered": False,
+                           "delivery_reason": denial or "settings_unavailable", "retry_disposition": "stop"})
+        if prefs.get("image_delivery_mode", "auto_send") != "auto_send":
+            return None
+        receipt, claimed = claim_auto_image(self, action, call_id, result)
+        if not claimed:
+            return encode({**result, **receipt.payload(), "deduplicated": True, "retry_disposition": "stop"})
+        if self.state.get("send_unknown"):
+            receipt.status = "unknown"
+            return encode({**result, **receipt.payload(), "retry_disposition": "stop"})
 
         abort_reason = self._auto_send_abort_reason()
         if abort_reason is not None:
-            result["delivered"] = False
+            receipt.status = "aborted"
+            result.update(receipt.payload())
             result["delivery_mode"] = "auto_send"
             result["aborted"] = True
             result["abort_reason"] = abort_reason
@@ -2072,7 +2088,8 @@ class CoreReplyToolSession:
             source="auto_send",
         )
         if gate_outcome.blocked_count > 0 and gate_outcome.message is None:
-            result["delivered"] = False
+            receipt.status = "blocked"
+            result.update(receipt.payload())
             result["delivery_mode"] = "auto_send"
             result["blocked_by_image_review"] = True
             result["image_review_reason"] = gate_outcome.notice
@@ -2090,23 +2107,14 @@ class CoreReplyToolSession:
         clean_caption = " ".join(str(caption or "").split()).strip()[:300]
         bundle_with_text = bool(prefs.get("image_bundle_with_first_text", False)) and not clean_caption
         if bundle_with_text and delivered_count > 0:
-            pending_list = self.state.setdefault("_pending_auto_send_images", [])
-            if isinstance(pending_list, list):
-                pending_list.extend(list(getattr(outbound, "chain", ())))
-                self.state["_pending_auto_send_meta"] = {
-                    "action": action,
-                    "artifact_ids": tuple(result.get("artifact_ids") or ()),
-                    "delivered_indices": tuple(delivered_indices),
-                }
-                result["delivered"] = True
-                result["delivery_mode"] = "bundled_with_text"
-                result["bundled_with_first_text"] = True
-                result["delivered_image_count"] = delivered_count
-                result["status_summary"] = (
-                    f"图片已准备完毕（共 {delivered_count} 张），将随你的首条文字配文和引用锚点同气泡合发。"
-                    "请直接用自然语言配文回复，不要重复调用生图工具或 send_message_to_user。"
-                )
-                return encode(result)
+            from .core_reply_image_delivery import queue_bundled_images
+            artifacts = result.get("artifact_ids") or ()
+            allowed = [artifacts[i] for i in delivered_indices] if len(artifacts) == len(images) else ()
+            queue_bundled_images(self, [image_pairs[i][0] for i in delivered_indices], allowed, receipt)
+            result.update(receipt.payload(), delivery_mode="bundled_with_text", bundled_with_first_text=True,
+                          pending_image_count=delivered_count,
+                          status_summary=f"已备好 {delivered_count} 张图，等待随首条正文合发。请直接配文，不要重复生图或发送。")
+            return encode(result)
 
         if clean_caption and delivered_count > 0:
             raw_parts = list(getattr(outbound, "chain", ()))
@@ -2123,42 +2131,29 @@ class CoreReplyToolSession:
             force_group_quote_for_media=True,
         )
 
+        pace_qq = self.state.get("_pace_qq_send")
+        if callable(pace_qq):
+            await pace_qq(current_has_record=False)
         authorize_delivery = self.state.get("_authorize_delivery")
         if callable(authorize_delivery):
             await authorize_delivery()
         assert_core_reply_connection(self.event)
-
         abort_reason = self._auto_send_abort_reason()
-        if abort_reason is not None:
-            result["delivered"] = False
-            result["delivery_mode"] = "auto_send"
-            result["aborted"] = True
-            result["abort_reason"] = abort_reason
-            result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
+        if abort_reason is not None or self.state.get("send_unknown"):
+            receipt.status = "aborted" if abort_reason else "unknown"
+            result.update(receipt.payload(), delivery_mode="auto_send", aborted=True,
+                          abort_reason=abort_reason or "prior_send_unknown", retry_disposition="stop")
             return encode(result)
 
-        pace_qq = self.state.get("_pace_qq_send")
-        if callable(pace_qq):
-            await pace_qq(current_has_record=False)
-            abort_reason = self._auto_send_abort_reason()
-            if abort_reason is not None:
-                result["delivered"] = False
-                result["delivery_mode"] = "auto_send"
-                result["aborted"] = True
-                result["abort_reason"] = abort_reason
-                result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
-                return encode(result)
-
+        from .core_reply import _extract_sent_message_id, is_definite_platform_rejection
         from .core_reply_steering import (
             claim_steering_first_bubble,
             mark_steering_side_effect_executed,
         )
         if not claim_steering_first_bubble(self.event):
-            result["delivered"] = False
-            result["delivery_mode"] = "auto_send"
-            result["aborted"] = True
-            result["abort_reason"] = "steering_aborted"
-            result["status_summary"] = "当前回复已中止（首字前实时补话打断），已取消图片自动发送。"
+            receipt.status = "aborted"
+            result.update(receipt.payload(), delivery_mode="auto_send", aborted=True,
+                          abort_reason="steering_aborted", retry_disposition="stop")
             return encode(result)
         mark_steering_side_effect_executed(
             self.event,
@@ -2166,24 +2161,46 @@ class CoreReplyToolSession:
             side_effect=SideEffect.MESSAGE_DELIVERY,
             effect="unknown",
         )
-        if "send_attempts" in self.state:
-            self.state["send_attempts"] += 1
+        notify = self.state.get("_notify_part")
+        self.state["send_attempts"] = self.state.get("send_attempts", 0) + 1
+        if callable(notify):
+            notify("started")
         try:
             send_result = await send_fn(outbound)
-        except BaseException:
-            if "send_unknown" in self.state:
-                self.state["send_unknown"] += 1
-            raise
+        except BaseException as error:
+            if is_definite_platform_rejection(error):
+                send_result = False
+            else:
+                receipt.status = "unknown"
+                self.state["send_unknown"] = self.state.get("send_unknown", 0) + 1
+                if callable(notify):
+                    notify("unknown")
+                if not isinstance(error, Exception):
+                    raise
+                return encode({**result, **receipt.payload(), "delivery_mode": "auto_send",
+                               "status_summary": "图片已生成，平台发送结果待核对。不要重复生图或投递。",
+                               "retry_disposition": "stop"})
         if send_result is False:
-            if "send_failed" in self.state:
-                self.state["send_failed"] += 1
+            self.state["send_failed"] = self.state.get("send_failed", 0) + 1
+            if callable(notify):
+                notify("failed")
+            receipt.status = "failed"
+            result.update(receipt.payload(), delivery_mode="auto_send", retry_disposition="stop")
             failed_artifacts = [aid for aid in (result.get("artifact_ids") or ()) if aid]
             if failed_artifacts:
                 self.state.setdefault("_auto_send_failed_artifacts", set()).update(failed_artifacts)
             return None
+        self.state["send_returns"] = self.state.get("send_returns", 0) + 1
+        receipt.status = "returned"
+        receipt.returned = delivered_count
+        receipt.message_id = _extract_sent_message_id(send_result)
+        result.update(receipt.payload())
+        if callable(notify):
+            notify("returned", result=send_result, part=outbound)
+
         record_qq = self.state.get("_record_qq_send")
         if callable(record_qq):
-            record_qq(had_record=False)
+            record_qq(send_result, had_record=False)
         record_core_reply_delivery(self.event, outbound)
         from .core_reply_idempotency import record_turn_delivery
         record_turn_delivery(
@@ -2198,16 +2215,11 @@ class CoreReplyToolSession:
             finish_turn=False,
             confirmed=True,
         )
-        if "send_returns" in self.state:
-            self.state["send_returns"] += 1
-
         artifact_ids = result.get("artifact_ids", ())
         if delivered_indices and len(artifact_ids) == len(image_pairs):
             from .core_reply_image_delivery import record_auto_generated_images
             record_auto_generated_images(self, artifact_ids, delivered_indices)
-        result["delivered"] = True
         result["delivery_mode"] = "auto_send"
-        result["delivered_image_count"] = delivered_count
         if clean_caption:
             result["caption_delivered"] = True
         if gate_outcome.blocked_count > 0:
@@ -2215,7 +2227,7 @@ class CoreReplyToolSession:
             result["image_review_reason"] = gate_outcome.notice
         if clean_caption:
             result["status_summary"] = (
-                f"图片与配文已同气泡自动投递给当前会话（共 {delivered_count} 张，已带引用）。"
+                f"图片与配文已同气泡自动投递给当前会话（共 {delivered_count} 张）。"
                 "请勿重复调用生图工具或重复发相同配文；若无需补充，简短自然收尾即可。"
             )
         else:
@@ -2711,7 +2723,7 @@ def format_group_multitarget_turn_note(slots) -> str:
     lines.extend([
         "输出协议（严格遵守）：",
         '- 给某位成员的回复必须完整包裹在对应槽位标签内：<pc_reply slot="1">...</pc_reply>、<pc_reply slot="2">...</pc_reply>',
-        "- 每个 <pc_reply> 块只写给该槽位发言人的自然回复；系统会自动分条并精准引用对应原消息，标签本身不会展示给群友。",
+        "- 每块只写给对应成员。想指向该成员在本轮的某条消息，可在 slot 同时加上它的短编号，如 quote=\"m2\"。是否显示引用由群聊设置决定。",
         "- 只使用上面列出的 slot 编号，不要编造槽位编号或输出原始账号/消息 ID。",
         "</companion_v2_group_multitarget>",
     ])

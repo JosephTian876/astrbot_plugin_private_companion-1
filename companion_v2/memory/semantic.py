@@ -9,6 +9,7 @@ import threading
 
 from companion_v2.execution.models import TaskError
 from .models import owner_key
+from .search import DocumentReplaced
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,8 @@ def _source_available(query, context, row, counts, *, permanent=None):
         if counts is not None:
             counts[reason] += 1
         return False
+
+
 class MemorySemanticRecall:
     _PREPARE_CURSOR_LIMIT = 256
     _PREPARE_MAX_SKIP_PAGES = 4
@@ -79,7 +82,6 @@ class MemorySemanticRecall:
             return {}
         query = self.memory.query
         query.access.check(context)
-        owner = owner_key(context)
         text = arguments.get("query_intent", "")
         if not isinstance(text, str) or not text.strip():
             return {}
@@ -87,7 +89,9 @@ class MemorySemanticRecall:
         if cursor:
             return self.continuations.get((context.key, cursor), {})
         try:
-            model, vectors = await self.gateway.embed(owner, [text], cfg["embedding_provider"])
+            # Query embeddings are shared with intent routing in this exact
+            # window. Indexed documents keep their stable memory owner.
+            model, vectors = await self.gateway.embed(context.key, [text], cfg["embedding_provider"])
             query.access.check(context)
             return {"vector": vectors[0], "model": model}
         except Exception:
@@ -230,7 +234,7 @@ class MemorySemanticRecall:
             try:
                 query.index.put_vector(row["owner"], row["id"], model=model, values=vector,
                                        expected_hash=row["hash"])
-            except ValueError:
+            except DocumentReplaced:
                 if counts is not None:
                     counts["changed"] += 1
             else:

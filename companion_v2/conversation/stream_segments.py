@@ -194,7 +194,12 @@ class TextSegmentStream:
                         )
                     return para_parts
             policy = replace(policy, threshold=1)
-        return policy.parts(body)
+        effective, completed = policy.parts_with_policy(body)
+        if effective is not policy:
+            # A new recipient or attachment starts with its own segment
+            # budget, but cannot restart a timed-out rule on this reply.
+            self.policy = replace(self.policy, rule_mode=effective.rule_mode, split_words=effective.split_words)
+        return completed
 
     def _boundary(self, text):
         policy = self.policy
@@ -230,7 +235,7 @@ class TextSegmentStream:
                         continue
                     candidates.append((end, False))
             else:
-                rule_ends = policy.rule_boundaries(text)
+                self.policy, rule_ends = policy.stream_rule_boundaries(text)
                 if not rule_ends and holdback_exceeded(
                     text,
                     max_inline_holdback=self._max_inline_holdback_chars,

@@ -88,6 +88,8 @@
     fullscreenSpeechFinished: false,
     frameWarningShown: false,
     resolvingMedia: false,
+    accountOffer: "",
+    accountOfferTimer: 0,
     remoteCorsFallbackTried: false,
     toastTimer: 0,
     resumeToken: "",
@@ -390,7 +392,11 @@
     const fromPath = pathMatch ? pathMatch[1] : "";
     const fromQuery = params.get("ticket") || "";
     const fromUrl = fromPath || fromQuery;
-    if (fromUrl) sessionStorage.setItem("together_room_ticket", fromUrl);
+    if (fromUrl && fromUrl !== sessionStorage.getItem("together_room_ticket")) {
+      sessionStorage.removeItem("together_resume_token");
+      state.resumeToken = "";
+      sessionStorage.setItem("together_room_ticket", fromUrl);
+    }
     const mode = params.get("mode");
     if (["watch", "call", "work", "novel"].includes(mode)) state.mode = mode;
     if (fromUrl) {
@@ -417,8 +423,11 @@
     state.socket = socket;
     setConnection(resumeToken ? "正在恢复房间" : "正在连接", false);
 
-    socket.addEventListener("open", () => setConnection("正在确认房间", false));
+    socket.addEventListener("open", () => {
+      if (state.socket === socket) setConnection("正在确认房间", false);
+    });
     socket.addEventListener("message", (event) => {
+      if (state.socket !== socket) return;
       try { handleServerMessage(JSON.parse(event.data)); }
       catch (error) { console.error("Invalid room payload", error); }
     });
@@ -428,6 +437,7 @@
       const wasConnected = state.connected;
       state.connected = false;
       state.inviteRequestPending = false;
+      resetAccountOffer();
       clearCancellableUtterances();
       $("#inviteButton").disabled = true;
       if (!wasConnected) {
@@ -551,6 +561,17 @@
       case "mode":
         setMode(message.mode, false);
         break;
+      case "media_access":
+        if ($("#videoUrlDialog").open && state.memberRole === "owner" && state.mode === "watch") {
+          resetAccountOffer();
+          if (message.available === true && message.offer_id) {
+            state.accountOffer = message.offer_id;
+            state.accountOfferTimer = window.setTimeout(resetAccountOffer,
+              1000 * Math.min(120, Number(message.expires_in_seconds) || 120));
+            updateAccountOption();
+          }
+        }
+        break;
       case "media_resolving":
         state.resolvingMedia = true;
         $("#videoTitle").textContent = "正在解析视频";
@@ -559,6 +580,9 @@
         break;
       case "media_ready":
         state.resolvingMedia = false;
+        if (message.account_reason === "authorization_changed") {
+          showToast("授权已变化，当前为访客");
+        }
         $("#watchStatus").textContent = "正在加载";
         state.pendingResumeTime = Math.max(0, Number(message.resume_time) || 0);
         loadVideo(
@@ -824,12 +848,18 @@
       text.append(title, meta);
       button.append(icon, text);
       button.addEventListener("click", () => {
-        send({ type: "novel_open", book_id: book.id });
+        openNovelBook(book.id);
         setNovelLibraryOpen(false);
       });
       container.appendChild(button);
     });
     icons();
+  }
+
+  function openNovelBook(bookId) {
+    if (state.novelProgressDirty) sendNovelProgressNow();
+    state.novelNavigationSequence += 1;
+    send({ type: "novel_open", book_id: bookId, navigation_sequence: state.novelNavigationSequence });
   }
 
   function renderNovelChapter(message) {
@@ -839,6 +869,9 @@
     const previousBookId = state.novelBook?.id || "";
     const hasDirectory = Array.isArray(message.chapters);
     state.novelBook = message.book || null;
+    if (state.novelBook?.id !== previousBookId) state.novelChapters = [];
+    state.novelSelectedText = "";
+    $("#askNovelSelection").hidden = true;
     if (hasDirectory) state.novelChapters = message.chapters;
     state.novelChapter = message.chapter || null;
     state.novelPosition = message.state || {};
@@ -945,6 +978,7 @@
 
   function applyNovelState(position) {
     if (!position || typeof position !== "object") return;
+    if (position.navigation_sequence && Number(position.navigation_sequence) !== state.novelNavigationSequence) return;
     if (position.book_id && position.book_id !== state.novelBook?.id) return;
     if (position.chapter_index !== undefined
         && Number(position.chapter_index) !== Number(state.novelChapter?.chapter_index)) return;
@@ -1035,6 +1069,7 @@
     send({
       type: "novel_progress",
       book_id: state.novelBook.id,
+      navigation_sequence: Number(state.novelPosition?.navigation_sequence || 0),
       chapter_index: Number(state.novelChapter.chapter_index || 0),
       paragraph_index: paragraphIndex,
       progress_sequence: state.novelProgressSequence,
@@ -1065,7 +1100,7 @@
       const data = await response.json().catch(() => ({ ok: false, message: "导入服务返回了无效响应" }));
       if (!response.ok || !data.ok) throw new Error(data.message || "小说导入失败");
       showToast(data.book?.duplicate ? "这本书已经在书库中" : "小说已导入");
-      if (data.book?.id) send({ type: "novel_open", book_id: data.book.id });
+      if (data.book?.id) openNovelBook(data.book.id);
     } catch (error) {
       showToast(error?.message || "小说导入失败", 5000);
     } finally {
@@ -1090,7 +1125,12 @@
   }
 
   async function sendNovelQuestion(text, selectedText = "") {
-    const sent = await sendUserText(text, "text", [], selectedText || state.novelSelectedText);
+    if (state.novelPendingChapterIndex !== null) {
+      showToast("等章节打开后再提问，问题已保留");
+      return;
+    }
+    sendNovelProgressNow();
+    const sent = await sendUserText(text, "reader_input", [], selectedText || state.novelSelectedText);
     if (sent) {
       state.novelSelectedText = "";
       $("#askNovelSelection").hidden = true;
@@ -2280,7 +2320,7 @@
       : (state.mode === "call" && cameraVisionAvailable() ? await captureCameraFrameData() : "");
     if (state.botSpeaking) stopAudio();
     noteCallActivity();
-    const utteranceId = source === "browser_stt" ? newUtteranceId() : "";
+    const utteranceId = newUtteranceId();
     const sent = send({
       type: "user_text",
       text: value,
@@ -2290,6 +2330,11 @@
       state: playerState(),
       frame,
       selected_text: state.mode === "novel" ? String(selectedText || "").slice(0, 2400) : "",
+      ...(state.mode === "novel" && state.novelBook?.id && state.novelChapter ? {
+        book_id: state.novelBook.id,
+        chapter_index: Number(state.novelChapter.chapter_index || 0),
+        paragraph_index: Number(state.novelPosition?.paragraph_index || 0),
+      } : {}),
       ...clientTimeContext(),
     });
     if (sent) {
@@ -2719,6 +2764,19 @@
     return true;
   }
 
+  function resetAccountOffer() {
+    window.clearTimeout(state.accountOfferTimer);
+    state.accountOffer = "";
+    $("#watchAccountOption").hidden = true;
+    $("#watchUseAccount").checked = false;
+  }
+
+  function updateAccountOption() {
+    const visible = Boolean(state.accountOffer && isBilibiliPageUrl($("#videoUrlInput").value.trim()));
+    $("#watchAccountOption").hidden = !visible;
+    if (!visible) $("#watchUseAccount").checked = false;
+  }
+
   function isBilibiliPageUrl(url) {
     try {
       const host = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
@@ -3070,7 +3128,13 @@
     $("#novelLibraryBackdrop").addEventListener("click", () => setNovelLibraryOpen(false));
     $("#openLocalVideo").addEventListener("click", () => $("#localVideoInput").click());
     $("#localVideoInput").addEventListener("change", (event) => openLocalVideo(event.target.files?.[0]));
-    $("#openVideoUrl").addEventListener("click", () => $("#videoUrlDialog").showModal());
+    $("#openVideoUrl").addEventListener("click", () => {
+      resetAccountOffer();
+      $("#videoUrlDialog").showModal();
+      if (state.memberRole === "owner") send({ type: "media_access" });
+    });
+    $("#videoUrlDialog").addEventListener("close", resetAccountOffer);
+    $("#videoUrlInput").addEventListener("input", updateAccountOption);
     $("#observeFrame").addEventListener("click", () => captureAndSendFrame("manual"));
     $("#videoUrlForm").addEventListener("submit", (event) => {
       if (event.submitter?.value !== "default") return;
@@ -3083,7 +3147,8 @@
         if (isBilibiliPageUrl(parsed.toString())) {
           // 上一次解析仍在进行时不重复提交，避免服务端解析任务互相取消
           if (state.resolvingMedia) { showToast("上一个视频仍在解析，请稍候"); return; }
-          if (!send({ type: "resolve_media", url: parsed.toString() })) return;
+          const offer = $("#watchUseAccount").checked && state.accountOffer;
+          if (!send({ type: "resolve_media", url: parsed.toString(), ...(offer ? { offer_id: offer } : {}) })) return;
           state.resolvingMedia = true;
           $("#videoTitle").textContent = "正在解析视频";
           $("#watchStatus").textContent = "正在解析";

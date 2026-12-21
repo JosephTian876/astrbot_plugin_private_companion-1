@@ -423,6 +423,7 @@ class SetupWebAPI:
         self._test_task = None
         self._targets_cache = None
         self._targets_cache_at = 0.0
+        self._targets_revision = 0
         self._targets_partial = None
         self._targets_partial_at = 0.0
         self._targets_refresh = None
@@ -1088,7 +1089,10 @@ class SetupWebAPI:
         if (partial is not None
                 and _time.monotonic() - self._targets_partial_at < TARGETS_PARTIAL_CACHE_SECONDS):
             return deepcopy(partial)
+        revision = self._targets_revision
         document = await self._partial_targets_document()
+        if revision != self._targets_revision:
+            raise TaskError("account_session_changed", "the window directory has changed")
         self._targets_partial = deepcopy(document)
         self._targets_partial_at = _time.monotonic()
         return document
@@ -1103,17 +1107,21 @@ class SetupWebAPI:
         return task
 
     def invalidate_targets(self):
+        self._targets_revision += 1
         if self._targets_refresh is not None and not self._targets_refresh.done():
             self._targets_refresh.cancel()
         self._targets_refresh = self._targets_cache = self._targets_partial = None
 
     async def _refresh_targets(self):
+        revision = self._targets_revision
         try:
             document = await self._collect_targets()
         except asyncio.CancelledError:
             raise
         except Exception as error:
             logger.warning("[CompanionV2] 会话目录后台刷新失败 error_type=%s", type(error).__name__)
+            return
+        if revision != self._targets_revision:
             return
         self._targets_cache = deepcopy(document)
         self._targets_cache_at = _time.monotonic()

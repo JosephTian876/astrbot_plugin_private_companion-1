@@ -1,6 +1,7 @@
 """Governance for derived sources, shared by all source consumers."""
 
 import asyncio
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -79,6 +80,9 @@ class _Batch:
     edges: dict = field(default_factory=dict)
     owner_required: dict = field(default_factory=dict)
     checked_unguarded: set = field(default_factory=set)
+    node_owners: dict = field(default_factory=dict)
+    node_min_expires: dict = field(default_factory=dict)
+    node_sources: dict = field(default_factory=dict)
     extras: dict = field(default_factory=dict)
     active: bool = True
 
@@ -89,6 +93,9 @@ def _clear_batch(batch):
     batch.edges.clear()
     batch.owner_required.clear()
     batch.checked_unguarded.clear()
+    batch.node_owners.clear()
+    batch.node_min_expires.clear()
+    batch.node_sources.clear()
     batch.extras.clear()
 
 
@@ -103,6 +110,9 @@ def _sync_batch(batch, runtime, guards=None):
             state.guarded.clear()
     if guards is not None and guards != batch.guards:
         batch.checked_unguarded.clear()
+        batch.node_owners.clear()
+        batch.node_min_expires.clear()
+        batch.node_sources.clear()
         batch.extras.clear()
         batch.guards = guards
 
@@ -124,15 +134,24 @@ def _invalidate_single_batch(batch, *, source_key=None, edge_target=None, owner=
         batch.extras.clear()
         if had_key:
             batch.checked_unguarded.clear()
+            batch.node_owners.clear()
+            batch.node_min_expires.clear()
+            batch.node_sources.clear()
     if edge_target is not None:
         batch.extras.clear()
         if edge_target in batch.rows or edge_target in batch.edges or edge_target in batch.checked_unguarded:
             batch.rows.pop(edge_target, None)
             batch.edges.pop(edge_target, None)
             batch.checked_unguarded.clear()
+            batch.node_owners.clear()
+            batch.node_min_expires.clear()
+            batch.node_sources.clear()
     if owner is not None:
         batch.owner_required.pop(owner, None)
         batch.checked_unguarded.clear()
+        batch.node_owners.clear()
+        batch.node_min_expires.clear()
+        batch.node_sources.clear()
         batch.extras.clear()
 
 
@@ -220,6 +239,68 @@ def is_unguarded_checked(runtime, reference, at):
     if batch is None:
         return False
     return key(reference) in batch.checked_unguarded
+
+
+def unguarded_dependency_bounds(runtime, reference, at):
+    """Return ``(is_unguarded, owners, min_expires_at, source_keys)`` in the active batch.
+
+    When True, every source in *reference*'s transitive dependency DAG passed
+    without a runtime owner guard; *owners* contains every owner encountered in
+    that DAG, *min_expires_at* is the earliest non-null expiry timestamp, and
+    *source_keys* contains every reachable ``(source_id, lineage_id, revision)`` key.
+    """
+    batch = active_validation_batch(runtime, at)
+    if batch is None:
+        return False, frozenset(), None, frozenset()
+    src_key = key(reference)
+    if src_key not in batch.checked_unguarded:
+        return False, frozenset(), None, frozenset()
+    owners = batch.node_owners.get(src_key)
+    sources = batch.node_sources.get(src_key)
+    if owners is None or sources is None:
+        return False, frozenset(), None, frozenset()
+    return True, owners, batch.node_min_expires.get(src_key), sources
+
+
+_DEP_INSERT_LOG_MAX = 512
+
+
+def _record_dep_insert(runtime, target):
+    epochs = getattr(runtime, "_table_write_epochs", None)
+    if not isinstance(epochs, dict):
+        return
+    dep_epoch = epochs.get("source_dependencies", 0)
+    log = getattr(runtime, "_source_dep_insert_log", None)
+    if log is None:
+        log = runtime._source_dep_insert_log = deque(maxlen=_DEP_INSERT_LOG_MAX)
+    log.append((dep_epoch, target))
+
+
+def source_dep_inserts_disjoint(runtime, since_epoch: int, source_keys: frozenset) -> bool:
+    """Return True iff every ``source_dependencies`` insert since *since_epoch* targeted keys outside *source_keys*."""
+    epochs = getattr(runtime, "_table_write_epochs", None)
+    if not isinstance(epochs, dict):
+        return False
+    current_epoch = epochs.get("source_dependencies", 0)
+    if current_epoch == since_epoch:
+        return True
+    if current_epoch < since_epoch or current_epoch - since_epoch > _DEP_INSERT_LOG_MAX:
+        return False
+    log = getattr(runtime, "_source_dep_insert_log", None)
+    if not log:
+        return False
+    expected = since_epoch + 1
+    for ep, target in tuple(log):
+        if ep < expected:
+            continue
+        if ep != expected:
+            return False
+        if target in source_keys:
+            return False
+        expected += 1
+        if expected > current_epoch:
+            return True
+    return expected > current_epoch
 
 
 def _prefetch(batch, root):
@@ -394,7 +475,26 @@ def _walk(state, reference_key):
                 if guarded:
                     state.guarded.add(current)
                 elif batch is not None and batch.active and current in batch.edges:
-                    batch.checked_unguarded.add(current)
+                    owners = {row["owner"]}
+                    min_expires = decode_timestamp(row["expires_at"]) if row["expires_at"] else None
+                    sources = {current}
+                    complete = True
+                    for child in batch.edges[current]:
+                        child_owners = batch.node_owners.get(child)
+                        child_sources = batch.node_sources.get(child)
+                        if child_owners is None or child_sources is None:
+                            complete = False
+                            break
+                        owners.update(child_owners)
+                        sources.update(child_sources)
+                        child_exp = batch.node_min_expires.get(child)
+                        if child_exp is not None and (min_expires is None or child_exp < min_expires):
+                            min_expires = child_exp
+                    if complete:
+                        batch.node_owners[current] = frozenset(owners)
+                        batch.node_min_expires[current] = min_expires
+                        batch.node_sources[current] = frozenset(sources)
+                        batch.checked_unguarded.add(current)
                 state.checked.add(current)
                 state.visiting.remove(current)
                 entered.remove(current)
@@ -466,6 +566,7 @@ def link(runtime, dependent, inputs, at):
             else:
                 _ensure_acyclic_unbatched(runtime, target, input_key)
             connection.execute("INSERT OR IGNORE INTO source_dependencies VALUES (?, ?, ?, ?, ?, ?)", (*target, *input_key))
+            _record_dep_insert(runtime, target)
             invalidate_batch(runtime, edge_target=target)
 
 

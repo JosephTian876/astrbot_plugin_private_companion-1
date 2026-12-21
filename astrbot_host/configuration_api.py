@@ -518,7 +518,7 @@ class ConfigurationWebAPI:
 
     async def assembly_inspect(self):
         """Dry-run read-only end-to-end request assembly inspector across 5 scenarios (PC #730)."""
-        from companion_v2.conversation.request_assembly_inspector import (
+        from .request_assembly_inspector import (
             SCENARIOS,
             inspect_request_assembly,
         )
@@ -640,6 +640,46 @@ class ConfigurationWebAPI:
             key=digest(["group-config-context.v1", scope.document(), binding.revision]),
             management_scope="group")
 
+    def _verify_selection(self, selection, editor, context, changed):
+        """A role may use its representative route. A private window never may."""
+        error = TaskError("configuration_target_changed", "check the selected role and private window")
+        if type(selection) is not dict or set(selection) != {"bot_id", "role_id", "target_id"}:
+            raise error
+        route = self.controller
+        settings = getattr(route, "settings", None)
+        role = getattr(route, "role_id", None) or getattr(settings, "role_id", None)
+        route_target = getattr(route, "target_id", None) or getattr(settings, "profile_id", None)
+        role_id, target_id, bot_id = (selection[key] for key in ("role_id", "target_id", "bot_id"))
+        if (not role_id or not bot_id or type(role_id) is not str or type(bot_id) is not str
+                or (target_id is not None and type(target_id) is not str)):
+            raise error
+        canonical = getattr(settings, "canonical_role_id", None)
+        if (canonical(role_id) if canonical else role_id) != role or bot_id != context.scope.bot_id:
+            raise error
+        selected = settings
+        if target_id and callable(getattr(settings, "target", None)):
+            try:
+                selected = settings.target(target_id)
+            except (ValueError, KeyError):
+                raise error from None
+        elif target_id and target_id != route_target:
+            raise error
+        if target_id and getattr(selected, "bot_id", None) != bot_id:
+            raise error
+        contract = editor._field_contract()
+        layer = editor._target_layer().value
+        for key in changed:
+            definition = contract.get(key)
+            if not definition:
+                raise error
+            write_layer = definition.get("write_layer") or layer
+            if write_layer in {"window", "relationship"} and (
+                not target_id or target_id != route_target or context.scope.kind is not ScopeKind.PRIVATE
+                or getattr(selected, "participant_id", "*") in ("", "*")
+                or selected.participant_id != context.scope.native_scope_id
+            ):
+                raise error
+
     async def _run(self, action):
         from .web_api import outcome_response
         try:
@@ -661,7 +701,7 @@ class ConfigurationWebAPI:
                     raise TaskError("configuration_payload_too_large",
                                     "configuration request exceeds 96 KB limit")
                 data = _document(raw, expected={"section", "operation_key", "edit_token", "changes"},
-                                 optional=("reset", "target_id", "role_id", "allow_partial"))
+                                 optional=("reset", "target_id", "role_id", "allow_partial", "selection"))
                 if data["section"] != "role_profile" and len(raw) > 32768:
                     raise TaskError("configuration_payload_too_large",
                                     "configuration request exceeds 32 KB limit")
@@ -721,7 +761,8 @@ class ConfigurationWebAPI:
                     if flight[1] <= 0 and self._status_inflight.get(flight_key) is flight:
                         self._status_inflight.pop(flight_key, None)
                 await self._enrich_knowledge_section(sections, host_context=controller.context)
-                result = Outcome.success({"sections": sections, "section_errors": section_errors})
+                result = Outcome.success({"sections": sections, "section_errors": section_errors,
+                                         "selection_contract": 1})
             else:
                 started = time.perf_counter()
                 screen_values = None
@@ -730,6 +771,8 @@ class ConfigurationWebAPI:
                     nonlocal screen_values
                     operator = dashboard_operator(runtime, username, at=observed_at)
                     editor = SECTIONS[data["section"]](application, context)
+                    if "selection" in data:
+                        self._verify_selection(data["selection"], editor, context, set(data["changes"]) | set(reset))
                     body = {key: data[key] for key in ("operation_key", "edit_token", "changes")}
                     if reset:
                         body["reset_to_inherit"] = reset

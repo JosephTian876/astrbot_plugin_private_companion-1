@@ -259,7 +259,18 @@ class StateManagement:
         day_start = local_day.replace(hour=0, minute=0, second=0, microsecond=0)
         day_end = day_start + timedelta(days=1)
         watchdog_stats = combined_health_stats(self.app, self.context, now=now)
+        prefix = GROUP + "."
+        local = sorted(key.removeprefix(prefix) for key, item in window_snapshot.fields.items() if item.explicit)
         return {"settings": settings,
+            "window_override_fields": local,
+            "field_revisions": {
+                layer: {key.removeprefix(prefix): item.source_revision for key, item in snapshot.fields.items()}
+                for layer, snapshot in (("role", role_snapshot), ("window", window_snapshot))
+            },
+            "role_override_fields": sorted(key.removeprefix(prefix) for key, item in role_snapshot.fields.items()
+                                           if item.explicit),
+            "shadowed_role_settings": {name: role_snapshot.values[prefix + name] for name in local
+                                       if role_preference(name)},
             "timezone_policy": tz_policy.document(),
             "body_scope": {"installation_id": self.context.scope.installation_id,
                 "bot_id": self.context.scope.bot_id, "role_id": self.context.role_binding.role.subject_id,
@@ -285,7 +296,12 @@ class StateManagement:
 
     def _configure(self, operator, data):
         changes = data["changes"]
-        if (type(changes) is not dict or not changes or set(changes) - set(DEFAULTS)
+        resets = data.get("reset_to_inherit", [])
+        if (type(changes) is not dict or set(changes) - set(DEFAULTS)
+                or type(resets) is not list or (not changes and not resets)
+                or any(type(key) is not str or key not in DEFAULTS for key in resets)
+                or len(set(resets)) != len(resets) or set(resets).intersection(changes)
+                or (resets and data["action"] == "configure")
                 or any(type(value) is not type(DEFAULTS[name]) for name, value in changes.items())
                 or type(data.get("edit_token", "")) is not str
                 or type(data.get("role_edit_token", "")) is not str):
@@ -295,11 +311,16 @@ class StateManagement:
         window_changes = {key: value for key, value in changes.items() if not role_preference(key)}
         if data["action"] == "configure_window":
             role_changes, window_changes = {}, dict(changes)
-        if data["action"] == "configure_role" and (window_changes or not data.get("role_edit_token")):
+        role_resets = resets if data["action"] == "configure_role" else []
+        window_resets = resets if data["action"] == "configure_window" else []
+        role_keys = set(role_changes).union(role_resets)
+        window_keys = set(window_changes).union(window_resets)
+        if data["action"] == "configure_role" and (
+                window_changes or any(not role_preference(key) for key in resets) or not data.get("role_edit_token")):
             raise TaskError("state_configuration_invalid", "role defaults cannot include window-only settings")
         if data["action"] in ("configure", "configure_window") and (
                 (data["action"] == "configure" and role_changes and not data.get("role_edit_token"))
-                or (window_changes and not data.get("edit_token"))):
+                or (window_keys and not data.get("edit_token"))):
             raise TaskError("state_configuration_invalid", "provide the edit token for each configuration layer")
 
         role_target = role_target_for(self.context)
@@ -310,33 +331,35 @@ class StateManagement:
         operation = OperationRef(op_id, OWNER, self.context.scope, VersionRef(op_id, 1), op_id)
         reserved = require(OperationRepository(self.app.configuration.store).reserve(operation,
             parameter_hash=digest({"action": data["action"], "changes": changes,
-                "role_edit_token": role_token if role_changes else None,
-                "edit_token": window_token if window_changes else None}), observed_at=observed_at))
+                **({"reset": sorted(resets)} if resets else {}),
+                "role_edit_token": role_token if role_keys else None,
+                "edit_token": window_token if window_keys else None}), observed_at=observed_at))
         if reserved.replayed:
             if reserved.state is not OperationState.COMPLETED:
                 raise TaskError("configuration_operation_incomplete", "the original settings save is not complete")
             return {"operation_id": op_id, "replayed": True,
                     **self._fresh_edit_tokens(operator, role_target, window_target)}
 
-        if role_changes:
+        if role_keys:
             role_before = require(self.app.configuration.read(operator, target=role_target,
                 group_id=GROUP, observed_at=observed_at))
             if role_before.edit_token != role_token:
                 raise TaskError("configuration_revision_conflict", "role settings changed before this save")
-        if window_changes:
+        if window_keys:
             window_before = require(self.app.configuration.read(operator, target=window_target,
                 group_id=GROUP, observed_at=observed_at))
             if window_before.edit_token != window_token:
                 raise TaskError("configuration_revision_conflict", "window settings changed before this save")
 
-        if role_changes:
+        if role_keys:
             layer_id = "state-role-config:" + digest([operator.subject, role_target.key, data["operation_key"]])
             require(self.app.configuration.patch(operator, target=role_target, group_id=GROUP,
                 operation=OperationRef(layer_id, OWNER, role_target.authorization_scope,
                     VersionRef(layer_id, 1), layer_id), expected_edit_token=role_token,
                 changes={GROUP + "." + key: value for key, value in role_changes.items()},
+                reset_to_inherit=tuple(GROUP + "." + key for key in role_resets),
                 observed_at=observed_at))
-        if window_changes:
+        if window_keys:
             # The role write changes this target's inherited values and edit token.
             # The aggregate operation above already checked the caller's original token.
             window_current = require(self.app.configuration.read(operator, target=window_target,
@@ -346,10 +369,11 @@ class StateManagement:
                 operation=OperationRef(layer_id, OWNER, window_target.authorization_scope,
                     VersionRef(layer_id, 1), layer_id), expected_edit_token=window_current.edit_token,
                 changes={GROUP + "." + key: value for key, value in window_changes.items()},
+                reset_to_inherit=tuple(GROUP + "." + key for key in window_resets),
                 observed_at=observed_at))
         from .ownership import role_owner
-        grant_changes = frozenset(set(role_changes).intersection(PERMISSIONS))
-        if "enabled" in role_changes or "maintenance_grant_scope" in role_changes:
+        grant_changes = frozenset(role_keys.intersection(PERMISSIONS))
+        if "enabled" in role_keys or "maintenance_grant_scope" in role_keys:
             grant_changes |= frozenset({"enabled"})
         if grant_changes:
             effective = require(self.app.configuration.read(operator, target=window_target,
@@ -375,7 +399,7 @@ class StateManagement:
                 except TaskError:
                     continue  # A retired window cannot invalidate the current configuration.
         self.app.calendar_planning.invalidate(self.context)
-        if "planning_timezone" in role_changes or "planning_timezone" in window_changes:
+        if "planning_timezone" in role_keys or "planning_timezone" in window_keys:
             try:
                 from companion_v2.role_work.life.runtime import reconcile_role_timezone_change
                 reconcile_role_timezone_change(self.app, self.context, now=observed_at)
@@ -504,7 +528,8 @@ class StateManagement:
         if (action in ("configure", "configure_role", "configure_window")
                 and isinstance(result, dict) and not result.get("replayed")
                 and getattr(self.app, "state", None) == "running"
-                and (set(data.get("changes") or ()) & _WEEKLY_SYNC_TRIGGER_FIELDS)):
+                and (set(data.get("changes") or ()).union(data.get("reset_to_inherit") or ())
+                     & _WEEKLY_SYNC_TRIGGER_FIELDS)):
             try:
                 sync_daily_weekly_schedule(self.app, self.context, at=self.app.now())
             except (TaskError, AgendaError, ConfigurationError, ValueError) as error:

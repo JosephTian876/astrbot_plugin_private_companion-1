@@ -48,6 +48,9 @@ class WebSearchTools:
     def catalog_for(self, context):
         if self.factory is None or context.scope.kind not in (ScopeKind.PRIVATE, ScopeKind.GROUP):
             return ()
+        available = getattr(self.factory, "available_for", None)
+        if callable(available) and not available(context):
+            return ()
         return self.catalog
 
     def _resolved_turn_limit(self, context, max_searches=None) -> int:

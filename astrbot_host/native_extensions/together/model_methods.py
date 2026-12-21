@@ -4,6 +4,7 @@ from __future__ import annotations
 from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter, strip_tool_call_protocol
 
 from .common import *
+from .turns import current_turn, still_current
 from .native_context import (
     ROOM_MEMORY_TIMEOUT_SECONDS,
     ROOM_RECALL_MAX_CHARS,
@@ -203,7 +204,7 @@ class TogetherModelMethods:
         try:
             provider = get_live_provider(self.context, provider_id, kind='text')
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 按 ID 查询 Provider 失败: id=%s error=%s', provider_id, exc)
+            logger.debug('[TogetherCompanion] 按 ID 查询 Provider 失败: id=%s error=%s', provider_id, type(exc).__name__)
             return None
         if provider is None:
             warned = getattr(self, '_provider_warn_ids', None)
@@ -464,7 +465,7 @@ class TogetherModelMethods:
                         room.room_id[:10],
                         turn_id,
                         seq,
-                        _single_line(chunk.error or 'empty_audio', 200),
+                        type(chunk.error).__name__ if chunk.error else 'empty_audio',
                     )
                     return False
                 if chunk.audio_path is not None:
@@ -513,7 +514,8 @@ class TogetherModelMethods:
 
     async def _reply_to_user(self, room: RoomSession, text: str, *, image_data_url: str='', input_source: str='', utterance_id: str='', speaker_label: str='') -> None:
         model_text = f'{_single_line(speaker_label, 48)}说：{text}' if speaker_label else text
-        turn_id = _single_line(utterance_id, 12) or uuid.uuid4().hex[:12]
+        turn = current_turn(room)
+        turn_id = turn.turn_id if turn else uuid.uuid4().hex[:12]
         source_label = _single_line(input_source, 40) or 'text'
         work_summary = ''
         if room.mode == 'work' and isinstance(room.work_context, dict):
@@ -528,7 +530,7 @@ class TogetherModelMethods:
             visual_digest=initial_digest,
         )
         reply_model, vision_model = self._conversation_log_models(room, has_image=bool(image_data_url))
-        logger.info('[TogetherCompanion] 用户输入: turn=%s room=%s mode=%s source=%s model=%s%s text=%s', turn_id, room.room_id[:10], room.mode, source_label, reply_model, f' vision_model={vision_model}' if vision_model else '', _single_line(text, 4000))
+        logger.info('[TogetherCompanion] 用户输入: turn=%s room=%s mode=%s source=%s model=%s%s chars=%d', turn_id, room.room_id[:10], room.mode, source_label, reply_model, f' vision_model={vision_model}' if vision_model else '', len(text))
         reply_started_at = time.perf_counter()
         await self.send_room_payload(room, {'type': 'user_text', 'text': text, 'speaker': _single_line(speaker_label, 48), 'utterance_id': utterance_id, 'cancellable': bool(utterance_id and input_source in {'browser_stt', 'astrbot_stt'})})
         await self.send_room_payload(room, {'type': 'status', 'state': 'thinking', 'text': '正在回应'})
@@ -573,7 +575,7 @@ class TogetherModelMethods:
                 except Exception:
                     if not image_data_url or (tts_pipeline is not None and tts_pipeline.queued_count > 0):
                         raise
-                    logger.debug('[TogetherCompanion] 当前帧问答视觉调用失败，回退文字上下文', exc_info=True)
+                    logger.debug('[TogetherCompanion] 当前帧问答视觉调用失败，回退文字上下文')
                     if tts_pipeline is not None:
                         await tts_pipeline.aclose()
                         tts_pipeline = None
@@ -599,10 +601,12 @@ class TogetherModelMethods:
                 await self.send_room_payload(room, {'type': 'status', 'state': 'listening', 'text': '正在听'})
                 raise
             except Exception as exc:
-                logger.warning('[TogetherCompanion] 实时对话生成失败: %s', exc, exc_info=True)
-                await self.send_room_error(room, f'模型回复失败: {_single_line(exc)}', code='chat_failed')
+                logger.warning('[TogetherCompanion] 实时对话生成失败: %s', type(exc).__name__)
+                await self.send_room_error(room, '模型回复失败，请稍后再试。', code='chat_failed')
                 return
             response, after_playback_action = self._extract_call_action(room, response)
+            if not still_current(room, turn):
+                return
             response, work_state = self._extract_work_state(response, preserve_voice=room.mode == 'call')
             if room.mode == 'work' and work_state:
                 self._update_work_state(room, work_state)
@@ -615,10 +619,8 @@ class TogetherModelMethods:
                 return
             _spoken_response, visible_response = self._split_tts_payload(response)
             visible_response = visible_response or self._clean_model_text(response)
-            logger.info('[TogetherCompanion] 模型回复: turn=%s room=%s mode=%s model=%s elapsed=%dms text=%s', turn_id, room.room_id[:10], room.mode, reply_model, int((time.perf_counter() - reply_started_at) * 1000), _single_line(visible_response, 4000))
-            room.append_turn('user', model_text, history_turns=self.history_turns)
-            room.append_turn('assistant', visible_response, history_turns=self.history_turns)
-            await self._sync_short_term_realtime_continuity(room)
+            logger.info('[TogetherCompanion] 模型回复: turn=%s room=%s mode=%s model=%s elapsed=%dms chars=%d', turn_id, room.room_id[:10], room.mode, reply_model, int((time.perf_counter() - reply_started_at) * 1000), len(visible_response))
+            native_transcript['speaker_text'] = model_text
             visual_context_used = bool(image_data_url) or (room.mode == 'work' and bool(work_summary))
             turn_visual_digest = ''
             if float(getattr(room, 'last_visual_digest_at', 0.0) or 0.0) > digest_before and room.last_visual_digest:
@@ -635,23 +637,6 @@ class TogetherModelMethods:
                 native_transcript['visual_context_used'] = visual_context_used
                 if turn_visual_digest:
                     native_transcript['visual_digest'] = turn_visual_digest
-            if visual_context_used and room.mode == 'call':
-                room.append_call_visual_event(model_text, visible_response)
-            if self.sync_astrbot_conversation and room.native_v2 is None:
-                await self._record_astrbot_turns(
-                    room, model_text, visible_response,
-                    visual_context_used=visual_context_used,
-                    visual_digest=turn_visual_digest,
-                )
-            if room.mode == 'watch':
-                if turn_visual_digest:
-                    room.append_watch_event('observation', turn_visual_digest, media_time=float(room.media_state.get('current_time') or 0.0), metadata={'source': 'user_frame'})
-                room.append_watch_event('bot', f'Bot 回应：{_single_line(visible_response, 400)}', media_time=float(room.media_state.get('current_time') or 0.0))
-                self._schedule_watch_memory_refresh(room)
-            if self.record_visible_turns and room.native_v2 is None:
-                self._create_background_task(self._record_memory_turns(room, model_text, visible_response))
-            if room.native_v2 is None:
-                await self._push_live_subtitle(visible_response, source='together_companion')
             stream_handled = False
             playback_action_queued = False
             if tts_pipeline is not None and tts_pipeline.received_chunks:
@@ -665,25 +650,33 @@ class TogetherModelMethods:
                 if stream_summary.audio_emitted > 0:
                     stream_handled = True
                     playback_action_queued = stream_summary.playback_action_queued
-                    if visible_response and (stream_summary.used_direct_tts
-                                             or stream_summary.audio_emitted < stream_summary.sentences_queued):
-                        await self.send_room_payload(
-                            room,
-                            {
-                                'type': 'bot_text',
-                                'text': visible_response,
-                                'source': 'reply',
-                                'stream_turn_id': turn_id,
-                                'replace_stream_bubble': True,
-                            },
-                        )
+                    delivered_text = stream_summary.visible_text
+                    # An early final sentence may have been played before the provider
+                    # finished. Complete the same bubble without replaying any audio.
+                    replace = (not stream_summary.final_emitted or stream_summary.used_direct_tts
+                               or stream_summary.audio_emitted < stream_summary.sentences_queued)
+                    delivered = False
+                    if visible_response and replace:
+                        delivered = await self.send_room_payload(room, {
+                            'type': 'bot_text', 'text': visible_response, 'source': 'reply',
+                            'stream_turn_id': turn_id, 'seq': stream_summary.sentences_queued,
+                            'stream_final': not stream_summary.final_emitted,
+                            'replace_stream_bubble': True,
+                        })
+                        if delivered:
+                            delivered_text = visible_response
+                    if not delivered and still_current(room, turn):
+                        from .turns import correlated, remember_transcript
+                        remember_transcript(room, correlated({
+                            'type': 'bot_text', 'text': delivered_text, 'stream_turn_id': turn_id,
+                        }, turn))
                     delivered_output(
                         self,
                         room,
                         {
                             'type': 'audio',
                             'text': stream_summary.spoken_text or visible_response,
-                            'display_text': visible_response,
+                            'display_text': delivered_text,
                             'source': 'reply',
                         },
                         transcript=native_transcript,
@@ -697,6 +690,16 @@ class TogetherModelMethods:
                     )
             if not stream_handled:
                 playback_action_queued = await self._synthesize_and_send(room, response, display_text=visible_response, display_source='reply', after_playback_action=after_playback_action, native_transcript=native_transcript)
+            if native_transcript.get('delivered'):
+                if visual_context_used and room.mode == 'call':
+                    room.append_call_visual_event(model_text, visible_response)
+                if room.mode == 'watch':
+                    moment = float(room.media_state.get('current_time') or 0.0)
+                    if turn_visual_digest:
+                        room.append_watch_event('observation', turn_visual_digest, media_time=moment,
+                                                metadata={'source': 'user_frame'})
+                    room.append_watch_event('bot', f'Bot 回应：{_single_line(visible_response, 400)}', media_time=moment)
+                    self._schedule_watch_memory_refresh(room)
             if playback_action_queued:
                 logger.info('[TogetherCompanion] 模型决定在本轮播放结束后挂断: turn=%s room=%s mode=%s', turn_id, room.room_id[:10], room.mode)
             elif after_playback_action == 'hangup':
@@ -724,12 +727,12 @@ class TogetherModelMethods:
             except Exception:
                 if not camera_frame:
                     raise
-                logger.debug('[TogetherCompanion] 通话主动观察视觉调用失败，回退文字上下文', exc_info=True)
+                logger.debug('[TogetherCompanion] 通话主动观察视觉调用失败，回退文字上下文')
                 raw = await self._generate_model_text(room, prompt, call_proactive=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 通话主动话题生成失败: %s', exc)
+            logger.debug('[TogetherCompanion] 通话主动话题生成失败: %s', type(exc).__name__)
             return
         if not room.call_active or room.mode != 'call':
             return
@@ -742,10 +745,6 @@ class TogetherModelMethods:
             return
         spoken_utterance = _single_line(decision.get('spoken_utterance'), 600)
         synth_input = f'<pc_tts>{spoken_utterance}</pc_tts>{comment}' if spoken_utterance else comment
-        room.append_turn('assistant', comment, history_turns=self.history_turns)
-        await self._sync_short_term_realtime_continuity(room)
-        if room.native_v2 is None:
-            await self._push_live_subtitle(comment, source='together_companion')
         after_playback_action = 'hangup' if decision.get('action') == 'hangup' and self.model_hangup_enabled else ''
         playback_action_queued = await self._synthesize_and_send(room, synth_input, display_text=comment, display_source='call_proactive', after_playback_action=after_playback_action)
         if room.call_active and (not playback_action_queued):
@@ -762,7 +761,7 @@ class TogetherModelMethods:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 工作协同进度检查失败: room=%s error=%s', room.room_id[:10], _single_line(exc, 180))
+            logger.debug('[TogetherCompanion] 工作协同进度检查失败: room=%s error=%s', room.room_id[:10], type(exc).__name__)
             return
         response, state = self._extract_work_state(raw)
         if state:
@@ -773,12 +772,13 @@ class TogetherModelMethods:
         silent = not visible or bool(re.fullmatch('\\s*\\[(?:SILENT|保持安静)\\]\\s*', visible, flags=re.IGNORECASE))
         if silent:
             return
-        room.append_turn('assistant', visible, history_turns=self.history_turns)
-        logger.info('[TogetherCompanion] 工作协同主动进度: room=%s status=%s text=%s', room.room_id[:10], _single_line(room.work_state.get('status'), 24), _single_line(visible, 1200))
+        logger.info('[TogetherCompanion] 工作协同主动进度: room=%s chars=%d', room.room_id[:10], len(visible))
         if room.call_active:
             await self._synthesize_and_send(room, spoken_source or response, display_text=visible, display_source='work_progress')
         else:
-            await self.send_room_payload(room, {'type': 'bot_text', 'text': visible, 'source': 'work_progress'})
+            payload = {'type': 'bot_text', 'text': visible, 'source': 'work_progress'}
+            if await self.send_room_payload(room, payload):
+                delivered_output(self, room, payload)
 
     @staticmethod
     def _provider_supports_tool_kwargs(method: Any) -> bool:
@@ -848,7 +848,7 @@ class TogetherModelMethods:
                 logger.debug(
                     "[TogetherCompanion] 房间工具对话失败 step=%d error=%s",
                     step,
-                    _single_line(exc, 180),
+                    type(exc).__name__,
                 )
                 return None
             if extension_turn.actions and not await extension_turn.still_authorized():
@@ -905,7 +905,8 @@ class TogetherModelMethods:
         system_prompt = await self._build_system_prompt(room, query=prompt, watch_comment=watch_comment, call_proactive=call_proactive, input_source=input_source)
         if image_data_url and room.mode == 'call':
             system_prompt = f'{system_prompt}\n\n{CALL_CAMERA_CONTEXT_PROMPT}'
-        contexts = [dict(item) for item in room.history]
+        history = room.history[room.novel_history_offset:] if room.mode == 'novel' else room.history
+        contexts = [dict(item) for item in history]
         image_urls = [image_data_url] if image_data_url else None
         if image_data_url and chat_provider is not None and (vision_provider is not chat_provider):
             caption = await self._describe_frame_for_chat(room, provider=vision_provider, image_data_url=image_data_url, query=prompt)
@@ -984,10 +985,10 @@ class TogetherModelMethods:
                 self._record_token_usage(provider, task=usage_task, prompt=usage_prompt, completion=''.join(chunks), started_at=stream_started, success=False, error='cancelled', response=stream_response)
                 raise
             except Exception as exc:
-                self._record_token_usage(provider, task=usage_task, prompt=usage_prompt, completion=''.join(chunks), started_at=stream_started, success=False, error=str(exc), response=stream_response)
+                self._record_token_usage(provider, task=usage_task, prompt=usage_prompt, completion=''.join(chunks), started_at=stream_started, success=False, error=type(exc).__name__, response=stream_response)
                 stream_recorded = True
                 if chunks:
-                    logger.debug('[TogetherCompanion] 流式回复中断，保留已生成文本', exc_info=True)
+                    logger.debug('[TogetherCompanion] 流式回复中断，保留已生成文本')
                 else:
                     raise
             if protocol_filter is not None:
@@ -1032,7 +1033,7 @@ class TogetherModelMethods:
             self._record_token_usage(provider, task=task, prompt=usage_prompt, completion='', started_at=started_at, success=False, error='cancelled')
             raise
         except Exception as exc:
-            self._record_token_usage(provider, task=task, prompt=usage_prompt, completion='', started_at=started_at, success=False, error=str(exc))
+            self._record_token_usage(provider, task=task, prompt=usage_prompt, completion='', started_at=started_at, success=False, error=type(exc).__name__)
             raise
         completion = str(getattr(response, 'completion_text', '') or '')
         self._record_token_usage(provider, task=task, prompt=usage_prompt, completion=completion, started_at=started_at, success=True, response=response)
@@ -1167,7 +1168,7 @@ class TogetherModelMethods:
                 return str(persona.get('prompt') or persona.get('system_prompt') or '').strip()
             return str(getattr(persona, 'prompt', '') or getattr(persona, 'system_prompt', '')).strip()
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 读取当前人格失败: %s', exc)
+            logger.debug('[TogetherCompanion] 读取当前人格失败: %s', type(exc).__name__)
             return ''
 
     async def _persona_prompt_cached(self) -> str:
@@ -1228,8 +1229,8 @@ class TogetherModelMethods:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning('[TogetherCompanion] STT 识别失败: %s', exc, exc_info=True)
-            await self.send_room_error(room, f'语音识别失败: {_single_line(exc)}', code='stt_failed')
+            logger.warning('[TogetherCompanion] STT 识别失败: %s', type(exc).__name__)
+            await self.send_room_error(room, '语音识别失败，请稍后再试。', code='stt_failed')
         finally:
             for path in (source_path, wav_path):
                 try:

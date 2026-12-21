@@ -7,7 +7,7 @@ window.CompanionNativeExtensionManagement = (() => {
   const actionNames = {mihome_start_login:"扫码登录", mihome_login_status:"检查登录状态", mihome_sync_devices:"同步设备", mihome_logout:"退出米家账号", mihome_device_status:"读取设备状态", mihome_save_mappings:"保存设备映射", mihome_device_profile:"读取设备能力", mihome_device_action:"设置设备属性",
     scan_camera:"扫描摄像头", consent_camera:"更新摄像头确认", update_camera_policy:"保存摄像头策略", connect:"连接 VTube Studio", request_auth:"请求 VTS 授权", list_hotkeys:"读取热键",
     scan_audio:"扫描音频设备", select_audio:"保存音频输出", test_audio:"播放设备测试音", request_audio_consent:"准备本人音频授权", revoke_audio_consent:"撤销音频授权",
-    update_audio_policy:"保存语音策略", save:"保存早晨照料", disable:"关闭早晨照料", stop_session:"停止本次叫醒", test:"试听一次", cancel_reminder:"取消提醒",
+    update_audio_policy:"保存语音策略", save:"保存叫醒安排", disable:"关闭早晨照料", stop_session:"停止本次叫醒", test:"试听一次", cancel_reminder:"取消提醒",
   };
   actionNames.test_camera = "测试摄像头调用";
   const errors = {
@@ -32,6 +32,44 @@ window.CompanionNativeExtensionManagement = (() => {
     native_vts_action_timeout:"操作超时，请核对 VTube Studio 连接，并在授权弹窗中点允许后重新连接。",
     native_vts_action_failed:"VTube Studio 操作未完成，请检查连接和设备状态。",
   };
+  const alarmNumbers = [
+    ["repeat_count", "最多提醒次数", 1, 6],
+    ["repeat_interval_seconds", "提醒间隔（秒）", 5, 300],
+    ["snooze_minutes", "稍后提醒（分钟）", 1, 120],
+    ["playback_volume", "初始音量", 0, 100],
+    ["volume_step", "每次增加音量", 0, 30],
+    ["max_volume", "最高音量", 0, 100],
+    ["fade_in_ms", "音量渐入（毫秒）", 0, 5000],
+  ];
+  const alarmFields = [
+    ["enabled", "启用早晨照料"], ["time", "大概几点起"], ["deadline", "最晚时间"],
+    ["mode", "怎么叫"], ["days", "每周日期"], ["message", "想让你记得的事"],
+    ["delivery_mode", "送达方式"], ["require_acknowledgement", "等待起床确认"],
+    ...alarmNumbers,
+  ];
+  const managementGroups = [
+    ["alarm", "早晨照料", alarmFields],
+    ["user.camera", "摄像头授权", [
+      ["enabled", "允许使用摄像头"], ["proactive_mode", "主动读取方式"], ["proactive_max_daily", "每天主动读取次数"],
+    ]],
+    ["user.policy", "主动语音", [
+      ["proactive_voice_enabled", "将主动联系同步播放到本机"], ["playback_volume", "主动语音音量"],
+    ]],
+    ["audio_output", "本机语音", [
+      ["selected_device_id", "音频输出"], ["playback_volume", "设备测试音量"],
+    ]],
+  ];
+  function searchEntries() {
+    return managementGroups.flatMap(([name, sectionTitle, fields]) => fields.map(([key, label]) => {
+      const group = "reality." + name, path = group + "." + key;
+      return {
+        group, groupTitle: "现实触及", path,
+        section: name === "alarm" ? "wakeup" : name, sectionTitle, field: key, label,
+        aliases: name === "alarm" ? [`wakeup_alarm.${key}`, `叫醒${label}`, `起床提醒${label}`] : [name + "." + key],
+        location: {next: "manage", tab: "all", nativeExtension: {id: "reality", field: path}},
+      };
+    }));
+  }
   class Management {
     constructor(root, options) {
       this.root = root; this.options = options; this.name = options.extensionId;
@@ -335,7 +373,9 @@ window.CompanionNativeExtensionManagement = (() => {
     camera(data) {
       const users = Array.isArray(data.users) ? data.users : [], camera = data.camera || {};
       const selected = window.CompanionProduct?.target?.();
-      if (!this.cameraUser) this.cameraUser = selected?.scope_kind === "private" ? String(selected.participant_id || "") : String(users[0]?.user_id || "");
+      if (!this.cameraUser && selected?.scope_kind === "private" && selected.participant_id !== "*") {
+        this.cameraUser = String(selected.participant_id || "");
+      }
       const user = users.find(row => String(row.user_id) === this.cameraUser), policy = {...(user?.camera || {}), ...(this.cameraDraft || {})};
       const eligible = user?.camera?.eligible, consented = user?.camera?.consented === true;
       const state = !Array.isArray(data.users) ? "授权状态未读取" : !user?.camera ? "尚无摄像头授权记录"
@@ -343,7 +383,7 @@ window.CompanionNativeExtensionManagement = (() => {
       const modes = [["off","仅明确请求"],["ask","主动前先询问"],["auto","按授权主动"]];
       const cameras = Array.isArray(camera.devices) ? camera.devices : [];
       const list = cameras.length ? `<ul class="native-management-camera-devices">${cameras.map(device => `<li>${escape(device.name || device.label || "摄像头")} <span>索引 ${escape(device.index ?? device.camera_index ?? "—")}</span></li>`).join("")}</ul>` : `<p class="native-management-muted">尚未发现摄像头，点击扫描摄像头读取设备目录。</p>`;
-      return `<details data-native-camera-details ${this.cameraOpen ? "open" : ""}><summary>摄像头确认与策略 <span>${state}</span></summary><div class="native-management-body"><p class="native-management-muted">${escape(camera.boundary || "按明确任务读取摄像头单帧，画面可能发送给所选视觉模型；默认不保存原图。")}</p><label class="native-management-field">用户 QQ / ID<input type="text" data-native-camera-user list="native-camera-users-${this.options.instance}" value="${escape(this.cameraUser)}" placeholder="选择或填写要管理的用户"><datalist id="native-camera-users-${this.options.instance}">${users.map(row => `<option value="${escape(row.user_id)}">${escape(row.label || row.user_id)}</option>`).join("")}</datalist></label><p class="native-management-camera-state">${escape(user?.label || this.cameraUser || "尚未选择用户")} · ${state}</p><label class="native-management-consent"><input type="checkbox" data-native-camera-consent ${this.cameraConsent ? "checked" : ""}><span>我已了解单帧读取和视觉模型处理方式，确认给此用户授权。</span></label><div class="native-management-actions">${this.button("consent_camera", "确认摄像头授权", "data-native-consent=\"true\" data-native-requires-consent")}${this.button("consent_camera", "撤销摄像头授权", "data-native-consent=\"false\"")}</div><fieldset class="native-management-policy"><legend>此用户的使用策略</legend><label class="native-management-consent"><input type="checkbox" data-native-camera-enabled ${policy.enabled ? "checked" : ""}>允许使用摄像头</label><label class="native-management-field">主动读取方式<select data-native-camera-mode>${modes.map(([value, title]) => `<option value="${value}" ${value === (policy.proactive_mode || "off") ? "selected" : ""}>${title}</option>`).join("")}</select></label><label class="native-management-field">每天主动读取次数<input type="number" data-native-camera-daily min="-1" max="10" step="1" value="${escape(policy.proactive_max_daily ?? -1)}"><small>-1 跟随全局设置，0 关闭主动读取。</small></label>${this.button("update_camera_policy")}</fieldset><div class="native-management-actions">${this.button("scan_camera")}</div>${list}${camera.devices_error ? `<p class="native-management-muted">${escape(camera.devices_error)}</p>` : ""}</div></details>`;
+      return `<details data-native-camera-details ${this.cameraOpen ? "open" : ""}><summary>摄像头确认与策略 <span>${state}</span></summary><div class="native-management-body"><p class="native-management-muted">${escape(camera.boundary || "按明确任务读取摄像头单帧，画面可能发送给所选视觉模型；默认不保存原图。")}</p><label class="native-management-field">用户 QQ / ID<input type="text" data-native-camera-user list="native-camera-users-${this.options.instance}" value="${escape(this.cameraUser)}" placeholder="选择或填写要管理的用户"><datalist id="native-camera-users-${this.options.instance}">${users.map(row => `<option value="${escape(row.user_id)}">${escape(row.label || row.user_id)}</option>`).join("")}</datalist></label><p class="native-management-camera-state">${escape(user?.label || this.cameraUser || "尚未选择用户")} · ${state}</p><label class="native-management-consent"><input type="checkbox" data-native-camera-consent ${this.cameraConsent ? "checked" : ""}><span>我已了解单帧读取和视觉模型处理方式，确认给此用户授权。</span></label><div class="native-management-actions">${this.button("consent_camera", "确认摄像头授权", "data-native-consent=\"true\" data-native-requires-consent")}${this.button("consent_camera", "撤销摄像头授权", "data-native-consent=\"false\"")}</div><fieldset class="native-management-policy"><legend>此用户的使用策略</legend><label class="native-management-consent"><input type="checkbox" data-native-camera-enabled data-search-key="reality.user.camera.enabled" ${policy.enabled ? "checked" : ""}>允许使用摄像头</label><label class="native-management-field">主动读取方式<select data-native-camera-mode data-search-key="reality.user.camera.proactive_mode">${modes.map(([value, title]) => `<option value="${value}" ${value === (policy.proactive_mode || "off") ? "selected" : ""}>${title}</option>`).join("")}</select></label><label class="native-management-field">每天主动读取次数<input type="number" data-native-camera-daily data-search-key="reality.user.camera.proactive_max_daily" min="-1" max="10" step="1" value="${escape(policy.proactive_max_daily ?? -1)}"><small>-1 跟随全局设置，0 关闭主动读取。</small></label>${this.button("update_camera_policy")}</fieldset><div class="native-management-actions">${this.button("scan_camera")}</div>${list}${camera.devices_error ? `<p class="native-management-muted">${escape(camera.devices_error)}</p>` : ""}</div></details>`;
     }
     cameraTestMarkup() {
       const test = this.cameraTestResult;
@@ -356,30 +396,40 @@ window.CompanionNativeExtensionManagement = (() => {
     audio(data) {
       const users = Array.isArray(data.users) ? data.users : [], output = data.audio_output || {};
       const user = users.find(row => String(row.user_id) === this.cameraUser), draft = this.audioDraft || {};
-      const alarm = {...(user?.alarm || {}), ...(draft.alarm || {})}, policy = {...(user?.policy || {}), ...(draft.policy || {})};
+      const alarm = {...this.storedAudioValues().alarm, ...(draft.alarm || {})}, policy = {...(user?.policy || {}), ...(draft.policy || {})};
       const consented = user?.consent?.local_audio === true || user?.consent?.confirmed === true;
       const devices = Array.isArray(output.devices) ? output.devices : [], selected = draft.device_id || output.selected_device_id || "system_default";
-      const number = (key, title, value, min, max) => `<label class="native-management-field">${title}<input type="number" data-native-audio-input="${key}" min="${min}" max="${max}" step="1" value="${escape(value)}"></label>`;
+      const numberFields = {output_volume:"reality.audio_output.playback_volume",policy_volume:"reality.user.policy.playback_volume"};
+      const number = (key, title, value, min, max) => `<label class="native-management-field">${title}<input type="number" data-native-audio-input="${key}" data-search-key="${numberFields[key] || 'reality.alarm.'+key}" min="${min}" max="${max}" step="1" value="${escape(value)}"></label>`;
       const days = Array.isArray(alarm.days) ? alarm.days : [0,1,2,3,4,5,6];
       const modes = [["audio_only","仅本机语音"],["audio_and_chat","本机语音与私聊"],["chat_on_failure","语音失败时发私聊"]];
       const reminders = (Array.isArray(user?.custom_reminders) ? user.custom_reminders : []).filter(row => ["registering","scheduled","triggered","delivering"].includes(row.status));
       return `<details data-native-audio-details ${this.audioOpen ? "open" : ""}><summary>本机语音与叫醒 <span>${consented ? "本人已授权" : "等待本人授权"}</span></summary><div class="native-management-body">
-        <label class="native-management-field">音频输出<select data-native-audio-device>${(!devices.some(row => row.id === selected) ? `<option value="${escape(selected)}">${escape(output.label || "跟随系统默认输出")}</option>` : "")}${devices.map(row => `<option value="${escape(row.id)}" ${row.id === selected ? "selected" : ""}>${escape(row.name || row.id)}</option>`).join("")}</select></label>
+        <label class="native-management-field">音频输出<select data-native-audio-device data-search-key="reality.audio_output.selected_device_id">${(!devices.some(row => row.id === selected) ? `<option value="${escape(selected)}">${escape(output.label || "跟随系统默认输出")}</option>` : "")}${devices.map(row => `<option value="${escape(row.id)}" ${row.id === selected ? "selected" : ""}>${escape(row.name || row.id)}</option>`).join("")}</select></label>
         ${number("output_volume","设备测试音量（0–100）",draft.output_volume ?? output.playback_volume ?? 35,0,100)}
         <div class="native-management-actions">${this.button("scan_audio")}${this.button("select_audio")}${this.button("test_audio")}</div>${output.error ? `<p class="native-management-muted">${escape(output.error)}</p>` : ""}
         <label class="native-management-field">语音与叫醒用户 QQ / ID<input type="text" data-native-audio-user list="native-camera-users-${this.options.instance}" value="${escape(this.cameraUser)}" placeholder="选择已有私聊的用户"></label>
         <p class="native-management-muted">${escape(user?.label || this.cameraUser || "尚未选择用户")} · ${consented ? "本人音频授权已生效" : "准备授权后，将提示文字发到本人的私聊，由本人确认。"}</p>
         <div class="native-management-actions">${this.button("request_audio_consent")}${this.button("revoke_audio_consent")}</div>
-        <fieldset class="native-management-policy"><legend>主动语音</legend><label class="native-management-consent"><input type="checkbox" data-native-audio-proactive ${policy.proactive_voice_enabled ? "checked" : ""}>将主动联系同步播放到本机</label>${number("policy_volume","主动语音音量（0–100）",policy.playback_volume ?? 35,0,100)}${this.button("update_audio_policy")}</fieldset>
+        <fieldset class="native-management-policy"><legend>主动语音</legend><label class="native-management-consent"><input type="checkbox" data-native-audio-proactive data-search-key="reality.user.policy.proactive_voice_enabled" ${policy.proactive_voice_enabled ? "checked" : ""}>将主动联系同步播放到本机</label>${number("policy_volume","主动语音音量（0–100）",policy.playback_volume ?? 35,0,100)}${this.button("update_audio_policy")}</fieldset>
         <fieldset class="native-management-policy"><legend>早晨照料</legend>
-        <label class="native-management-consent"><input type="checkbox" data-native-alarm-enabled ${alarm.enabled ? "checked" : ""}>在早晨试着叫你，而不是按闹钟执行</label>
+        <label class="native-management-consent"><input type="checkbox" data-native-alarm-enabled data-search-key="reality.alarm.enabled" ${alarm.enabled ? "checked" : ""}>启用早晨照料</label>
         <p class="native-management-muted">它会先看你醒没醒；叫一次没回应才继续，最晚到「约定时间」就停。需要本人完成本机语音授权后才会出声。</p>
         <div class="native-management-grid">
-          <label class="native-management-field">大概几点起<input type="time" data-native-alarm-time value="${escape(alarm.time || "07:30")}"></label>
-          <label class="native-management-field">最晚（可选）<input type="time" data-native-alarm-deadline value="${escape(alarm.deadline || "")}"></label>
-          <label class="native-management-field">怎么叫<select data-native-alarm-mode>${[["gentle","轻一点"],["normal","正常"],["persistent","执着一点"]].map(([value,title]) => `<option value="${value}" ${value === (alarm.mode || "normal") ? "selected" : ""}>${title}</option>`).join("")}</select></label>
+          <label class="native-management-field">大概几点起<input type="time" data-native-alarm-time data-search-key="reality.alarm.time" value="${escape(alarm.time || "07:30")}"></label>
+          <label class="native-management-field">最晚时间（可选）<input type="time" data-native-alarm-deadline data-search-key="reality.alarm.deadline" value="${escape(alarm.deadline || "")}"></label>
+          <label class="native-management-field">怎么叫<select data-native-alarm-mode data-search-key="reality.alarm.mode">${[["gentle","轻一点"],["normal","正常"],["persistent","执着一点"]].map(([value,title]) => `<option value="${value}" ${value === (alarm.mode || "normal") ? "selected" : ""}>${title}</option>`).join("")}</select></label>
         </div>
-        <label class="native-management-field">想让你记得的事（可选）<input type="text" data-native-alarm-message maxlength="240" value="${escape(alarm.message || "")}" placeholder="例如提醒吃早餐，文案由角色生成"></label>
+        <div class="native-management-days" data-search-key="reality.alarm.days" role="group" aria-label="每周日期">
+          ${["一","二","三","四","五","六","日"].map((label,index) => `<label class="native-management-consent"><input type="checkbox" data-native-alarm-day="${index}" ${days.includes(index) ? "checked" : ""}>周${label}</label>`).join("")}
+        </div>
+        <label class="native-management-field">想让你记得的事（可选）<input type="text" data-native-alarm-message data-search-key="reality.alarm.message" maxlength="240" value="${escape(alarm.message || "")}" placeholder="例如提醒吃早餐，文案由角色生成"></label>
+        <details class="native-alarm-options"><summary>送达与提醒细节</summary>
+          <p class="native-management-muted">切换叫醒方式会载入相应的次数、间隔和音量。核对后再保存。</p>
+          <label class="native-management-field">送达方式<select data-native-alarm-delivery data-search-key="reality.alarm.delivery_mode">${modes.map(([value,title]) => `<option value="${value}" ${value === alarm.delivery_mode ? "selected" : ""}>${title}</option>`).join("")}</select></label>
+          <label class="native-management-consent"><input type="checkbox" data-native-alarm-ack data-search-key="reality.alarm.require_acknowledgement" ${alarm.require_acknowledgement ? "checked" : ""}>等待起床确认</label>
+          <div class="native-management-grid">${alarmNumbers.map(([key,title,min,max]) => number(key,title,alarm[key],min,max)).join("")}</div>
+        </details>
         <div class="native-management-actions">${this.button("save")}${this.button("disable")}${this.button("stop_session")}${this.button("test")}</div><p class="native-management-muted">${alarm.next_trigger_text ? `下次：${escape(alarm.next_trigger_text)}` : "尚未安排"}${alarm.contact_session?.status ? ` · 本次：${escape(alarm.contact_session.status)}` : ""}</p></fieldset>
         ${reminders.length ? `<fieldset class="native-management-policy"><legend>待办提醒</legend><ul class="native-management-reminders">${reminders.map(row => `<li><span>${escape(row.scheduled_text || "时间待确认")} · ${escape(row.topic || "提醒")}</span>${this.button("cancel_reminder","取消这条提醒",`data-native-reminder-id="${escape(row.id)}"`)}</li>`).join("")}</ul></fieldset>` : ""}
       </div></details>`;
@@ -434,14 +484,18 @@ window.CompanionNativeExtensionManagement = (() => {
       const data = this.record.management || {}, output = data.audio_output || {};
       const user = data.users?.find(row => String(row.user_id) === this.cameraUser);
       const policy = user?.policy || {}, alarm = user?.alarm || {};
+      const preset = !alarm.time && data.alarm_modes?.[alarm.mode || "normal"];
       return {device_id:output.selected_device_id || "system_default", output_volume:output.playback_volume ?? 35,
         policy:{proactive_voice_enabled:policy.proactive_voice_enabled === true, playback_volume:policy.playback_volume ?? 35},
         alarm:{enabled:alarm.enabled === true, time:alarm.time || "07:30", deadline:alarm.deadline || "",
           mode:alarm.mode || "normal", message:alarm.message || "",
+          delivery_mode:alarm.delivery_mode || "chat_on_failure",
+          require_acknowledgement:alarm.require_acknowledgement !== false,
           days:Array.isArray(alarm.days) ? alarm.days : [0,1,2,3,4,5,6],
           playback_volume:alarm.playback_volume ?? 35, repeat_count:alarm.repeat_count ?? 1,
           repeat_interval_seconds:alarm.repeat_interval_seconds ?? 20, snooze_minutes:alarm.snooze_minutes ?? 10,
-          volume_step:alarm.volume_step ?? 8, max_volume:alarm.max_volume ?? 70, fade_in_ms:alarm.fade_in_ms ?? 800}};
+          volume_step:alarm.volume_step ?? 8, max_volume:alarm.max_volume ?? 70, fade_in_ms:alarm.fade_in_ms ?? 800,
+          ...preset}};
     }
     audioFormValues() {
       const value = key => {
@@ -452,6 +506,10 @@ window.CompanionNativeExtensionManagement = (() => {
         time:this.root.querySelector("[data-native-alarm-time]").value,
         deadline:this.root.querySelector("[data-native-alarm-deadline]").value,
         mode:this.root.querySelector("[data-native-alarm-mode]").value,
+        days:[...this.root.querySelectorAll("[data-native-alarm-day]:checked")].map(input=>Number(input.dataset.nativeAlarmDay)),
+        require_acknowledgement:this.root.querySelector("[data-native-alarm-ack]").checked,
+        delivery_mode:this.root.querySelector("[data-native-alarm-delivery]").value,
+        ...Object.fromEntries(alarmNumbers.map(([key]) => [key,value(key)])),
         message:this.root.querySelector("[data-native-alarm-message]").value};
       return {device_id:this.root.querySelector("[data-native-audio-device]").value, output_volume:value("output_volume"),
         policy:{proactive_voice_enabled:this.root.querySelector("[data-native-audio-proactive]").checked, playback_volume:value("policy_volume")}, alarm};
@@ -470,7 +528,7 @@ window.CompanionNativeExtensionManagement = (() => {
       this.reading = true;
       const operation = this.operation;
       try {
-        const result = await window.CompanionProduct.request("GET", "extensions");
+        const result = await window.CompanionProduct.request("GET", "extensions", undefined, {bypassCache:true});
         if (!this.current() || operation !== this.operation) return;
         const record = result?.extensions?.[this.name];
         if (!record?.management) throw {code:"native_management_unavailable"};
@@ -632,6 +690,12 @@ window.CompanionNativeExtensionManagement = (() => {
         if (action === "update_audio_policy") return {user_id, ...draft.policy};
         if (action === "save") {
           if (!draft.alarm.time) throw new Error("请选择大概的起床时间。");
+          if (!draft.alarm.days.length) throw new Error("请至少选择一天。");
+          for (const [key,title,min,max] of alarmNumbers) {
+            const value = draft.alarm[key];
+            if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${title}请填写 ${min} 到 ${max} 的整数。`);
+          }
+          if (draft.alarm.max_volume < draft.alarm.playback_volume) throw new Error("最高音量不能低于初始音量。");
           if (draft.alarm.deadline && draft.alarm.deadline <= draft.alarm.time) throw new Error("最晚时间需要晚于起床时间。");
           return {user_id, ...draft.alarm};
         }
@@ -711,10 +775,17 @@ window.CompanionNativeExtensionManagement = (() => {
         if (event.target.hasAttribute("data-native-audio-user")) this.audioOpen = true; else this.cameraOpen = true;
         this.publishState(); this.render();
       } else {
+        if (event.target.hasAttribute?.("data-native-alarm-mode")) {
+          const defaults = this.record.management?.alarm_modes?.[event.target.value];
+          if (defaults) for (const [key] of alarmNumbers) {
+            const input = this.root.querySelector(`[data-native-audio-input="${key}"]`);
+            if (input && Number.isFinite(defaults[key])) input.value = defaults[key];
+          }
+        }
         if (event.target.hasAttribute?.("data-native-camera-consent")) this.cameraConsent = event.target.checked;
         this.saveCameraDraft(); this.updateButtons();
       }
     }
   }
-  return {mount:(root, options) => new Management(root, options)};
+  return {mount:(root, options) => new Management(root, options), searchEntries};
 })();

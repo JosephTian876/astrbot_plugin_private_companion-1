@@ -343,6 +343,7 @@ window.CompanionProduct = (() => {
   let generation = 0, changed = () => {}, loading = false, summaryLoading = false, summaryLoadingToken = 0, notice = "";
   const workspaceFrames = new Map();
   const pendingWorkspaceFocus = new Map();
+  let workspaceFocusVersion = 0;
   const workspaceDraftRequests = new Map();
   let workspaceDraftSequence = 0;
   function workspaceDirtyDrafts() {
@@ -719,8 +720,11 @@ window.CompanionProduct = (() => {
     // role defaults, and group config routes expose role-owned system prompts.
     if (!target() && ownerTarget.scope_kind === "group")
       return {...owner, reply_api:null, group_memory_api:null};
-    if (target()?.scope_kind !== "group" || target()?.group_id === "*" || owner === current) return owner;
+    if (target()?.scope_kind !== "group" || owner === current) return owner;
+    if (target()?.group_id === "*") return {...owner, soul_api:null, config_api_borrowed:true,
+      role_config_api:current?.role_config_api || null};
     return {...owner, reply_api:current?.reply_api || null, model_api:current?.model_api || null,
+      soul_api:null, config_api_borrowed:Boolean(current?.config_api_borrowed || owner.config_api !== current?.config_api),
       role_config_api:current?.role_config_api || null, group_memory_api:current?.group_memory_api || null};
   };
   const scopeKey = () => JSON.stringify([catalog?.installation_id, catalog?.operator_id,
@@ -1239,7 +1243,15 @@ window.CompanionProduct = (() => {
       if (summaryTask) await summaryTask;
       if (!manifest && !notice) notice = "核心工作区已连接，插件能力目录暂不可读取。";
     } catch(error) {if(ticket === generation) {notice = errors[error.code] || "连接失败，请刷新核对。";catalog = manifest = null;data = {};failures = {};failureCodes = {};}}
-    finally {if(ticket === generation) {loading = false; changed();}}
+    finally {
+      if(ticket === generation) {
+        // The target directory has already been published. The slower home
+        // summary must not discard an editor opened while it was loading.
+        const published = !!catalog && !loading;
+        loading = false;
+        changed(published ? {kind:"summary-ready"} : undefined);
+      }
+    }
   }
   async function refreshDirectoryAfterMapping() {
     if (!bridgeReady || !bridge) return;
@@ -1963,6 +1975,8 @@ window.CompanionProduct = (() => {
         confirm:typeof window.CompanionConfirm==="function",
         readingSource:context.kind==="life"&&typeof document.getElementById("readingSourceDialog")?.showModal==="function",
         selection:{...selected},member_edit:context.member_edit||null,
+        ...(context.kind==="identity"&&target()?.scope_kind==="private"&&target()?.participant_id!=="*"?
+          {private_route:{platform:target().platform_id,account_id:target().account_id,native_account_id:target().participant_id}}:{}),
         handoff,
         display:{role_name:roleLabel(),account_name:accountLabel(roleTarget()||{}),subject_name:subjectLabel(target()),scope_kind:context.scope_kind,
           target_label:target()?targetLabel(target()):"窗口未选择"}}},"*");
@@ -2079,7 +2093,7 @@ window.CompanionProduct = (() => {
     const send=payload=>{if(workspaceFrames.get(owner)?.lifetime===context.lifetime&&owner.isConnected)
       owner.contentWindow.postMessage({channel:"companion-workspace",...payload},"*");};
     if(message.kind==="draft-state"){
-      if(context.kind==="identity")context.draft=message.draft;
+      if(context.kind==="identity"||context.kind==="host")context.draft=message.draft;
       return;
     }
     if(message.kind==="draft-action-result"){
@@ -2097,13 +2111,14 @@ window.CompanionProduct = (() => {
       send({kind:"appearance",appearance:{...appearance}});
       const queued=pendingWorkspaceFocus.get(context.kind);
       if(queued&&Date.now()-queued.at<15000){
-        pendingWorkspaceFocus.delete(context.kind);
-        setTimeout(()=>send({kind:"focus-selector",selector:queued.selector,highlight:queued.highlight!==false}),120);
+        if (queued.version === workspaceFocusVersion) send({kind:"focus-selector", ...queued});
       }
       return;
     }
     if(message.kind==="resize"){if(Number.isFinite(message.height)&&message.height>0)owner.style.height=Math.max(420,Math.min(16000,Math.ceil(message.height)+16))+"px";return;}
     if(message.kind==="focus-scroll"){
+      if (message.version !== undefined && message.version !== workspaceFocusVersion) return;
+      if (message.version === pendingWorkspaceFocus.get(context.kind)?.version) pendingWorkspaceFocus.delete(context.kind);
       const reduced=Boolean(
         message.reduced
         || document.body?.classList?.contains?.("reduce-motion")
@@ -2275,6 +2290,11 @@ window.CompanionProduct = (() => {
           || (method==="POST"&&path==="host/start") || path==="accounts"
           || (method==="POST"&&path==="accounts/model-provider")
           || (method==="POST"&&["accounts/window-link","accounts/window-unlink"].includes(path))
+          || (method==="POST"&&path==="accounts/session"
+            && Object.keys(message.body||{}).length===3
+            && typeof message.body?.persona_id==="string"
+            && /^session-[a-f0-9]{24}$/.test(message.body?.session_key)
+            && /^[a-f0-9]{64}$/.test(message.body?.edit_token))
           || (method==="GET"&&path==="acquaintance"&&typeof catalog?.acquaintance_api==="string");
         if(!allowed)throw fail("invalid_response");
         mapped=path==="acquaintance"?relative(catalog.acquaintance_api):path;
@@ -2297,7 +2317,7 @@ window.CompanionProduct = (() => {
         const allowed=(method==="GET"&&["acquaintance","acquaintance/authorization","acquaintance/settings","acquaintance/strangers",
           "acquaintance/account-links","acquaintance/account-links/history"].includes(path))
            ||(method==="POST"&&["acquaintance/authorization","acquaintance/settings","acquaintance/identity","acquaintance/admin-name","acquaintance/stranger-target",
-             "acquaintance/stranger-remove","acquaintance/stranger-block","acquaintance/stranger-unblock",
+             "acquaintance/group-remark","acquaintance/stranger-remove","acquaintance/stranger-block","acquaintance/stranger-unblock",
              "acquaintance/account-links","acquaintance/account-links/unlink"].includes(path));
         if(!allowed)throw fail("invalid_response");
         mapped=relative(roleApi)+path.slice("acquaintance".length);
@@ -2324,6 +2344,7 @@ window.CompanionProduct = (() => {
       const result=await (retained?window.CompanionPersonaDesignerMemory.run(
         (path==="designer/turn"?"turn:":"save:")+id,execute,
         path==="designer/turn"?()=>bridge.apiPost("persona-designer/cancel",{request_id:id}):undefined):execute());valid();
+      if (method === "POST" && path === "accounts/session") invalidateGetCache();
       send({kind:"response",requestId:message.requestId,ok:true,data:result});
     } catch(error){
       /* 宿主页面桥对 status=error 只抛出 `new Error(message)`，不带 `code`；
@@ -2579,17 +2600,23 @@ window.CompanionProduct = (() => {
      这两件事在界面上要说得不一样。 */
   const lifeActivities = () => Array.isArray(data.life?.activities) ? data.life.activities : null;
   const lifeJournals  = () => Array.isArray(data.life?.journals) ? data.life.journals : null;
-  function focusWorkspace(kind, selector, {highlight = true} = {}) {
+  function cancelWorkspaceFocus() {
+    ++workspaceFocusVersion;
+    pendingWorkspaceFocus.clear();
+  }
+  function focusWorkspace(kind, selector, {highlight = true, configPath = "", title = ""} = {}) {
     if (!kind || !selector) return false;
+    cancelWorkspaceFocus();
+    const action = {selector, highlight, configPath, title, version:workspaceFocusVersion};
+    pendingWorkspaceFocus.set(kind, {...action, at:Date.now()});
     for (const [owner, context] of workspaceFrames) {
       if (owner.isConnected && context.kind === kind && context.ready) {
         try {
-          owner.contentWindow?.postMessage({channel: "companion-workspace", kind: "focus-selector", selector, highlight}, "*");
+          owner.contentWindow?.postMessage({channel: "companion-workspace", kind: "focus-selector", ...action}, "*");
           return true;
         } catch (_) { /* ignore cross-frame errors */ }
       }
     }
-    pendingWorkspaceFocus.set(kind, {selector, highlight, at: Date.now()});
     return true;
   }
   const stateValues   = () => data.state?.state?.values || null;
@@ -2614,7 +2641,7 @@ window.CompanionProduct = (() => {
     accounts:()=>catalog?.accounts||[], personas:()=>catalog?.personas||[],
     targetLabel,subjectLabel,platformLabel,accountLabel,roleLabel,scopeLabel,actorLabel,executorLabel,
     get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,regenerateSchedule,capabilityCard,growthCard,memoryCard,
-    workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
+    workspace,cancelWorkspaceFocus,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
     extension:id=>manifest?.extensions?.find(p=>p.capability_id===id),
     provider:id=>manifest?.providers?.find(p=>p.capability_id===id),
     capability:id=>manifest?.extensions?.find(p=>p.capability_id===id)||manifest?.providers?.find(p=>p.capability_id===id),

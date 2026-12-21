@@ -48,7 +48,7 @@ window.CompanionOutputPage=(()=>{
     nai_upstream_unavailable:"NAI 生图上游服务暂时不可用（如网关 502/503/504 故障），未生成图片，可稍后重试",
     nai_generation_interrupted:"NAI 调用已中断，结果未知，未重复生成",
     nai_output_unavailable:"NAI 返回的图片暂不可读取"};
-  let root=null,abort=null,ticket=0,scope="",base=null,draft=null,revision="",busy="",notice="",bad=false,noticeTone="info",hostRegistered=false,expanded=new Set(),tests=new Map(),testKeys=new Map(),observation=null,observationBusy=false,observationError="",observationSeq=0,observationRefreshedAt="",sceneEditorOpen=false,sceneDraft=null,sceneError="",sceneSaving=false;
+  let root=null,abort=null,ticket=0,scope="",base=null,draft=null,revision="",busy="",notice="",bad=false,noticeTone="info",hostRegistered=false,expanded=new Set(),tests=new Map(),testKeys=new Map(),observation=null,observationBusy=false,observationError="",observationSeq=0,observationRefreshedAt="",sceneEditorOpen=false,sceneDraft=null,sceneBase="",sceneError="",sceneSaving=false;
   let promptCaptures=null,promptCaptureDetail=null,promptCaptureBusy=false,promptCaptureError="",promptCaptureNotice="",promptCaptureSeq=0,promptPreviewScenario="text2img";
   const formatClock=(date=new Date())=>`${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
   let albumSources=[],albumItems=[],albumCursor=null,albumTotal=null,albumLoaded=false,albumLoading=false,albumBatchLoading=false,albumBatchStep=0,albumBatchTotal=0,albumError="",albumSelected=-1,albumSelectedId="",albumSelectedIds=new Set(),albumNotice="",albumBusy="";
@@ -1195,10 +1195,37 @@ window.CompanionOutputPage=(()=>{
       editor.innerHTML='<p class="output-observation-muted">角色配置尚未就绪</p>';
       return;
     }
-    if(!Array.isArray(sceneDraft))sceneDraft=Array.isArray(presets)?clone(presets):[];
+    if(!sceneSaving&&!sceneDirty()&&Array.isArray(presets)){
+      sceneDraft=clone(presets);
+      sceneBase=JSON.stringify(presets);
+    }
+    if(!Array.isArray(sceneDraft)){
+      editor.innerHTML='<p class="output-observation-muted">请先重新读取场景配置。</p>';
+      return;
+    }
     const editorHTML=`<div class="output-scene-editor-list">${sceneDraft.map((item,index)=>`<article class="output-scene-editor-row"><label><span>场景名称</span><input type="text" maxlength="24" data-output-scene-index="${index}" data-output-scene-field="name" value="${esc(item.name||"")}"${sceneSaving?" disabled":""}></label><label><span>画面提示词</span><textarea rows="2" maxlength="800" data-output-scene-index="${index}" data-output-scene-field="prompt"${sceneSaving?" disabled":""}>${esc(item.prompt||"")}</textarea></label><button type="button" class="output-icon-button" data-output-native-action="remove-scene" data-output-scene-index="${index}" aria-label="移除${esc(item.name||"场景")}" title="移除场景"${sceneSaving?" disabled":""}>${icon("x")}</button></article>`).join("")}</div><div class="output-scene-editor-actions"><span role="status">${esc(sceneError||`${sceneDraft.length} / 12 个场景`)}</span><button type="button" class="button small" data-output-native-action="refresh-preferences"${sceneSaving||configuration?.pending?" disabled":""}>${icon("refresh-cw")}重新读取</button><button type="button" class="button small" data-output-native-action="add-scene"${sceneSaving||sceneDraft.length>=12?" disabled":""}>${icon("plus")}添加场景</button><button type="button" class="button small primary" data-output-native-action="save-scenes"${sceneSaving?" disabled":""}>${sceneSaving?"正在保存…":"保存场景预设"}</button></div>`;
     updateMarkup(editor,editorHTML);
     window.lucide?.createIcons?.({attrs:{"aria-hidden":"true"}});
+  }
+  const sceneDirty=()=>Array.isArray(sceneDraft)&&JSON.stringify(sceneDraft)!==sceneBase;
+  function revealSceneEditor(index=0,field=""){
+    if(!root?.querySelector('[data-wb-field="scene_presets_json"]')||sceneSaving)return;
+    if(!sceneEditorOpen){
+      sceneEditorOpen=true;
+      renderScenePresets();
+    }
+    const target=root.querySelector(`#outputScenePresetEditor [data-output-scene-index="${index}"][data-output-scene-field="${field||"name"}"]`);
+    const control=target||root.querySelector('#outputScenePresetEditor [data-output-native-action="add-scene"]:not(:disabled)')
+      ||root.querySelector('[data-output-native-action="manage-scenes"]');
+    const previous=root.querySelector("[data-output-scene-search]");
+    if(previous&&previous!==control){
+      delete previous.dataset.outputSceneSearch;
+      delete previous.dataset.searchKey;
+    }
+    if(!control)return;
+    control.dataset.outputSceneSearch="";
+    const key="conversation.image_output.scene_presets_json";
+    control.dataset.searchKey=field&&target?`${key}[${index}].${field}`:key;
   }
   async function saveScenePresets(){
     if(sceneSaving)return;
@@ -1219,6 +1246,7 @@ window.CompanionOutputPage=(()=>{
     }catch(error){result={state:"unknown",message:error?.message||""};}
     if(!live(id))return;
     sceneSaving=false;
+    if(["saved","unchanged"].includes(result.state))sceneBase=JSON.stringify(sceneDraft);
     sceneError=result.state==="saved"?"场景预设已保存"
       :result.state==="conflict"?(result.message||"配置已更新，请重新读取后核对。")
         :result.state==="rejected"?(result.message||"场景预设保存失败")
@@ -1236,10 +1264,18 @@ window.CompanionOutputPage=(()=>{
     if(configuration?.busy||configuration?.loading)return;
     if(configuration?.pending){sceneError="请先核对原保存结果";renderScenePresets();return;}
     const id=ticket;
+    if(sceneDirty()){
+      const confirmed=await window.CompanionConfirm?.({title:"重新读取场景预设",
+        message:"重新读取将放弃当前场景草稿。",confirmText:"放弃并读取",cancelText:"保留草稿"});
+      if(!confirmed||!live(id)||sceneSaving)return;
+    }
     sceneSaving=true;sceneError="正在读取最新配置…";renderScenePresets();
     try{
       await editor.read("image.output");
-      if(live(id))sceneError=configuration?.status?"已读取最新配置":"配置暂不可读，请重试";
+      if(live(id)){
+        if(configuration?.status&&!configuration.bad){sceneDraft=null;sceneBase="";sceneError="已读取最新配置";}
+        else sceneError="配置暂不可读，请重试";
+      }
     }catch{if(live(id))sceneError="配置暂不可读，请重试";}
     finally{if(live(id)){sceneSaving=false;renderScenePresets();}}
   }
@@ -2076,6 +2112,16 @@ window.CompanionOutputPage=(()=>{
     }
     return out;
   }
+  const LOCAL_MODEL_FAMILIES={auto:"自动识别",sd15:"SD 1.5",sdxl:"SDXL",illustrious:"Illustrious",pony:"Pony",flux:"Flux",sd3:"SD3"};
+  function localOptions(name,item){
+    const option=(key,label,defaultValue=false)=>`<label class="output-native-check"><input type="checkbox" data-output-native-field="${name}.${key}"${(item[key]??defaultValue)?" checked":""}${busy?" disabled":""}>${label}</label>`;
+    const parameters=typeof item.parameters==="string"?item.parameters:JSON.stringify(item.parameters||{},null,2);
+    const shared=`<label class="output-native-field"><span>通用参数（JSON）</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.parameters"${busy?" disabled":""}>${esc(parameters)}</textarea><small class="output-native-help">${name==="sd_webui"?"文生图和改图的专属参数可在模型页分别覆盖。蒙版局部改图沿用改图参数。":"按工作流映射传入。generate、edit 和 mask_edit 下的同名参数优先。"}</small></label>`;
+    return `<label class="output-native-field"><span>模型家族</span><select data-output-native-field="${name}.model_family"${busy?" disabled":""}>${options(LOCAL_MODEL_FAMILIES,item.model_family||"auto")}</select><small class="output-native-help">用于匹配提示词格式与采样参数。</small></label>
+      ${option("apply_quality_preset","使用模型家族的画质预设")}
+      ${name==="comfyui"?option("use_websocket","使用 WebSocket 跟踪进度",true)+option("auto_free_on_oom","显存不足时尝试释放显存",true):""}
+      ${shared}`;
+  }
   function local(){
     if(!draft)return "";
     return `<section class="output-capability-card"><header><h2>本地与工具后端</h2></header>${["comfyui","sd_webui"].map(name=>{
@@ -2086,7 +2132,7 @@ window.CompanionOutputPage=(()=>{
       const idleErr=name==="comfyui"?comfyuiIdleUnloadError(item.idle_unload_seconds):"";
       const idleField=name==="comfyui"?`<label class="output-native-field"><span>ComfyUI 空闲自动释放显存等待秒数</span><input type="number" data-output-native-field="comfyui.idle_unload_seconds" value="${esc(item.idle_unload_seconds??0)}" min="0" max="3600" step="1" placeholder="0（关闭）"${busy?" disabled":""}><small class="output-native-help">0 为关闭（默认）；开启填 60–3600 秒。出图完成后空闲满该时长且队列为空，通过官方 POST /free 温和释放显存，不中断队列、不杀进程。</small>${idleErr?`<small class="output-field-error" data-output-idle-unload-error role="alert">${esc(idleErr)}</small>`:""}</label>`:"";
       const slotGuide=name==="comfyui"?`<div class="output-comfyui-slot-guide" data-output-comfyui-slot-guide><strong>文生图槽位（generate）与改图槽位（edit / mask_edit）互斥提醒</strong><span>generate 仅放纯文生图 API 格式工作流（不可含 LoadImage / ETN_LoadImageBase64）；edit 仅放带参考图输入的普通改图工作流；mask_edit 需同时含底图与 ETN_LoadMaskBase64 蒙版节点。请勿将带参考图的编辑工作流导入 generate 槽位。</span></div>`:"";
-      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header>${field("API 地址",name+".base_url",item.base_url||"","url",`placeholder="${urlPlaceholder}"`)}<div class="output-local-grid">${keyField(name,item)}${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"',"范围 1–1800 秒")}</div>${idleField}${slotGuide}<label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label>${slotWarnings.length?`<div class="output-comfyui-slot-warn" data-output-comfyui-slot-warnings role="status">${slotWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}${appendWarnings.length?`<div class="output-config-unavailable" data-output-comfyui-append-warnings role="status">${appendWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}</section>`;
+      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header>${field("API 地址",name+".base_url",item.base_url||"","url",`placeholder="${urlPlaceholder}"`)}<div class="output-local-grid">${keyField(name,item)}${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"',"范围 1–1800 秒")}</div>${idleField}${localOptions(name,item)}${slotGuide}${name==="comfyui"?`<label class="output-native-field"><span>文生图、普通改图与蒙版局部改图工作流（JSON）</span><textarea rows="3" spellcheck="false" data-output-native-field="comfyui.workflows"${busy?" disabled":""}>${esc(typeof item.workflows==="string"?item.workflows:JSON.stringify(item.workflows||{},null,2))}</textarea></label>`:""}${slotWarnings.length?`<div class="output-comfyui-slot-warn" data-output-comfyui-slot-warnings role="status">${slotWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}${appendWarnings.length?`<div class="output-config-unavailable" data-output-comfyui-append-warnings role="status">${appendWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}</section>`;
     }).join("")}${actions()}</section>`;
   }
   function captureStages(item){
@@ -2623,7 +2669,6 @@ window.CompanionOutputPage=(()=>{
     if(action==="manage-scenes"){
       const field=root.querySelector('[data-wb-field="scene_presets_json"]');
       if(!field){sceneError="角色配置尚未就绪";sceneEditorOpen=true;renderScenePresets();return;}
-      try{sceneDraft=clone(JSON.parse(field.value));}catch{sceneDraft=[];}
       sceneEditorOpen=!sceneEditorOpen;sceneError="";renderScenePresets();
       if(sceneEditorOpen)root.querySelector("#outputScenePresetEditor")?.scrollIntoView({behavior:"smooth",block:"nearest"});
       return;
@@ -2773,7 +2818,7 @@ window.CompanionOutputPage=(()=>{
     ticket++;abort?.abort();abort=null;disconnectAlbumObserver();destroyAlbumAutoLoader();disconnectWorksObserver();destroyWorksAutoLoader();clearFullImageCache();clearTimeout(albumCopyTimer);albumCopyTimer=null;clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
     clearTimeout(workDialogCopyTimer);workDialogCopyTimer=null;
     if(typeof document!=="undefined")document.documentElement?.classList?.remove?.("has-work-dialog-open");
-    root=null;draft=base=null;naiStatus=null;busy="";scope="";observation=null;observationBusy=false;observationSeq++;observationRefreshedAt="";sceneEditorOpen=false;sceneDraft=null;sceneSaving=false;
+    root=null;draft=base=null;naiStatus=null;busy="";scope="";observation=null;observationBusy=false;observationSeq++;observationRefreshedAt="";sceneEditorOpen=false;sceneDraft=null;sceneBase="";sceneSaving=false;
     albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";externalLightboxItems=[];albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumOrigin="all";albumOriginScope="";albumKnownGroupScopes=new Set();albumZoomed=false;albumCopyFeedback="";
     albumReferenceOpen=false;albumReferenceImageId="";albumReferenceLabel="";albumReferenceRoles=new Set(["identity"]);albumReferenceError="";
     authoringStatus=null;authoringStatusCache=null;worksSearch="";worksStatusFilter="all";worksGenreFilter="all";worksSort="recent";worksViewMode="grid";worksVisibleLimit=WORKS_PAGE_SIZE;worksNavOrder=[];worksArchiveShown=0;worksArchiveTotal=0;worksFilterSignature="";workDialogTrigger=null;workDialogCovers=[];workDialogCoverIdx=0;workDialogChapters=[];workDialogResumeOnLightboxClose=false;workDialogResumeScroll=0;
@@ -2807,5 +2852,25 @@ window.CompanionOutputPage=(()=>{
     disconnectWorksObserver();
     if(worksAutoLoader)worksAutoLoader.refresh(null);
   }
-  return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),openLightbox,openLightboxList,refreshObservability,showWorks,hideWorks,syncAuthoringSummary,configUpdated:renderScenePresets};
+  function changedFields(){
+    return [...(dirty()?["生图后端"]:[]),...(sceneDirty()?["场景预设"]:[])];
+  }
+  async function saveBeforeLeave(){
+    if(sceneSaving||busy)return {error:"图片配置正在处理，请稍后重试。"};
+    const id=ticket;
+    if(sceneDirty())await saveScenePresets();
+    if(!live(id))return {error:"角色已切换，请核对原角色配置。"};
+    if(sceneDirty())return {error:sceneError||"场景预设尚未保存。"};
+    if(dirty())await save();
+    return live(id)&&!dirty()?true:{error:notice||"生图后端尚未保存。"};
+  }
+  function discardChanges(){
+    if(sceneSaving||busy)return {error:"图片配置正在处理，请稍后重试。"};
+    sceneDraft=null;sceneBase="";sceneError="";
+    if(base)draft=clone(base);
+    if(root){render();renderScenePresets();}
+    return true;
+  }
+  return {mount,unmount,refresh,isDirty:()=>dirty()||sceneDirty()||sceneSaving||busy==="save",
+    changedFields,saveBeforeLeave,discardChanges,refreshAlbum:()=>loadAlbum(false),openLightbox,openLightboxList,refreshObservability,showWorks,hideWorks,syncAuthoringSummary,revealSceneEditor,configUpdated:renderScenePresets};
 })();

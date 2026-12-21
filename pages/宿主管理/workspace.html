@@ -7,7 +7,8 @@
   <title>账号与会话 · Companion V2</title>
   <link rel="stylesheet" href="style.css">
   <script src="/api/plugin/page/bridge-sdk.js" defer></script>
-  <script src="app.js?v=staging-policy-compat-20261110" defer></script>
+  <script src="window-settings.js" defer></script>
+  <script src="app.js?v=session-selection" defer></script>
 </head>
 <body>
   <main class="shell">
@@ -60,6 +61,7 @@
       </div>
       <p id="topology-note" class="topology-note" hidden></p>
       <div class="topology-toolbar"><span id="directory-state" role="status"></span></div>
+      <section class="window-binding-result" id="window-binding-result" aria-label="设置位置" hidden></section>
       <section class="binding-editor" aria-labelledby="binding-editor-heading">
         <div class="binding-editor-heading">
           <div><h3 id="binding-editor-heading">账号下的角色与人格</h3><p>读取 AstrBot 的账号和人格。一个 Bot 可以添加多个伴侣角色，多个 Bot 也可以分别配置角色；将私聊、群聊人格归入同一角色后，插件会自动处理这些人格对应的会话窗口。</p><p class="binding-shared-hint">跨平台共用同一角色小屋：保持相同角色名与人设即可共享（不同平台账号填相同角色名并勾选对应人格，保存后自动共享同一小屋与记忆）。</p></div>
@@ -123,12 +125,23 @@
         <p id="session-manager-meta" class="session-manager-meta"></p>
         <div id="session-manager-related" class="session-manager-related"></div>
         <button id="topology-pin-session" class="button button-quiet topology-pin-session" type="button" aria-pressed="false" hidden>置顶窗口</button>
+        <section id="session-persona-editor" class="session-persona-editor" hidden>
+          <h4>此窗口的人格</h4>
+          <p data-persona-source></p>
+          <div class="session-persona-controls">
+            <select id="session-persona-choice" data-search-key="session.persona_id" aria-label="此窗口的人格" aria-describedby="session-persona-message"></select>
+            <button type="button" class="button button-primary" data-save-persona>保存此窗口</button>
+            <button type="button" class="button button-quiet" data-reset-persona hidden>放弃草稿</button>
+            <button type="button" class="button button-quiet" data-reload-persona>重新读取</button>
+          </div>
+          <p id="session-persona-message" role="status"></p>
+        </section>
         <section id="session-window-link" class="session-window-link" aria-labelledby="session-window-link-heading" hidden>
           <h4 id="session-window-link-heading">用户窗口合并</h4>
           <p class="session-window-link-help">同一用户在不同平台或 Bot 下的窗口可以手动合并。只共享角色会保留各自窗口；主窗口接管会把回复和主动联系统一到当前窗口。</p>
           <div class="session-window-link-controls">
             <label><span>合并方式</span><select id="window-link-mode"><option value="role">只共享角色（保留各自窗口）</option><option value="primary">主窗口接管（回复统一到当前窗口）</option></select></label>
-            <label><span>要合并的窗口</span><select id="window-link-aliases" multiple size="4"></select></label>
+            <label><span>选择要合并或解除的窗口</span><select id="window-link-aliases" multiple size="4"></select></label>
           </div>
           <div class="session-window-link-actions"><button id="window-link-save" class="button button-primary" type="button">合并到当前窗口</button><button id="window-link-unlink" class="button button-quiet" type="button" hidden>解除合并</button></div>
           <p id="window-link-state" class="session-window-link-state" role="status"></p>

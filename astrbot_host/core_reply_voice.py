@@ -883,6 +883,48 @@ def _clean_plain_runs(message, policy, *, unwrap_calls=True, singsing=False):
     return visible, tuple(spans), cleaned
 
 
+def _remember_hidden_text(core, prepared, cleaned_message, records, note):
+    if not isinstance(core, dict) or prepared.get("channel") != "private" or not records:
+        return
+    chain = [Plain(cleaned_message)] if isinstance(cleaned_message, str) else getattr(cleaned_message, "chain", ())
+    body = tuple(part for part in chain if isinstance(part, Plain))
+    if body:
+        core["_voice_rejection_fallback"] = (tuple(records), body, note)
+
+
+def restore_rejected_voice_text(core, part, remaining, fallback):
+    """Only the first definitively rejected audio may restore hidden text."""
+    if fallback is None or core.get("send_unknown"):
+        return False
+    records, body, note = fallback
+    chain = getattr(part, "chain", ())
+    if not any(item is records[0] for item in chain):
+        return False
+
+    # Drop only the unsent clips of this reading. Other attachments keep
+    # their existing send positions and still pass normal authorization.
+    def keep(item):
+        return all(item is not record for record in records)
+    restored = []
+    for item in chain:
+        if item is records[0]:
+            restored.extend(body)
+        elif keep(item):
+            restored.append(item)
+    pending = tuple(remaining)
+    remaining.clear()
+    remaining.append(MessageChain(chain=restored))
+    for message in pending:
+        items = [item for item in getattr(message, "chain", ()) if keep(item)]
+        if items:
+            remaining.append(message if len(items) == len(message.chain) else MessageChain(chain=items))
+    prefetch = core.get("_voice_segment_prefetch")
+    if isinstance(prefetch, dict):
+        prefetch.pop("whole_covered", None)
+    note.update(state="platform_rejected", hide_text=False, hide_reason="text_fallback")
+    return True
+
+
 def _message_with_voice(message, visible, records, policy, *, hide_text, singing=False):
     chain = getattr(message, "chain", None)
     if not isinstance(chain, (list, tuple)):
@@ -1090,6 +1132,20 @@ async def _render_chunk(
         if not platform_name:
             platform_name = str(getattr(getattr(context, "scope", None), "platform", "") or "")
         render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=platform_name)
+    getter = getattr(event, "get_extra", None)
+    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    if isinstance(core, dict) and _callable_accepts_kwarg(renderer, "authorize_retry"):
+        async def authorize_retry():
+            from .core_reply import is_core_reply_turn_discarded, private_reply_interrupted
+            if is_core_reply_turn_discarded(event) or private_reply_interrupted(core, has_media=True):
+                raise ValueError("voice_turn_superseded")
+            check = core.get("_authorize_media_prefetch")
+            if callable(check):
+                await check()
+        render_options["authorize_retry"] = authorize_retry
+    report = {}
+    if _callable_accepts_kwarg(renderer, "failure_report"):
+        render_options["failure_report"] = report
     render = renderer(context, chunk, **render_options)
     budget = tts_wait_budget(
         policy,
@@ -1105,6 +1161,8 @@ async def _render_chunk(
     audio_data = audio.get("data") if isinstance(audio, dict) and audio_type in {"record", "file"} else None
     file_value = audio_data.get("file") if isinstance(audio_data, dict) else None
     if not isinstance(file_value, str) or not file_value.startswith("base64://"):
+        if report and isinstance(core, dict):
+            core.setdefault("_voice_synthesis_failures", []).append(report)
         raise ValueError("tts_audio_unavailable")
     if audio_type == "file":
         record = _build_stereo_file_component(file_value, audio_data, chunk)
@@ -1129,12 +1187,10 @@ async def _render_chunk_with_retry(
     segment_count,
     whole,
     semaphore=None,
-    allow_transient_retry=False,
     chunk_index: int | None = None,
     chunk_count: int = 1,
-    retry_backoff_seconds: float = 0.5,
 ):
-    """Render one chunk, bisecting once on oversize/timeout or retrying transient multi-chunk errors."""
+    """Only a preflight size rejection can be split. The provider owns connection retries."""
     async def run_once(piece):
         if semaphore is not None:
             async with semaphore:
@@ -1158,7 +1214,8 @@ async def _render_chunk_with_retry(
         raise
     except Exception as first_error:
         visible_len = len(visible_speech(chunk))
-        if isinstance(first_error, (VoiceAudioTooLargeError, TimeoutError)) and visible_len > 80:
+        if (isinstance(first_error, VoiceAudioTooLargeError)
+                and getattr(first_error, "submitted", None) is False and visible_len > 80):
             halves = speech_chunks(chunk, max(40, visible_len // 2))
             if len(halves) > 1:
                 records, language = [], policy.language
@@ -1166,14 +1223,6 @@ async def _render_chunk_with_retry(
                     record, language = await run_once(half)
                     records.append(record)
                 return records, language
-        if (allow_transient_retry
-                and not isinstance(first_error, VoiceAudioTooLargeError)
-                and not (isinstance(first_error, ValueError) and str(first_error) == "tts_audio_unavailable")):
-            backoff = max(0.0, float(retry_backoff_seconds))
-            if backoff > 0:
-                await asyncio.sleep(backoff)
-            record, language = await run_once(chunk)
-            return [record], language
         raise
 
 
@@ -1209,14 +1258,13 @@ async def iter_synthesized_chunks_ordered(
         return
 
     sem = semaphore if semaphore is not None else asyncio.Semaphore(_max_concurrent_tts(policy))
-    allow_retry = total_chunks > 1
     tasks = [
         asyncio.create_task(
             _render_chunk_with_retry(
                 event, context, chunk, policy,
                 kind=kind, singing=singing, renderer=renderer,
                 segment_index=segment_index, segment_count=segment_count, whole=whole,
-                semaphore=sem, allow_transient_retry=allow_retry,
+                semaphore=sem,
                 chunk_index=idx, chunk_count=total_chunks,
             )
         )
@@ -1291,392 +1339,6 @@ def resolve_voice_intent_tier(
         policy=policy,
         slot_context=dict(slot_context) if isinstance(slot_context, Mapping) else None,
     )
-
-
-VOICE_DRIFT_BRIDGE_SYSTEM_PROMPT = (
-    "你在群聊里刚录好一条语音，但群里已经刷过几条新消息。"
-    "因为语音气泡本身不能直接挂引用回复，你要先引用刚才那条消息、随手敲一句极短的中文聊天引子，紧接着把语音发出去。\n"
-    "要求：\n"
-    "1. 只输出这一句引子本身，严格控制在 3 到 12 个汉字以内（可含自然句末标点，不换行）。\n"
-    "2. 必须是角色本人在群里随手打字的第一人称口吻，彻底贴合人设摘要的冷暖、脾气与说话习惯（高冷就简练克制，温柔就轻软自然，嘴硬就略带傲娇）；人设摘要为空时保持平实自然。\n"
-    "3. tier=explicit 表示群友刚才主动想听你发语音、念台词、唱歌或耳语，可顺势示意录好了、拿去听；"
-    "tier=ambient 表示没人点单、只是你自己顺手把刚聊的内容念了一段，像真人随口补条语音那样自然带过。\n"
-    "4. 即使语音片段本身是日语或其他外语，这句群聊文字引子也用自然中文（除非人设明确规定日常打字只用外语）。\n"
-    "5. 严禁出现引号、书名号、括号动作描写、星号旁白、颜文字堆砌，严禁使用“刚才那段话的语音”“语音已生成”“补发语音如下”这类第三人称播报或客服腔，也不要复读整段语音原文。"
-)
-
-VOICE_DRIFT_BRIDGE_USER_TEMPLATE = (
-    "tier: {tier}\n"
-    "人设语气摘要: {persona_brief}\n"
-    "即将发出的语音片段: {spoken_excerpt}"
-)
-
-VOICE_DRIFT_BRIDGE_MINIMAL_EXPLICIT = "刚录好，听吧。"
-VOICE_DRIFT_BRIDGE_MINIMAL_AMBIENT = "顺手录了一段。"
-VOICE_DRIFT_BRIDGE_LLM_TIMEOUT_SECONDS = 2.5
-_VOICE_DRIFT_STAGE_MARKERS = frozenset("[]()（）*<>")
-_VOICE_DRIFT_LIGHT_TASK_KINDS = (
-    "conversation.expression",
-    "proactive.cadence",
-    "state.review",
-    "conversation.reply",
-)
-
-
-def sanitize_voice_drift_bridge_line(raw: Any) -> str:
-    """Validate an auxiliary-LLM drift bridge line with pure structural checks (zero wordlist)."""
-    if not isinstance(raw, str):
-        return ""
-    if "\n" in raw or "\r" in raw:
-        return ""
-    cleaned = raw.strip().strip("\"'“”‘’「」『』").strip()
-    cleaned = " ".join(cleaned.split())
-    if not cleaned:
-        return ""
-    if any(ch in _VOICE_DRIFT_STAGE_MARKERS for ch in cleaned):
-        return ""
-    if len(cleaned) < 2 or len(cleaned) > 16:
-        return ""
-    return cleaned
-
-
-def _extract_voice_drift_persona_brief(
-    prepared: Mapping[str, Any] | None = None,
-    application: Any = None,
-) -> str:
-    """Extract a short persona tone brief (<=240 chars) without touching main session KV cache."""
-    if isinstance(prepared, Mapping):
-        for key in ("voice_drift_persona_brief", "persona_brief", "role_persona_brief"):
-            val = prepared.get(key)
-            if isinstance(val, str) and val.strip():
-                return " ".join(val.split()).strip()[:240]
-        parts: list[str] = []
-        role_name = str(prepared.get("role_display_name") or prepared.get("role_name") or "").strip()
-        if role_name:
-            parts.append(f"角色：{role_name}")
-        style_hint = str(prepared.get("style_prompt") or "").strip()
-        if style_hint:
-            parts.append(style_hint)
-        if parts:
-            return "；".join(parts)[:240]
-    context = prepared.get("context") if isinstance(prepared, Mapping) else None
-    role_obj = getattr(getattr(context, "role_binding", None), "role", None)
-    role_label = str(getattr(role_obj, "display_name", "") or getattr(role_obj, "subject_id", "") or "").strip()
-    if role_label and application is not None:
-        personas = getattr(getattr(application, "settings", None), "personas", None)
-        if isinstance(personas, Mapping):
-            persona_cfg = personas.get(role_label)
-            if isinstance(persona_cfg, Mapping):
-                summary = str(persona_cfg.get("summary") or persona_cfg.get("style_prompt") or "").strip()
-                if summary:
-                    return " ".join(summary.split())[:240]
-    return f"角色：{role_label}"[:240] if role_label else ""
-
-
-def _resolve_voice_drift_aux_provider(application: Any, context: Any = None):
-    """Best-effort resolve a lightweight auxiliary LLM provider from the V2 Task Model Router."""
-    if application is None:
-        return None
-    host_context = (
-        getattr(application, "host_context", None)
-        or getattr(application, "context", None)
-        or getattr(getattr(application, "controller", None), "context", None)
-    )
-    get_provider = getattr(host_context, "get_provider_by_id", None) if host_context is not None else None
-    if not callable(get_provider):
-        return None
-    router = getattr(application, "router", None) or getattr(getattr(application, "gateway", None), "router", None)
-    configuration = getattr(application, "configuration", None) or getattr(router, "configuration", None)
-    candidate_ids: list[str] = []
-    if router is not None and configuration is not None and context is not None:
-        try:
-            from companion_v2.configuration.models import ConfigLayer, ConfigTarget
-            target = ConfigTarget(
-                context.scope.installation_id,
-                ConfigLayer.WINDOW,
-                context.role_binding.role,
-                context.scope,
-            )
-        except Exception:
-            target = None
-        profiles = getattr(router, "profiles", None) or {}
-        if target is not None:
-            for kind in _VOICE_DRIFT_LIGHT_TASK_KINDS:
-                profile = profiles.get(kind)
-                if profile is None:
-                    continue
-                try:
-                    outcome = configuration.read(context.actor, target=target, group_id=profile.group)
-                    snapshot = outcome.unwrap() if getattr(outcome, "is_success", False) else None
-                    if snapshot is not None:
-                        for suffix in (".provider", ".fallback"):
-                            field = snapshot.fields.get(profile.group + suffix)
-                            pid = str(getattr(field, "value", "") or "").strip()
-                            if pid and pid not in candidate_ids:
-                                candidate_ids.append(pid)
-                except Exception:
-                    pass
-                default_pid = str(getattr(profile, "default_provider", "") or "").strip()
-                if default_pid and default_pid not in candidate_ids:
-                    candidate_ids.append(default_pid)
-    for provider_id in candidate_ids:
-        try:
-            provider = get_provider(provider_id)
-        except Exception:
-            provider = None
-        if provider is not None and callable(getattr(provider, "text_chat", None)):
-            return provider
-    get_using = getattr(host_context, "get_using_provider", None)
-    if callable(get_using):
-        try:
-            provider = get_using()
-            if provider is not None and callable(getattr(provider, "text_chat", None)):
-                return provider
-        except Exception:
-            pass
-    return None
-
-
-def _extract_llm_response_text(result: Any) -> str:
-    if isinstance(result, str):
-        return result
-    for attr in ("completion_text", "text", "content"):
-        val = getattr(result, attr, None)
-        if isinstance(val, str) and val.strip():
-            return val
-    if isinstance(result, Mapping):
-        for key in ("completion_text", "text", "content"):
-            val = result.get(key)
-            if isinstance(val, str) and val.strip():
-                return val
-    return ""
-
-
-def build_group_drift_bridge_text(
-    tier: VoiceIntentTier,
-    *,
-    prepared: Mapping[str, Any] | None = None,
-    slot_context: Mapping[str, Any] | None = None,
-) -> str:
-    """Build one ultra-short natural minimal anchor line before clip 1 (Mode B / fallback)."""
-    del slot_context
-    if isinstance(prepared, Mapping):
-        custom = prepared.get("voice_drift_bridge_text")
-        if isinstance(custom, str) and custom.strip():
-            return custom.strip()[:48]
-    if tier is VoiceIntentTier.EXPLICIT:
-        return VOICE_DRIFT_BRIDGE_MINIMAL_EXPLICIT
-    return VOICE_DRIFT_BRIDGE_MINIMAL_AMBIENT
-
-
-_VOICE_BRIDGE_OFF_EFFORT_VALUES = frozenset({"none", "off", "0", "false", "disabled"})
-_VOICE_BRIDGE_THINKING_MODEL_RE = re.compile(
-    r"(?:^|[/_\-\s:])(?:"
-    r"o1|o3|o4|r1|qwq|thinking|reasoner|deepseek-r1|deepseek-v4|"
-    r"gemini-2\.5|gemini-3|gemini-4|"
-    r"gpt-5|gpt-6|"
-    r"qwen3|glm-(?:4\.[5-9]|5|z)|mimo-v2"
-    r")(?:$|[/_\-\s:.])"
-    r"|-(?:thinking|reasoning|high)\b",
-    re.IGNORECASE,
-)
-
-
-def _voice_bridge_provider_config(provider: Any) -> Mapping[str, Any]:
-    for attr in ("provider_config", "config"):
-        cfg = getattr(provider, attr, None)
-        if isinstance(cfg, Mapping):
-            return cfg
-    native = getattr(provider, "_native", None) or getattr(provider, "native", None)
-    if native is not None:
-        cfg = getattr(native, "provider_config", None)
-        if isinstance(cfg, Mapping):
-            return cfg
-    return {}
-
-
-def _voice_bridge_positive_int(value: Any) -> int | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed > 0 else None
-
-
-def _is_voice_bridge_thinking_provider(provider: Any) -> bool:
-    """Return True when *provider* is a thinking-capable model with reasoning active."""
-    if provider is None:
-        return False
-    cfg = _voice_bridge_provider_config(provider)
-    if cfg.get("ollama_disable_thinking") is True:
-        return False
-
-    effort = str(cfg.get("reasoning_effort") or "").strip().lower()
-    if effort:
-        return effort not in _VOICE_BRIDGE_OFF_EFFORT_VALUES
-
-    gm_thinking = cfg.get("gm_thinking_config")
-    if isinstance(gm_thinking, Mapping):
-        level = str(gm_thinking.get("thinking_level") or gm_thinking.get("level") or "").strip().lower()
-        if level:
-            return level not in _VOICE_BRIDGE_OFF_EFFORT_VALUES
-        for key in ("thinking_budget", "budget"):
-            if key in gm_thinking and gm_thinking[key] not in (None, ""):
-                budget = _voice_bridge_positive_int(gm_thinking[key])
-                return budget is not None
-
-    anth_thinking = cfg.get("anth_thinking_config")
-    if isinstance(anth_thinking, Mapping):
-        anth_type = str(anth_thinking.get("type") or "").strip().lower()
-        if anth_type in ("enabled", "adaptive"):
-            return True
-        if anth_type == "disabled":
-            return False
-        if _voice_bridge_positive_int(anth_thinking.get("budget_tokens")) is not None:
-            return True
-
-    extra = cfg.get("custom_extra_body")
-    if isinstance(extra, Mapping):
-        extra_effort = str(extra.get("reasoning_effort") or "").strip().lower()
-        if extra_effort:
-            return extra_effort not in _VOICE_BRIDGE_OFF_EFFORT_VALUES
-        if extra.get("enable_thinking") is True:
-            return True
-        if extra.get("enable_thinking") is False:
-            return False
-        if _voice_bridge_positive_int(extra.get("thinking_budget")) is not None:
-            return True
-        thinking_cfg = extra.get("thinking")
-        if isinstance(thinking_cfg, Mapping):
-            t_type = str(thinking_cfg.get("type") or "").strip().lower()
-            if t_type in ("enabled", "adaptive"):
-                return True
-            if t_type == "disabled":
-                return False
-            if _voice_bridge_positive_int(thinking_cfg.get("budget_tokens")) is not None:
-                return True
-
-    model_candidates: list[str] = [
-        str(getattr(provider, "model", "") or "").strip(),
-        str(getattr(provider, "model_name", "") or "").strip(),
-        str(cfg.get("model") or "").strip(),
-        str(cfg.get("id") or "").strip(),
-    ]
-    get_model = getattr(provider, "get_model", None)
-    if callable(get_model):
-        try:
-            resolved = get_model()
-            if isinstance(resolved, str) and resolved.strip():
-                model_candidates.append(resolved.strip())
-        except Exception:
-            pass
-    for name in model_candidates:
-        if name and _VOICE_BRIDGE_THINKING_MODEL_RE.search(name):
-            return True
-
-    try:
-        from companion_v2.model_gateway.aux_dispatch import is_thinking_model_provider
-
-        if is_thinking_model_provider(provider):
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def _resolve_voice_drift_bridge_max_tokens(provider: Any, base_max_tokens: int = 24) -> int | None:
-    """Return ``None`` (omit cap) for thinking-capable providers to prevent mid-thought starvation."""
-    if _is_voice_bridge_thinking_provider(provider):
-        return None
-    return max(1, int(base_max_tokens))
-
-
-async def resolve_group_drift_bridge_text(
-    tier: VoiceIntentTier,
-    *,
-    policy: VoiceReplyPolicy | None = None,
-    prepared: Mapping[str, Any] | None = None,
-    application: Any = None,
-    speech: str = "",
-    slot_context: Mapping[str, Any] | None = None,
-    timeout_seconds: float = VOICE_DRIFT_BRIDGE_LLM_TIMEOUT_SECONDS,
-) -> tuple[str, str]:
-    """Resolve Mode A (persona_llm) / Mode B (minimal) / Mode C (off) group voice drift bridge.
-
-    Returns ``(bridge_text, source)`` where ``source`` is one of ``"off"``, ``"custom"``,
-    ``"minimal"``, ``"persona_llm"``, or ``"minimal_fallback"``. Never raises.
-    """
-    mode = str(getattr(policy, "drift_bridge_mode", "persona_llm") or "persona_llm").strip().lower()
-    if mode == "off":
-        return "", "off"
-    if isinstance(prepared, Mapping):
-        custom = prepared.get("voice_drift_bridge_text")
-        if isinstance(custom, str) and custom.strip():
-            return custom.strip()[:48], "custom"
-    minimal = build_group_drift_bridge_text(tier, prepared=prepared, slot_context=slot_context)
-    if mode == "minimal":
-        return minimal, "minimal"
-
-    persona_brief = _extract_voice_drift_persona_brief(prepared, application)
-    spoken_excerpt = " ".join(visible_speech(speech or "").split()).strip()[:80]
-    user_prompt = VOICE_DRIFT_BRIDGE_USER_TEMPLATE.format(
-        tier=tier.value,
-        persona_brief=persona_brief or "（未提供，保持自然平实）",
-        spoken_excerpt=spoken_excerpt or "（一段刚录好的语音）",
-    )
-
-    aux_callable = None
-    if isinstance(prepared, Mapping) and callable(prepared.get("voice_drift_bridge_llm")):
-        aux_callable = prepared["voice_drift_bridge_llm"]
-    elif application is not None and callable(getattr(application, "voice_drift_bridge_llm", None)):
-        aux_callable = getattr(application, "voice_drift_bridge_llm")
-
-    budget = max(0.2, float(timeout_seconds or VOICE_DRIFT_BRIDGE_LLM_TIMEOUT_SECONDS))
-    try:
-        raw_out = None
-        if aux_callable is not None:
-            call = aux_callable(
-                system_prompt=VOICE_DRIFT_BRIDGE_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                tier=tier.value,
-                persona_brief=persona_brief,
-                spoken_excerpt=spoken_excerpt,
-            )
-            raw_out = await asyncio.wait_for(call, timeout=budget) if inspect.isawaitable(call) else call
-        else:
-            context = prepared.get("context") if isinstance(prepared, Mapping) else None
-            provider = _resolve_voice_drift_aux_provider(application, context)
-            if provider is not None:
-                text_chat = getattr(provider, "text_chat", None)
-                if callable(text_chat):
-                    call_kwargs: dict[str, Any] = {
-                        "prompt": user_prompt,
-                        "system_prompt": VOICE_DRIFT_BRIDGE_SYSTEM_PROMPT,
-                    }
-                    try:
-                        sig = inspect.signature(text_chat)
-                        if "temperature" in sig.parameters:
-                            call_kwargs["temperature"] = 0.45
-                        if "max_tokens" in sig.parameters:
-                            resolved_max_tokens = _resolve_voice_drift_bridge_max_tokens(provider, 24)
-                            if resolved_max_tokens is not None:
-                                call_kwargs["max_tokens"] = resolved_max_tokens
-                    except (TypeError, ValueError):
-                        pass
-                    raw_out = await asyncio.wait_for(text_chat(**call_kwargs), timeout=budget)
-        candidate = sanitize_voice_drift_bridge_line(_extract_llm_response_text(raw_out))
-        if candidate:
-            return candidate, "persona_llm"
-    except asyncio.CancelledError:
-        raise
-    except Exception as error:
-        logger.debug(
-            "[CompanionV2] 群聊语音人设桥接轻量调用降级至极简短句 error_type=%s",
-            type(error).__name__,
-        )
-    return minimal, "minimal_fallback"
 
 
 def build_voice_failure_feedback_text(
@@ -1974,7 +1636,7 @@ async def _synthesize_chunks(
                 event, context, chunk, policy,
                 kind=kind, singing=singing, renderer=renderer,
                 segment_index=segment_index, segment_count=segment_count, whole=whole,
-                semaphore=sem, allow_transient_retry=True,
+                semaphore=sem,
                 chunk_index=idx, chunk_count=total_chunks,
             )
         )
@@ -2066,17 +1728,26 @@ def cancel_pending_core_voice_segment_prefetch(core):
     prefetch["tasks"] = {}
     prefetch["plans"] = {}
     for task in tasks:
-        if not task.done():
-            task.cancel()
-        else:
+        if task.done():
             _observe_voice_prefetch_completion(task)
+            continue
+        # A synchronous delivery failure can close presence before the
+        # segment loop's finally block. Keep those tasks joinable until done.
+        draining = core.setdefault("_voice_segment_draining", set())
+        draining.add(task)
+        task.add_done_callback(draining.discard)
+        task.add_done_callback(_observe_voice_prefetch_completion)
+        task.cancel()
     return tasks
 
 
 async def cancel_core_voice_segment_prefetch(core):
-    tasks = cancel_pending_core_voice_segment_prefetch(core)
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+    if not isinstance(core, dict):
+        return
+    cancel_pending_core_voice_segment_prefetch(core)
+    draining = core.pop("_voice_segment_draining", ())
+    if draining:
+        await asyncio.gather(*draining, return_exceptions=True)
 
 
 def _observe_voice_prefetch_completion(task):
@@ -2406,6 +2077,8 @@ async def prepare_core_reply_voice_message(
             event, cleaned_message, visible, speech, policy,
             singing=singing, segment_count=segment_count, failed_chunks=failed_chunks,
         )
+        if hide_text:
+            _remember_hidden_text(core, prepared, cleaned_message, records, note)
         note["hide_text"] = hide_text
         note["hide_reason"] = hide_reason
         logger.info("[CompanionV2] 核心回复 TTS 已合成 event_ref=%s language=%s chars=%s segment=%s/%s "
@@ -2601,8 +2274,10 @@ async def prepare_core_reply_voice_message(
         event, cleaned_message, visible, speech, policy,
         singing=singing, segment_count=1 if preflight else segment_count, failed_chunks=failed_chunks,
     )
-    if preflight and hide_text:
-        prefetch["whole_covered"] = True
+    if hide_text:
+        _remember_hidden_text(core, prepared, cleaned_message, records, note)
+        if preflight:
+            prefetch["whole_covered"] = True
     note["hide_text"] = hide_text
     note["hide_reason"] = hide_reason
     logger.info("[CompanionV2] 核心回复 TTS 已合成 event_ref=%s language=%s chars=%s segment=%s/%s "
@@ -2878,7 +2553,7 @@ _ORIGINAL_SYNTHESIZE_DEFERRED_WHOLE_VOICE = synthesize_deferred_whole_voice
 
 
 # ---------------------------------------------------------------------------
-# QQ Highway TCP transient upload timeout 1-retry guard
+# QQ Highway TCP transient upload timeout 1-retry guard (P1-B9)
 # ---------------------------------------------------------------------------
 
 VOICE_HIGHWAY_RETRY_DELAY_SECONDS = 0.6

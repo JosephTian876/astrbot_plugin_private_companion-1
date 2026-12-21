@@ -93,6 +93,8 @@ def publish(*, check=False, preview=None):
         html = (source_root / "workspace.html").read_text(encoding="utf-8-sig")
         bridge = (SOURCE / "embedded-bridge.js").read_text(encoding="utf-8-sig")
         js = (source_root / "app.js").read_text(encoding="utf-8-sig")
+        if name == "host":
+            js = (source_root / "window-settings.js").read_text(encoding="utf-8-sig") + "\n" + js
         extras = (["member-editor.js"] if name == "identity" else
                   ["group-memory.js"] if name == "relationships" else [])
         if extras:

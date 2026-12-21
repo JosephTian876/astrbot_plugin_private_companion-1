@@ -39,6 +39,12 @@ from .settings import HostControlError
 
 
 PREFIX = "/astrbot_plugin_private_companion"
+_ROLE_API_NAMES = ("memory", "state", "life", "relationships", "growth", "reply", "model",
+                   "config", "perception_native", "reality_access", "screen_access",
+                   "persona", "legacy", "qzone_extension", "image_material", "soul")
+_SINGLE_ROLE_PATHS = {"perception_native": "perception-native", "reality_access": "reality-access",
+                      "screen_access": "screen-access", "qzone_extension": "qzone-extension",
+                      "image_material": "image-materials"}
 DISPLAY_PREFERENCES_FILE = "dashboard_display_preferences.json"
 DISPLAY_PREFERENCES_KEYS = frozenset(("appearance", "followLight", "largeText"))
 OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(
@@ -1008,20 +1014,8 @@ class PageWebAPI:
                     targets = [{"target_id": settings.profile_id, "scope_kind": "private",
                         **{key: getattr(settings, key) for key in ("platform_id", "account_id", "bot_id", "participant_id")},
                         "roles": [{"role_id": settings.role_id, "persona_ids": [settings.persona_id],
-                                   **{name + "_api": PREFIX + "/" + name for name in
-                                      ("memory", "state", "life", "relationships", "growth", "reply", "model", "config",
-                                       # V1 迁移写的是角色设置，所以它的地址跟着角色走；
-                                       # 多目标下同一个键由 target_inventory 给每个角色各生成一份。
-                                       "legacy",
-                                       # 人格工坊按角色挂在同一张目录上：草稿属于「角色 + 宿主人格」，
-                                       # 会话窗口重绑不应该让它消失。
-                                       "persona", "soul")},
-                                   "perception_native_api": PREFIX + "/perception-native",
-                                   "reality_access_api": PREFIX + "/reality-access",
-                                   "screen_access_api": PREFIX + "/screen-access",
-                                   # QQ 空间拓展按角色安装与授权，所以它的地址也跟角色走。
-                                   "qzone_extension_api": PREFIX + "/qzone-extension",
-                                   "image_material_api": PREFIX + "/image-materials"}]}]
+                                   **{name + "_api": PREFIX + "/" + _SINGLE_ROLE_PATHS.get(name, name)
+                                      for name in _ROLE_API_NAMES}}]}]
                 # A directory is navigation, not delivery authorization or a configuration dump.
                 public = [{key: target.get(key) for key in
                     ("target_id", "scope_kind", "platform_id", "account_id", "bot_id", "participant_id", "group_id",
@@ -1035,10 +1029,9 @@ class PageWebAPI:
                                  **({"group_memory_api": role["group_memory_api"]} if role.get("group_memory_api") else {}),
                                  **({"legacy_group_data_api": role["legacy_group_data_api"]}
                                     if role.get("legacy_group_data_api") else {}),
-                                 **{name + "_api": role.get(name + "_api") for name in
-                                    ("memory", "state", "life", "relationships", "growth", "reply", "model",
-                                     "config", "perception_native", "reality_access", "screen_access", "persona", "legacy",
-                                     "qzone_extension", "image_material", "soul")}}
+                                 **{key: role[key] for key in ("role_config_api", "config_api_borrowed")
+                                    if key in role},
+                                 **{name + "_api": role.get(name + "_api") for name in _ROLE_API_NAMES}}
                                  for role in target["roles"]]} for target in targets]
                 _attach_expression_groups(runtime, settings_snapshot, public)
                 return operator, GroupRemarks(runtime).apply(public), raw_targets

@@ -742,7 +742,8 @@ def archive_cold_telemetry(
             })
         turn_ids = [item["turn_id"] for item in resolved_rows]
         marks = ",".join("?" for _ in turn_ids)
-        with runtime.transaction() as connection:
+
+        def current_rows(connection, candidates):
             live_revisions = {
                 row["turn_id"]: int(row["revision"] or 0)
                 for row in connection.execute(
@@ -750,11 +751,22 @@ def archive_cold_telemetry(
                     tuple(turn_ids),
                 ).fetchall()
             }
-            live_items = [item for item in resolved_rows
-                          if live_revisions.get(item["turn_id"]) == item["revision"]]
+            return [item for item in candidates
+                    if live_revisions.get(item["turn_id"]) == item["revision"]]
+
+        with runtime.transaction() as connection:
+            live_items = current_rows(connection, resolved_rows)
             if not live_items:
                 return 0
+            before_archive = connection.total_changes
             archive_store.archive_core_rows(live_items, archived_at=archived_at)
+            # The write lock excludes other connections, but a nested writer
+            # can still supersede a revision during the sidecar transfer.
+            # Leave those turns live for the next pass, including their usage.
+            if connection.total_changes != before_archive:
+                live_items = current_rows(connection, live_items)
+                if not live_items:
+                    return 0
 
             by_role_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
             max_rowid_by_role_day: dict[tuple[str, str], int] = {}
@@ -833,7 +845,7 @@ def archive_cold_telemetry(
             remove_turns_from_observed_catalog(
                 connection,
                 live_turn_ids,
-                deleted_revision_sum=sum(live_revisions[tid] for tid in live_turn_ids),
+                deleted_revision_sum=sum(int(item["revision"]) for item in live_items),
             )
             deleted_count = int(deleted or 0)
             stats["core_rows_archived"] += deleted_count

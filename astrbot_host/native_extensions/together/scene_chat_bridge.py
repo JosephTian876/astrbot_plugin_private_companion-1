@@ -140,11 +140,10 @@ async def _reply(runtime, *, session_token, payload, snapshot, caller_is_current
         add_pair = getattr(manager, "add_message_pair", None)
         if runtime.sync_astrbot_conversation and callable(add_pair):
             try:
-                label = "【室内轻语】\n"
                 await add_pair(
                     conversation_id,
-                    {"role": "user", "content": label + text},
-                    {"role": "assistant", "content": label + reply},
+                    {"role": "user", "content": text},
+                    {"role": "assistant", "content": reply},
                 )
             except Exception as error:
                 logger.debug("室内轻语同步失败 error_type=%s", type(error).__name__)

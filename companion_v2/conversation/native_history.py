@@ -12,6 +12,7 @@ from companion_v2.storage.runtime import table_exists
 
 from .messages import ConversationMessages, source_from_document
 from .native_observations import (
+    MOBILE_INPUT_OWNER,
     REALITY_ASSISTANT_OWNER,
     TOGETHER_OWNERS,
     observations_available,
@@ -68,6 +69,8 @@ def rows(runtime, context, *, start=None, end=None, kind=None, turn_id=None, lim
 def _format_body(row, source, record, at, *, sent_at, has_sent_row):
     origin = ({"owner": source.owner, "execution_path": "together_room", "source_label": "一起房间文字转写"}
               if source.owner in TOGETHER_OWNERS else {})
+    if source.owner == MOBILE_INPUT_OWNER:
+        origin = {"execution_path": "mobile_moment", "source_label": "手机分享"}
     if source.owner == REALITY_ASSISTANT_OWNER:
         local = row["event_id"].startswith("reality-local:")
         origin = {"execution_path": "reality_local_audio" if local else "reality_chat",

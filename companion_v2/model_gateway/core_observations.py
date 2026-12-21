@@ -87,12 +87,27 @@ def _validate_record(record):
         raise ValueError("core offered tools contain function names only")
     _fingerprints_only(record.get("request_hook_signature"))
     request_fields = {"position", "state", "started_at", "finished_at", "latency_ms", "ttft_ms", "provider", "usage",
-                      "signature", "signature_scope", "measurement_basis", "failure_code", "media"}
+                      "signature", "signature_scope", "measurement_basis", "failure_code", "media",
+                      "provider_model", "request_id", "attempt_id", "candidate_tools", "sent_tools"}
     usage_fields = {"input_tokens", "output_tokens", "tokens", "cached_input_tokens", "cache_creation_tokens",
-                    "availability", "cache_availability", "cost_availability"}
+                    "availability", "cache_availability", "cost_availability", "source",
+                    "reported_input", "reported_output", "reported_total", "estimated_output"}
     for request in record.get("requests", []):
         if type(request) is not dict or set(request) - request_fields or set(request.get("usage") or {}) - usage_fields:
             raise ValueError("core request metadata must not include prompt or response bodies")
+        for key in ("request_id", "attempt_id"):
+            if key in request and (type(request[key]) is not str or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request[key])):
+                raise ValueError("invalid request receipt id")
+        model = request.get("provider_model")
+        if model is not None and (type(model) is not str or not re.fullmatch(r"[\w .:/@+_-]{1,160}", model) or "://" in model):
+            raise ValueError("invalid request model identifier")
+        usage = request.get("usage") or {}
+        if usage.get("source") not in {None, "provider", "derived", "estimated", "unknown"}:
+            raise ValueError("invalid usage source")
+        for value in (request.get("candidate_tools"), request.get("sent_tools"), usage.get("reported_input"),
+                      usage.get("reported_output"), usage.get("reported_total"), usage.get("estimated_output")):
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError("invalid request count")
         _fingerprints_only(request.get("signature"))
         media = request.get("media")
         if media is not None:
@@ -948,7 +963,9 @@ def request_rows(observations, *, include_signature_json=True):
                 "token_availability": usage.get("availability", "unavailable"), "cost_availability": "unavailable",
                 "cache_availability": usage.get("cache_availability", "unavailable"),
                 "signature_scope": request.get("signature_scope", "unavailable"),
-                "aggregate": values}
+                **{key: request.get(key) for key in ("request_id", "attempt_id", "provider_model", "candidate_tools", "sent_tools")},
+                **{key: usage.get(key) for key in ("reported_input", "reported_output", "reported_total", "estimated_output")},
+                "usage_source": usage.get("source", "unknown"), "aggregate": values}
             if not include_signature_json and signature:
                 row["signature"] = signature
             result.append(row)
@@ -962,7 +979,10 @@ def availability_summary(observations):
             "request_observation_turns": sum(item.get("request_observation_available") is True for item in observations),
             "complete_request_observation_turns": sum(item.get("request_observation_complete") is True for item in observations),
             "partial_request_observation_turns": sum(item.get("tool_requery_observed") is True for item in observations),
-            "usage_reported_requests": sum(type((item.get("usage") or {}).get("tokens")) is int for item in requests),
+            "usage_reported_requests": sum(type((item.get("usage") or {}).get("tokens")) is int
+                and (item.get("usage") or {}).get("source", "provider") == "provider" for item in requests),
+            "usage_estimated_requests": sum((item.get("usage") or {}).get("source") == "estimated" for item in requests),
+            "usage_derived_requests": sum((item.get("usage") or {}).get("source") == "derived" for item in requests),
             "cache_reported_requests": sum(type((item.get("usage") or {}).get("cached_input_tokens")) is int for item in requests),
             "cost_reported_requests": 0, "cost_availability": "unavailable",
             "request_count_basis": "observed_provider_attempts_or_explicit_last_response_fallback",

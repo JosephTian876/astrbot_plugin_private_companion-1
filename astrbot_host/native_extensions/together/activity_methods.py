@@ -1,9 +1,12 @@
 """V2 together activity services."""
 from __future__ import annotations
-from companion_v2.conversation.text_processing import strip_legacy_room_label
 from .common import *
-from .native_context import existing_host_conversation
+from astrbot_host.activity_events import publish_activity
+from astrbot_host.extension_bus import extension_bus_for
+from .native_context import existing_host_conversation, resolve_room_context
+from companion_v2.conversation.text_processing import room_history_text
 from .native_transcripts import delivered_output
+from .turns import current_turn
 
 _VOICE_POLICY_UNSET = object()
 
@@ -52,7 +55,7 @@ class TogetherActivityMethods:
                 if len(candidates) == 1:
                     return _single_line(candidates[0], 80)
             except Exception as exc:
-                logger.debug('[TogetherCompanion] MultiHost 主私聊用户解析降级: %s', _single_line(exc, 120))
+                logger.debug('[TogetherCompanion] MultiHost 主私聊用户解析降级: %s', type(exc).__name__)
         return ''
 
     def work_collaboration_available(self) -> bool:
@@ -150,17 +153,52 @@ class TogetherActivityMethods:
             return result
         return await asyncio.wait_for(result, timeout=timeout)
 
+    def _publish_shared_activity(self, room, phase):
+        if not room.activity_target:
+            return
+        window_id, role_id = room.activity_target
+        mode = room.mode
+        activity = {'watch': 'watch_party', 'call': 'voice_call', 'novel': 'shared_reading',
+                    'work': 'shared_work'}.get(mode, mode)
+        published = publish_activity(getattr(self.controller, 'context', None), source='together', phase=phase,
+                                     window_id=window_id, role_id=role_id, user_id=room.user_id,
+                                     session_id=room.room_id, revision=room.activity_revision,
+                                     mode=mode, activity=activity)
+        if not published and phase != 'end':
+            if phase == 'start':
+                room.activity_target = None
+            return
+        room.activity_mode = mode
+        room.activity_revision += 1
+        room.last_activity_notify = time.monotonic()
+        if phase == 'end':
+            room.activity_target = None
+
     async def _notify_shared_activity_started(self, room: RoomSession) -> None:
-        # Native V2 rooms own their activity state and transcript. Compatibility
-        # rooms have no authorized V2 context, so there is no external activity
-        # record to update here.
-        return
+        if room.activity_target is None:
+            await self._notify_shared_activity_updated(room, force=True)
 
     async def _notify_shared_activity_updated(self, room: RoomSession, *, force: bool=False) -> None:
-        return
+        if (room.integration_closed or room.native_v2 is None or self._is_multi_user_room(room)
+                or extension_bus_for(getattr(getattr(self, 'controller', None), 'context', None)) is None):
+            return
+        if (room.activity_mode == room.mode and not force
+                and time.monotonic() - room.last_activity_notify < 20):
+            return
+        revision = room.activity_revision
+        resolved = await resolve_room_context(self, room)
+        if (resolved is None or room.activity_revision != revision or room.integration_closed
+                or self._is_multi_user_room(room)):
+            return
+        context = resolved.context
+        target = (context.key, context.role_binding.role.subject_id)
+        if room.activity_target and room.activity_target != target:
+            return
+        room.activity_target = target
+        self._publish_shared_activity(room, 'start' if revision == 0 else 'update')
 
     async def _notify_shared_activity_ended(self, room: RoomSession) -> None:
-        return
+        self._publish_shared_activity(room, 'end')
 
     async def _sync_short_term_realtime_continuity(self, room: RoomSession) -> None:
         """Project the recent room thread into bounded companion context.
@@ -218,9 +256,9 @@ class TogetherActivityMethods:
                 pass
             except Exception as exc:
                 if warn:
-                    logger.warning('[TogetherCompanion] %s: %s', label, exc, exc_info=True)
+                    logger.warning('[TogetherCompanion] %s: %s', label, type(exc).__name__)
                 else:
-                    logger.debug('[TogetherCompanion] %s: %s', label, exc)
+                    logger.debug('[TogetherCompanion] %s: %s', label, type(exc).__name__)
         task.add_done_callback(finish)
         return task
 
@@ -275,7 +313,7 @@ class TogetherActivityMethods:
         try:
             tracker.record(provider_id=self._provider_usage_id(provider), task=task, prompt=prompt, completion=completion, elapsed_ms=max(0, int((time.perf_counter() - started_at) * 1000)), success=success, error=error, response=response)
         except Exception as exc:
-            logger.debug('[TogetherCompanion] Token 统计写入失败: %s', exc)
+            logger.debug('[TogetherCompanion] Token 统计写入失败: %s', type(exc).__name__)
 
     async def _record_memory_turns(self, room: RoomSession, user_text: str, bot_text: str) -> None:
         """Keep the compatibility hook inert.
@@ -297,9 +335,7 @@ class TogetherActivityMethods:
                 continue
             if platform_id and platform_id not in {'webchat', 'live2d_default'} and (platform_id not in platform_ids):
                 platform_ids.append(platform_id)
-        if 'default' not in platform_ids:
-            platform_ids.append('default')
-        return platform_ids
+        return platform_ids or ['default']
 
     @staticmethod
     def _unpack_conversation_message(message: Any) -> tuple[str, str]:
@@ -330,8 +366,7 @@ class TogetherActivityMethods:
                 if value:
                     parts.append(value)
             content = '\n'.join(parts)
-        text = str(content or '').strip()
-        return (role, strip_legacy_room_label(text) if role == 'assistant' else text)
+        return (role, room_history_text(item, role, str(content or '').strip()))
 
     async def _resolve_astrbot_conversation(self, room: RoomSession, *, create: bool=True) -> tuple[Any, str, str]:
         if room.native_v2 is not None:
@@ -339,20 +374,16 @@ class TogetherActivityMethods:
         manager = getattr(getattr(self, 'context', None), 'conversation_manager', None)
         if manager is None or not room.user_id:
             return (None, '', '')
-        if room.astrbot_unified_msg_origin and room.astrbot_conversation_id:
-            return (manager, room.astrbot_unified_msg_origin, room.astrbot_conversation_id)
-        cache = getattr(self, '_astrbot_room_conversations', None)
-        if isinstance(cache, dict):
-            hit = cache.get(room.user_id)
-            if hit:
-                room.astrbot_unified_msg_origin, room.astrbot_conversation_id = hit
-                return (manager, hit[0], hit[1])
+        candidates = self._astrbot_conversation_platform_ids()
+        # A legacy ticket carries a user ID without the owning login. A cached
+        # conversation from another login cannot establish its identity.
+        if len(candidates) != 1:
+            return (None, '', '')
         get_current = getattr(manager, 'get_curr_conversation_id', None)
         get_conversation = getattr(manager, 'get_conversation', None)
         new_conversation = getattr(manager, 'new_conversation', None)
-        if not callable(get_current) or not callable(new_conversation):
+        if not callable(get_current):
             return (None, '', '')
-        candidates = self._astrbot_conversation_platform_ids()
         for platform_id in candidates:
             unified_origin = f'{platform_id}:FriendMessage:{room.user_id}'
             conversation_id = await get_current(unified_origin)
@@ -364,97 +395,58 @@ class TogetherActivityMethods:
                     continue
             room.astrbot_unified_msg_origin = unified_origin
             room.astrbot_conversation_id = str(conversation_id)
-            if isinstance(cache, dict):
-                cache[room.user_id] = (unified_origin, str(conversation_id))
             return (manager, unified_origin, str(conversation_id))
-        if not create:
+        if not create or not callable(new_conversation):
             return (manager, '', '')
         platform_id = candidates[0] if candidates else 'default'
         unified_origin = f'{platform_id}:FriendMessage:{room.user_id}'
         conversation_id = await new_conversation(unified_origin, platform_id, title='一起房间', persona_id=self.persona_id or None)
         room.astrbot_unified_msg_origin = unified_origin
         room.astrbot_conversation_id = str(conversation_id or '')
-        if isinstance(cache, dict) and room.astrbot_conversation_id:
-            cache[room.user_id] = (unified_origin, room.astrbot_conversation_id)
         return (manager, unified_origin, room.astrbot_conversation_id)
 
-    async def _record_astrbot_turns(self, room: RoomSession, user_text: str, bot_text: str, *, visual_context_used: bool=False, visual_digest: str='') -> bool:
+    async def _record_astrbot_turns(self, room: RoomSession, user_text: str, bot_text: str, *,
+                                    visual_context_used: bool=False, visual_digest: str='',
+                                    message_id: str | None=None) -> bool:
+        """Sync speech as speech. Visual evidence stays in the room's own context."""
+        answer = str(bot_text or '').strip()
+        if not answer or self._is_multi_user_room(room):
+            return False
+        if visual_context_used and visual_digest:
+            room.record_visual_digest(visual_digest, mode=room.mode, source='room_context')
         async with room.conversation_lock:
             try:
-                manager, unified_origin, conversation_id = await self._resolve_astrbot_conversation(room)
-                add_pair = getattr(manager, 'add_message_pair', None) if manager is not None else None
-                if not unified_origin or not conversation_id:
-                    logger.debug('[TogetherCompanion] 当前 AstrBot 版本不支持房间对话记录同步')
+                manager, origin, cid = await self._resolve_astrbot_conversation(room)
+                if manager is None or not origin or not cid or self._is_multi_user_room(room):
                     return False
-                recorded_user_text = str(user_text or '').strip()
-                clean_digest = RoomSession._sanitize_visual_digest(visual_digest, max_chars=80)
-                if not clean_digest and visual_context_used:
-                    clean_digest = room.recent_visual_digest(max_age_seconds=90.0)
-                if clean_digest:
-                    if recorded_user_text:
-                        recorded_user_text = f'【画面简述】{clean_digest}\n用户：{recorded_user_text}'
-                    else:
-                        recorded_user_text = f'【画面简述】{clean_digest}'
-                elif visual_context_used:
-                    fallback_label = {
-                        'watch': '【共同观影画面上下文】本轮回答结合了双方正在观看的视频画面。',
-                        'work': '【屏幕协作画面上下文】本轮回答结合了已授权的桌面协作画面摘要。',
-                    }.get(room.mode, '【视频通话视觉上下文】本轮回答结合了用户主动开启的实时镜头画面。')
-                    recorded_user_text = f'{fallback_label}\n用户：{recorded_user_text}' if recorded_user_text else fallback_label
-                if room.native_v2 is not None and recorded_user_text:
-                    label = f'【一起房间 · {self._room_activity_label(room)}】\n'
-                    recorded_user_text = label + recorded_user_text
-                assistant_message = {'role': 'assistant', 'content': str(bot_text or '').strip()}
-                if room.native_v2 is not None and not recorded_user_text:
-                    conversation = await manager.get_conversation(unified_origin, conversation_id, create_if_not_exists=False)
-                    if conversation is None:
-                        return False
-                    history = self._conversation_history_items(conversation)
-                    await manager.update_conversation(unified_origin, conversation_id,
-                        history=[*history, assistant_message])
-                else:
+                assistant = {'role': 'assistant', 'content': answer}
+                question = str(user_text or '').strip()
+                if question:
+                    add_pair = getattr(manager, 'add_message_pair', None)
                     if not callable(add_pair):
-                        logger.debug('[TogetherCompanion] 当前 AstrBot 版本不支持成对房间对话记录同步')
                         return False
-                    await add_pair(conversation_id, {'role': 'user', 'content': recorded_user_text}, assistant_message)
-                logger.info('[TogetherCompanion] 已同步 AstrBot 对话记录: room=%s conversation=%s user=%s', room.room_id[:10], conversation_id[:10], room.user_id)
+                    await add_pair(cid, {'role': 'user', 'content': question}, assistant)
+                else:
+                    create_writer = getattr(manager, 'create_event_writer', None)
+                    if callable(create_writer):
+                        writer = await create_writer(conversation_id=cid, unified_msg_origin=origin)
+                        if self._is_multi_user_room(room):
+                            return False
+                        await writer.append_message(assistant, event_id=message_id)
+                    else:
+                        conversation = await manager.get_conversation(origin, cid, create_if_not_exists=False)
+                        if conversation is None or self._is_multi_user_room(room):
+                            return False
+                        history = self._conversation_history_items(conversation)
+                        await manager.update_conversation(origin, cid, history=[*history, assistant])
                 return True
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning('[TogetherCompanion] AstrBot 对话记录同步失败: %s', exc, exc_info=True)
+                logger.warning('[TogetherCompanion] 房间对话同步失败: room=%s error=%s',
+                               room.room_id[:10], type(exc).__name__)
                 return False
 
-    async def _record_astrbot_assistant(self, room: RoomSession, bot_text: str) -> bool:
-        """Append an assistant-only room comment to the AstrBot conversation.
-
-        Native rooms already sync through ``native_transcripts.delivered_output``;
-        this path covers the compatibility room where auto watch comments would
-        otherwise stay inside ``room.watch_events`` and never reach the QQ
-        conversation that the next normal reply reads.
-        """
-        async with room.conversation_lock:
-            try:
-                manager, unified_origin, conversation_id = await self._resolve_astrbot_conversation(room)
-                get_conversation = getattr(manager, 'get_conversation', None) if manager is not None else None
-                update_conversation = getattr(manager, 'update_conversation', None) if manager is not None else None
-                if (not unified_origin or not conversation_id
-                        or not callable(get_conversation) or not callable(update_conversation)):
-                    return False
-                conversation = await get_conversation(unified_origin, conversation_id, create_if_not_exists=False)
-                if conversation is None:
-                    return False
-                history = self._conversation_history_items(conversation)
-                await update_conversation(unified_origin, conversation_id,
-                    history=[*history, {'role': 'assistant', 'content': str(bot_text or '').strip()}])
-                logger.info('[TogetherCompanion] 已同步观影评论到 AstrBot 对话记录: room=%s conversation=%s',
-                            room.room_id[:10], conversation_id[:10])
-                return True
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning('[TogetherCompanion] 观影评论同步失败: %s', exc, exc_info=True)
-                return False
 
     def _is_multi_user_room(self, room: RoomSession) -> bool:
         members = self._ensure_room_members(room)
@@ -569,7 +561,7 @@ class TogetherActivityMethods:
                 return None
             return RoomContext(session, application, context)
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 解析共同经历 V2 上下文降级: %s', _single_line(exc, 140))
+            logger.debug('[TogetherCompanion] 解析共同经历 V2 上下文降级: %s', type(exc).__name__)
             return None
 
     @staticmethod
@@ -594,7 +586,7 @@ class TogetherActivityMethods:
                 authorize(context)
             return True
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 共同经历 V2 授权未通过，已拦截沉淀: %s', _single_line(exc, 140))
+            logger.debug('[TogetherCompanion] 共同经历 V2 授权未通过，已拦截沉淀: %s', type(exc).__name__)
             return False
 
     def _persist_v2_shared_experience(
@@ -670,7 +662,7 @@ class TogetherActivityMethods:
                 saved_revision = int(receipt.get('revision') or next_revision)
             except Exception as exc:
                 logger.warning('[TogetherCompanion] 共同经历写入 V2 经历视图降级: room=%s error=%s',
-                               room.room_id[:10], _single_line(exc, 160))
+                               room.room_id[:10], type(exc).__name__)
         awareness = getattr(application, 'cross_window', None) or getattr(getattr(application, 'messages', None), 'cross_window', None)
         runtime = getattr(application, 'runtime', None)
         if awareness is not None and runtime is not None and short_topic:
@@ -685,7 +677,7 @@ class TogetherActivityMethods:
                     )
             except Exception as exc:
                 logger.warning('[TogetherCompanion] 共同经历写入 V2 在场摘要降级: room=%s error=%s',
-                               room.room_id[:10], _single_line(exc, 160))
+                               room.room_id[:10], type(exc).__name__)
         return saved_revision
 
     async def _push_external_shared_experience(
@@ -738,7 +730,9 @@ class TogetherActivityMethods:
             persona_id = sanitize_memory_push_id(getattr(room.native_v2, 'persona_id', ''), limit=96)
         else:
             platform_ids = self._astrbot_conversation_platform_ids()
-            platform = platform_ids[0] if platform_ids else ''
+            if len(platform_ids) != 1:
+                return None
+            platform = platform_ids[0]
             persona_id = sanitize_memory_push_id(getattr(self, 'persona_id', ''), limit=96)
         if persona_id == '[%None]':
             persona_id = ''
@@ -885,7 +879,7 @@ class TogetherActivityMethods:
                 )
                 await asyncio.to_thread(record_shared_activity_diary_seed, application.runtime, seed)
             except Exception:
-                logger.debug('[TogetherCompanion] 共同经历日记种子写入跳过', exc_info=True)
+                logger.debug('[TogetherCompanion] 共同经历日记种子写入跳过')
         await self._push_external_shared_experience(resolved, room, summary=summary, now=now, epoch=epoch)
         room.shared_experience_last_fingerprint = fingerprint
         room.shared_experience_epoch = epoch
@@ -911,7 +905,7 @@ class TogetherActivityMethods:
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
-                logger.debug('[TogetherCompanion] 后台联动任务失败: %s', exc)
+                logger.debug('[TogetherCompanion] 后台联动任务失败: %s', type(exc).__name__)
         task.add_done_callback(finish)
 
     def _companion_scene_cached(self, user_id: str) -> dict[str, Any]:
@@ -1030,6 +1024,11 @@ class TogetherActivityMethods:
             return payload
         spoken = self._spoken_text(text)
         _display_spoken, visible_text = self._split_tts_payload(display_text or text)
+        turn = current_turn(room)
+        if turn and turn.text_only:
+            if visible_text:
+                await send({'type': 'bot_text', 'text': visible_text, 'source': display_source})
+            return False
         direct_model_speech = bool(room.mode == 'call' and re.search('<(?:pc[_-]?tts|t{2,}s)\\b[^>]*>.*?</(?:pc[_-]?tts|t{2,}s)\\s*>', str(text or ''), flags=re.IGNORECASE | re.DOTALL))
         if room.mode == 'watch' and (not room.watch_tts_enabled):
             if visible_text:
@@ -1087,7 +1086,7 @@ class TogetherActivityMethods:
             delivered = await send(with_action({'type': 'audio', 'mime': mime_type, 'data': base64.b64encode(audio_bytes).decode('ascii'), 'text': delivered_text, 'language': browser_language, 'display_text': visible_text, 'source': display_source}))
             if delivered is False:
                 logger.warning('[TogetherCompanion] TTS 已生成但音频未送达，将在房间恢复后通过历史文本补发: room=%s', room.room_id[:10])
-            logger.info('[TogetherCompanion] TTS 完成: room=%s provider=%s elapsed=%dms bytes=%s path=%s', room.room_id[:10], self._provider_label(provider), int((time.perf_counter() - synthesis_started_at) * 1000), len(audio_bytes), path.name)
+            logger.info('[TogetherCompanion] TTS 完成: room=%s provider=%s elapsed=%dms bytes=%s', room.room_id[:10], self._provider_label(provider), int((time.perf_counter() - synthesis_started_at) * 1000), len(audio_bytes))
             return bool(action)
         except asyncio.CancelledError:
             logger.info('[TogetherCompanion] TTS 已取消: room=%s provider=%s elapsed=%dms', room.room_id[:10], self._provider_label(provider), int((time.perf_counter() - synthesis_started_at) * 1000))
@@ -1098,7 +1097,7 @@ class TogetherActivityMethods:
                     pass
             raise
         except Exception as exc:
-            error_text = _single_line(exc, 240) or exc.__class__.__name__
+            error_text = type(exc).__name__
             logger.warning('[TogetherCompanion] TTS 合成失败: room=%s provider=%s elapsed=%dms error=%s', room.room_id[:10], self._provider_label(provider), int((time.perf_counter() - synthesis_started_at) * 1000), error_text)
             if room.mode == 'watch' and (not room.watch_tts_enabled) and visible_text:
                 await send({'type': 'bot_text', 'text': visible_text, 'source': display_source})

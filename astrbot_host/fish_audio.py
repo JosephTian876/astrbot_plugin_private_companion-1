@@ -1,7 +1,6 @@
 """Voice model capabilities and the shared direction dispatcher at the native Provider boundary."""
 
 import asyncio
-from random import uniform
 import re
 
 from companion_v2.conversation.asmr_adapters import classify_fish_model_family
@@ -243,7 +242,6 @@ class S3ProHTTPError(RuntimeError):
         super().__init__(f"Fish Audio S3 Pro HTTP {status_code}")
 
 
-_S3_PRO_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS = 20.0
 
 
@@ -358,8 +356,7 @@ async def synthesize_s3_pro(
     max_bytes,
     read_idle_timeout: float | None = DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS,
 ):
-    """Send the S3 request with pooled connection reuse, per-chunk idle timeout, and retries."""
-    import httpx
+    """Send once. The voice coordinator owns the sole pre-connect retry budget."""
     from httpx import AsyncClient, Headers
     import ormsgpack
 
@@ -372,38 +369,21 @@ async def synthesize_s3_pro(
     headers = Headers(provider.headers)
     headers.update({"model": model, "content-type": "application/msgpack"})
     body = ormsgpack.packb(payload)
-    retryable_errors = (
-        httpx.ConnectError,
-        httpx.ConnectTimeout,
-        httpx.ReadTimeout,
-        httpx.RemoteProtocolError,
-        StreamReadIdleTimeoutError,
-    )
     client, ephemeral = _get_or_create_s3_pro_client(
         provider, AsyncClient, read_idle_timeout=read_idle_timeout
     )
     try:
-        for retry_delay in (0.4, 0.8, None):
-            try:
-                async with client.stream("POST", "/tts", headers=headers, content=body) as response:
-                    status = response.status_code
-                    if status == 200:
-                        if not response.headers.get("content-type", "").lower().startswith("audio/"):
-                            raise ValueError("Fish Audio S3 Pro returned an unexpected content type")
-                        audio = bytearray()
-                        async for chunk in iter_bytes_with_idle_timeout(
-                            response, read_idle_timeout=read_idle_timeout
-                        ):
-                            audio.extend(chunk[:max_bytes + 1 - len(audio)])
-                            if len(audio) > max_bytes:
-                                break
-                        return bytes(audio)
-                    if status not in _S3_PRO_RETRYABLE_STATUSES or retry_delay is None:
-                        raise S3ProHTTPError(status)
-            except retryable_errors:
-                if retry_delay is None:
-                    raise
-            await asyncio.sleep(retry_delay * uniform(0.8, 1.2))
+        async with client.stream("POST", "/tts", headers=headers, content=body) as response:
+            if response.status_code != 200:
+                raise S3ProHTTPError(response.status_code)
+            if not response.headers.get("content-type", "").lower().startswith("audio/"):
+                raise ValueError("Fish Audio S3 Pro returned an unexpected content type")
+            audio = bytearray()
+            async for chunk in iter_bytes_with_idle_timeout(response, read_idle_timeout=read_idle_timeout):
+                audio.extend(chunk[:max_bytes + 1 - len(audio)])
+                if len(audio) > max_bytes:
+                    break
+            return bytes(audio)
     finally:
         if ephemeral:
             await client.aclose()

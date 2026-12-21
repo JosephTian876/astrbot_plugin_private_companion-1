@@ -23,7 +23,7 @@ from companion_v2.proactive.news_context import (INSTRUCTION as NEWS_INSTRUCTION
                                                  ConversationNewsContext)
 from .reaction_configuration import read_settings as read_reaction_settings
 from .reaction_configuration import read_snapshot as read_reaction_configuration
-from .reactions import ReactionLibrary, INSTRUCTION
+from .reactions import ReactionLibrary
 from .reaction_preferences import ReactionPreferences
 from .style_vector_index import StyleVectorIndex
 logger = logging.getLogger(__name__)
@@ -573,6 +573,7 @@ class SemanticService:
                 async with self.locks.setdefault(key, asyncio.Lock()):
                     for kind in ("facts", "sources", "experiences", "all"):
                         await self.memory.backfill(context, kind)
+                    self.errors.pop("memory_backfill", None)
             except Exception as exc:
                 self.errors["memory_backfill"] = getattr(exc, "code", type(exc).__name__)
             finally:
@@ -1056,8 +1057,8 @@ class SemanticService:
         self.gateway.clear()
         self.store.close()
 
-    async def configure(self, changes, revision):
-        result = self.store.configure(changes, revision)
+    async def configure(self, changes, revision, *, reset=()):
+        result = self.store.configure(changes, revision, reset=reset)
         tasks = tuple(self.background.values())
         for task in tasks:
             task.cancel()
@@ -1077,6 +1078,34 @@ class SemanticService:
         self._record_reaction_collection_success()
         self._clear_provider_circuits()
         return result
+
+    def peek_life_vectors(self, context, query, candidates, *, query_vector=None):
+        """Read only vectors for the current semantic owner and embedding binding."""
+        if not query or not candidates:
+            return None, {}
+        cfg = self.store.settings()
+        if not cfg.get("enabled"):
+            return None, {}
+        owner = self.owner(context)
+        provider = str(cfg.get("embedding_provider") or "").strip()
+        binding = self.gateway.port.binding(provider, "embedding")
+        cache = self.gateway.cache
+
+        def lookup(text):
+            return cache.get((owner, binding, digest(text)))
+
+        if query_vector is None:
+            query_vector = lookup(query)
+        if query_vector is None:
+            return None, {}
+        vectors = {}
+        for candidate in candidates:
+            vector = lookup(candidate.sentence)
+            if vector is None and candidate.title:
+                vector = lookup(f"{candidate.title} {candidate.sentence}")
+            if vector is not None:
+                vectors[candidate.sentence_hash] = vector
+        return query_vector, vectors
 
     def peek_style_query_vector(self, context, query_text, *, owner_key=None):
         """Synchronously read a cached query embedding for style recall with zero API calls."""

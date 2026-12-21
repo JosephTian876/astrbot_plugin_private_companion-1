@@ -157,7 +157,7 @@ window.CompanionAppearancePage = (() => {
        喂给它。于是「色卡里画出来的」就是「选中后真实的」，
        不需要另抄一份色值——抄一份就会在两处之间漂移。 */
     return `<button type="button" class="ap-theme${active ? " active" : ""}"
-      data-ap-theme="${esc(item.id)}" aria-pressed="${active}">
+      data-search-key="appearance.theme" data-ap-theme="${esc(item.id)}" aria-pressed="${active}">
       <span class="ap-theme-swatch" data-theme="${esc(item.id)}" aria-hidden="true">
         <i class="ap-sw-bar"></i><i class="ap-sw-panel"></i><i class="ap-sw-line"></i><i class="ap-sw-line short"></i>
         <i class="ap-sw-dot"></i>
@@ -184,7 +184,7 @@ window.CompanionAppearancePage = (() => {
       <div class="ap-switch-row">
         <span><b>跟随小屋光照</b><small>小屋昼夜变化时自动切换主题。</small></span>
         <button type="button" class="ap-switch${state.followLight ? " on" : ""}" role="switch"
-          aria-checked="${state.followLight}" data-ap-follow aria-label="跟随小屋光照"></button>
+          data-search-key="followLight" aria-checked="${state.followLight}" data-ap-follow aria-label="跟随小屋光照"></button>
       </div>
     </section>`;
   }
@@ -198,7 +198,7 @@ window.CompanionAppearancePage = (() => {
         <div class="ap-dim">
           <div class="ap-dim-copy"><b>${label}</b><small>${hint}</small></div>
           <div class="ap-seg" role="group" aria-label="${label}">
-            ${options.map(([value, text]) => `<button type="button" data-ap-dim="${name}"
+            ${options.map(([value, text]) => `<button type="button" data-search-key="appearance.${name}" data-ap-dim="${name}"
               data-ap-value="${value}" aria-pressed="${state[name] === value}"
               class="${state[name] === value ? "active" : ""}">${text}</button>`).join("")}
           </div>
@@ -215,17 +215,17 @@ window.CompanionAppearancePage = (() => {
       <div class="ap-switch-row">
         <span><b>精简私聊视图</b><small>收起群聊、手机和高阶设置入口。可在这里切回完整视图。</small></span>
         <button type="button" class="ap-switch${state.simplePrivate ? " on" : ""}" role="switch"
-          aria-checked="${state.simplePrivate}" data-ap-simple-private aria-label="精简私聊视图"></button>
+          data-search-key="simplePrivate" aria-checked="${state.simplePrivate}" data-ap-simple-private aria-label="精简私聊视图"></button>
       </div>
       <div class="ap-switch-row">
         <span><b>精简视图保留群聊总开关</b><small>开启精简私聊视图时，仍在左侧保留「决策（含群聊自主参与总开关）」与「群聊」入口。</small></span>
         <button type="button" class="ap-switch${state.simplePrivateShowGroup ? " on" : ""}" role="switch"
-          aria-checked="${state.simplePrivateShowGroup}" data-ap-simple-private-group aria-label="精简视图保留群聊总开关"></button>
+          data-search-key="simplePrivateShowGroup" aria-checked="${state.simplePrivateShowGroup}" data-ap-simple-private-group aria-label="精简视图保留群聊总开关"></button>
       </div>
       <div class="ap-switch-row">
         <span><b>放大辅助文字</b><small>放大说明与详情文字。</small></span>
         <button type="button" class="ap-switch${state.largeText ? " on" : ""}" role="switch"
-          aria-checked="${state.largeText}" data-ap-large aria-label="放大辅助文字"></button>
+          data-search-key="largeText" aria-checked="${state.largeText}" data-ap-large aria-label="放大辅助文字"></button>
       </div>
       <div class="ap-switch-row">
         <span><b>小屋角色动画</b><small>角色功能尚处于探索阶段，目前效果不佳。</small></span>
@@ -234,7 +234,7 @@ window.CompanionAppearancePage = (() => {
       <div class="ap-switch-row">
         <span><b>关闭 3D 小屋场景渲染（仅保留轻量文字入口）</b><small>仅在当前浏览器关闭首页 3D 画布，全部设置页与管理接口照常可用，随时可恢复、无需重载插件。</small></span>
         <button type="button" class="ap-switch${state.liteRoom3D ? " on" : ""}" role="switch"
-          aria-checked="${state.liteRoom3D}" data-ap-lite-3d aria-label="关闭 3D 小屋场景渲染（仅保留轻量文字入口）"></button>
+          data-search-key="liteRoom3D" aria-checked="${state.liteRoom3D}" data-ap-lite-3d aria-label="关闭 3D 小屋场景渲染（仅保留轻量文字入口）"></button>
       </div>
       <div class="ap-switch-row">
         <span><b>可选模块</b><small>下载、更新或移除角色动画工作台和 MiSans 字体。</small></span>
@@ -983,5 +983,5 @@ window.CompanionAppearancePage = (() => {
     },
   ]);
 
-  return {mount, unmount, refresh};
+  return {mount, unmount, refresh, displayDimensions:DIMENSIONS};
 })();

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import math
@@ -969,7 +969,7 @@ def build_group_topic_card(
     max_chars: int = MAX_GROUP_TOPIC_CARD_CHARS,
 ) -> RollingGroupTopicCard:
     """Build a 5-bucket rolling group topic card from raw messages without replaying tools/thoughts."""
-    dialogue_lines: list[str] = []
+    dialogue_lines: list[tuple[str, bool]] = []
     for msg in messages:
         if not isinstance(msg, Mapping) or is_compaction_summary_message(msg):
             continue
@@ -979,7 +979,7 @@ def build_group_topic_card(
         visible = _strip_non_dialogue_text(msg)
         if not visible:
             continue
-        dialogue_lines.append(visible)
+        dialogue_lines.append((visible, msg.get("pending") is True))
 
     prev_topics = list(getattr(previous_summary, "topics", ()) or ())
     prev_bg = _clean_line(getattr(previous_summary, "background", "") or "", limit=100)
@@ -991,26 +991,17 @@ def build_group_topic_card(
     )
     prev_version = int(getattr(previous_summary, "version", 0) or 0)
 
-    # Extract concise dialogue highlights purely structurally (zero NLP wordlists).
-    new_topics: list[str] = []
-    new_pending: list[str] = []
-    new_progress: list[str] = []
-    for line in dialogue_lines:
-        snippet = _clean_line(line, limit=44)
-        if not snippet:
-            continue
-        if snippet.endswith(("?", "？")):
-            new_pending.append(snippet)
-        else:
-            new_progress.append(snippet)
-        if len(new_topics) < 4:
-            new_topics.append(_clean_line(line, limit=28))
-
-    merged_topics = _clean_items([*prev_topics, *new_topics], max_items=4, item_limit=36)
-    merged_progress = _clean_items([*prev_progress, *new_progress[-3:]], max_items=3, item_limit=52)
-    merged_pending = _clean_items([*prev_pending, *new_pending[-2:]], max_items=3, item_limit=52)
+    # New observations must be able to displace old highlights. A question
+    # mark alone is not evidence of unfinished work or an agreement.
+    recent = list(reversed(dialogue_lines))
+    new_topics = [_clean_line(text, limit=28) for text, _ in recent]
+    new_pending = [_clean_line(text, limit=44) for text, pending in recent if pending]
+    new_progress = [_clean_line(text, limit=44) for text, pending in recent if not pending]
+    merged_topics = _clean_items([*new_topics, *prev_topics], max_items=4, item_limit=36)
+    merged_progress = _clean_items([*new_progress, *prev_progress], max_items=3, item_limit=52)
+    merged_pending = _clean_items([*new_pending, *prev_pending], max_items=3, item_limit=52)
     merged_agreements = _clean_items(prev_agreements, max_items=3, item_limit=52)
-    bg = prev_bg or (_clean_line(dialogue_lines[0], limit=80) if dialogue_lines else "")
+    bg = _clean_line(dialogue_lines[0][0], limit=80) if dialogue_lines else prev_bg
 
     card = RollingGroupTopicCard(
         topics=merged_topics,
@@ -1026,55 +1017,101 @@ def build_group_topic_card(
     return card
 
 
-class GroupTopicCardCache:
-    """Thread-safe bounded per-group cache for incremental 5-bucket ``RollingGroupTopicCard``."""
+@dataclass
+class _TopicWindow:
+    # Only the recent visible snippets are needed to rebuild after revocation.
+    snippets: OrderedDict = field(default_factory=OrderedDict)
+    sequence: int = 0
+    count: int = 0
+    revision: int = 0
+    card: RollingGroupTopicCard | None = None
 
-    def __init__(self, *, max_groups: int = 256) -> None:
-        self._max_groups = max(16, int(max_groups))
+    def refresh(self):
+        self.revision += 1
+        self.card = None
+
+    def read(self):
+        if self.card is None and self.snippets:
+            card = build_group_topic_card(tuple(self.snippets.values()))
+            self.card = replace(card, message_count=self.count, version=self.revision)
+        return self.card
+
+
+class GroupTopicCardCache:
+    """Keep each window, its source cursor and its retractable excerpts together."""
+
+    def __init__(self, *, max_groups: int = 256, live_observations=False) -> None:
+        self._max_groups = max(1, int(max_groups))
         self._lock = threading.RLock()
-        self._cards: OrderedDict[str, RollingGroupTopicCard] = OrderedDict()
+        self._windows: OrderedDict[str, _TopicWindow] = OrderedDict()
+        self.live_observations = live_observations
 
     def get(self, group_key: str) -> RollingGroupTopicCard | None:
         key = str(group_key or "").strip()
-        if not key:
-            return None
         with self._lock:
-            card = self._cards.get(key)
-            if card is not None:
-                self._cards.move_to_end(key)
-            return card
+            window = self._windows.get(key)
+            if window is None:
+                return None
+            self._windows.move_to_end(key)
+            return window.read()
 
-    def update(
-        self,
-        group_key: str,
-        evicted_messages: Sequence[Mapping[str, Any]],
-        *,
-        max_chars: int = MAX_GROUP_TOPIC_CARD_CHARS,
-    ) -> RollingGroupTopicCard | None:
-        key = str(group_key or "").strip()
-        if not key or not evicted_messages:
-            return self.get(key)
+    def append(self, key, messages):
+        if not key or not messages:
+            return
         with self._lock:
-            previous = self._cards.get(key)
-            card = build_group_topic_card(
-                evicted_messages,
-                previous_summary=previous,
-                max_chars=max_chars,
-            )
-            if not card.render(max_chars=max_chars):
-                return previous
-            self._cards[key] = card
-            self._cards.move_to_end(key)
-            while len(self._cards) > self._max_groups:
-                self._cards.popitem(last=False)
-            return card
+            window = self._windows.setdefault(key, _TopicWindow())
+            self._windows.move_to_end(key)
+            while len(self._windows) > self._max_groups:
+                self._windows.popitem(last=False)
+            changed = False
+            for item in messages:
+                sequence = item.get("sequence") or window.sequence + 1
+                if sequence <= window.sequence:
+                    continue
+                window.sequence = sequence
+                role = item.get("role")
+                if role not in ("user", "assistant", "model") or is_compaction_summary_message(item):
+                    continue
+                text = _strip_non_dialogue_text(item)
+                if not text:
+                    continue
+                source = (item.get("speaker_id"), item.get("event_id") or sequence)
+                if source in window.snippets:
+                    continue
+                window.snippets[source] = {"role": role, "content": text, "pending": item.get("pending") is True}
+                if len(window.snippets) > 16:
+                    window.snippets.popitem(last=False)
+                window.count += 1
+                changed = True
+            if changed:
+                window.refresh()
+
+    def update(self, group_key, evicted_messages, *, max_chars=MAX_GROUP_TOPIC_CARD_CHARS):
+        key = str(group_key or "").strip()
+        self.append(key, evicted_messages)
+        return self.get(key)
+
+    def settle(self, key, message_id, *, withdrawn=False):
+        with self._lock:
+            window = self._windows.get(key)
+            if not window:
+                return
+            for source, snippet in tuple(window.snippets.items()):
+                if source[1] != message_id:
+                    continue
+                if withdrawn:
+                    del window.snippets[source]
+                    window.count -= 1
+                else:
+                    snippet["pending"] = False
+                window.refresh()
 
     def clear(self, group_key: str | None = None) -> None:
         with self._lock:
             if group_key is None:
-                self._cards.clear()
+                self._windows.clear()
             else:
-                self._cards.pop(str(group_key).strip(), None)
+                self._windows.pop(str(group_key).strip(), None)
 
 
 __all__ = [

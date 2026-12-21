@@ -24,7 +24,9 @@ from .models import GrowthKind, GrowthState
 KIND = "role.growth.progress"
 OWNER = "role.growth.progress"
 CURSOR_PREFIX = "role.growth.progress.cursor.v1:"
+ATTEMPT_PREFIX = "role.growth.progress.attempt.v1:"
 BATCH_LIMIT = 10
+MAX_BATCH_RETRY_ITEMS = 20
 GROWTH_BUDGET_SECONDS = 180
 GROWTH_MARGIN_SECONDS = 30
 GROWTH_PROVIDER_TIMEOUT_SECONDS = GROWTH_BUDGET_SECONDS - GROWTH_MARGIN_SECONDS
@@ -76,17 +78,22 @@ def _parse_json_object(raw):
     return value
 
 
+def _validated_target(value, references):
+    target, note = value["growth_id"], value["progress_note"]
+    if type(target) is not str or target not in references:
+        raise TaskError("growth_progress_unknown_target", "select an original active target")
+    if type(note) is not str or not note.strip() or len(note) > 8192:
+        raise TaskError("growth_progress_note_invalid", "a bounded progress note is required")
+    return target, note.strip()
+
+
 def parse_progress(raw, references):
     value = _parse_json_object(raw)
     if set(value) != {"growth_id", "progress_note"}:
-        raise TaskError("growth_progress_output_invalid", "growth progress fields changed")
+        raise TaskError("growth_progress_fields_invalid", "growth progress fields changed")
     if value == {"growth_id": None, "progress_note": None}:
         return None
-    if (type(value["growth_id"]) is not str or value["growth_id"] not in references
-            or type(value["progress_note"]) is not str
-            or not value["progress_note"].strip() or len(value["progress_note"]) > 8192):
-        raise TaskError("growth_progress_output_invalid", "growth progress must select an original active target")
-    return value["growth_id"], value["progress_note"].strip()
+    return _validated_target(value, references)
 
 
 def parse_batch_progress(raw, *, receipt_operations, target_references, valid_targets_by_operation=None):
@@ -99,18 +106,15 @@ def parse_batch_progress(raw, *, receipt_operations, target_references, valid_ta
         matched = {}
         for item in items:
             if type(item) is not dict or set(item) != {"operation_id", "growth_id", "progress_note"}:
-                raise TaskError("growth_progress_output_invalid", "growth progress match fields changed")
+                raise TaskError("growth_progress_fields_invalid", "growth progress match fields changed")
             operation_id = item["operation_id"]
-            growth_id = item["growth_id"]
-            note = item["progress_note"]
-            if type(operation_id) is not str or operation_id not in allowed_ops or operation_id in matched:
-                raise TaskError("growth_progress_output_invalid", "growth progress match must name each receipt at most once")
+            if type(operation_id) is not str or operation_id not in allowed_ops:
+                raise TaskError("growth_progress_unknown_receipt", "receipt was not supplied")
+            if operation_id in matched:
+                raise TaskError("growth_progress_duplicate_receipt", "receipt has a previous match")
             allowed_targets = (valid_targets_by_operation.get(operation_id, ())
                                if valid_targets_by_operation is not None else target_references)
-            if (type(growth_id) is not str or growth_id not in allowed_targets
-                    or type(note) is not str or not note.strip() or len(note) > 8192):
-                raise TaskError("growth_progress_output_invalid", "growth progress must select an original active target")
-            matched[operation_id] = (growth_id, note.strip())
+            matched[operation_id] = _validated_target(item, allowed_targets)
         return matched
     if len(allowed_ops) == 1 and set(value) == {"growth_id", "progress_note"}:
         only_op = next(iter(allowed_ops))
@@ -118,7 +122,7 @@ def parse_batch_progress(raw, *, receipt_operations, target_references, valid_ta
                            if valid_targets_by_operation is not None else target_references)
         selected = parse_progress(raw, allowed_targets)
         return {only_op: selected} if selected is not None else {}
-    raise TaskError("growth_progress_output_invalid", "growth progress batch fields changed")
+    raise TaskError("growth_progress_fields_invalid", "growth progress batch fields changed")
 
 
 class GrowthProgressService:
@@ -151,6 +155,151 @@ class GrowthProgressService:
     @staticmethod
     def batch_identifier(context, operation_ids):
         return "growth-progress-batch:" + digest([context.scope, context.role_binding.role, tuple(operation_ids)])
+
+    @staticmethod
+    def retry_identifier(context, task_id):
+        return "growth-progress-retry:" + digest([context.key, task_id])
+
+    @staticmethod
+    def _attempt_key(task_id):
+        return ATTEMPT_PREFIX + task_id
+
+    def _record_attempt(self, connection, *, task_id, context, job):
+        items = job["items"] if job.get("batch") else (job,)
+        metadata = {
+            "schema": "growth.progress.attempt.v1",
+            "task_id": task_id,
+            "context_key": context.key,
+            "owner_key": digest(self.growth.owner(context)),
+            "scope_key": digest(context.scope),
+            "batch": bool(job.get("batch")),
+            "items": [
+                {
+                    "stream": item["stream"],
+                    "operation_id": item["operation_id"],
+                    "receipt_hash": item["receipt_hash"],
+                    "at": stamp(item["at"]),
+                }
+                for item in items
+            ],
+            "target_revisions": [
+                {"growth_id": target["growth_id"], "revision": target["revision"]}
+                for target in job["targets"]
+            ],
+            "request_ref": digest(job),
+            "retry_of": job.get("retry_of"),
+            "created_at": stamp(job["at"]),
+        }
+        connection.execute(
+            """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (self._attempt_key(task_id), encode(metadata)),
+        )
+
+    def read_attempt_metadata(self, context, task_id):
+        if type(task_id) is not str or not task_id.strip() or len(task_id) > 512:
+            return None
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (self._attempt_key(task_id),),
+        )
+        if row is None:
+            return None
+        try:
+            doc = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return None
+        if (type(doc) is not dict or doc.get("schema") != "growth.progress.attempt.v1"
+                or doc.get("task_id") != task_id
+                or doc.get("context_key") != context.key
+                or doc.get("owner_key") != digest(self.growth.owner(context))
+                or doc.get("scope_key") != digest(context.scope)):
+            return None
+        return doc
+
+    def inspect_failure(self, context, task_id):
+        """Return prose-free status and retry eligibility for one failed/unresolved progress attempt."""
+        attempt = self.read_attempt_metadata(context, task_id)
+        if attempt is None:
+            return None
+        task_row = self.runtime.read_one(
+            "SELECT task_id, state, updated_at, record_json FROM execution_tasks WHERE task_id = ? AND origin_key = ?",
+            (task_id, context.key),
+        )
+        if task_row is None:
+            return None
+        try:
+            task = require(self.tasks.read(context, task_id))
+        except TaskError:
+            return None
+        if task.spec.kind != KIND:
+            return None
+        op_outcome = self.operations.get(task_id)
+        op_accepted = (
+            op_outcome.is_success
+            and op_outcome.unwrap().operation.owner == OWNER
+            and op_outcome.unwrap().operation.scope == context.scope
+            and op_outcome.unwrap().state is OperationState.ACCEPTED
+        )
+        unresolved_call = self.runtime.read_one(
+            """SELECT 1 FROM model_calls WHERE task_id = ?
+               AND state IN ('reserved','dispatched','unknown') LIMIT 1""",
+            (task_id,),
+        ) is not None
+        slot_held = self.runtime.read_one(
+            "SELECT 1 FROM execution_attempts WHERE task_id = ? AND slot_held = 1 LIMIT 1",
+            (task_id,),
+        ) is not None
+        retry_id = self.retry_identifier(context, task_id)
+        already_retried = self.operations.get(retry_id).is_success
+        owner_key = digest(self.growth.owner(context))
+        scope_key = digest(context.scope)
+        items = attempt.get("items") or ()
+        reviewed_already = False
+        for item in items:
+            if self.runtime.read_one(
+                """SELECT 1 FROM role_growth_progress_reviews
+                   WHERE owner_key = ? AND scope_key = ? AND receipt_operation_id = ? LIMIT 1""",
+                (owner_key, scope_key, item["operation_id"]),
+            ) is not None:
+                reviewed_already = True
+                break
+        batch_items_accepted = True
+        if attempt.get("batch"):
+            for item in items:
+                item_op = self.operations.get(self.identifier(context, item["operation_id"]))
+                if not item_op.is_success or item_op.unwrap().state is not OperationState.ACCEPTED:
+                    batch_items_accepted = False
+                    break
+        blocked_reason = None
+        if attempt.get("retry_of"):
+            blocked_reason = "already_retry_attempt"
+        elif already_retried:
+            blocked_reason = "already_retried"
+        elif unresolved_call or slot_held or task.state == "uncertain" or task.effect != "none":
+            blocked_reason = "unresolved_model_attempt"
+        elif task.state != "failed" or task.operation_id is not None:
+            blocked_reason = "not_settled_failure"
+        elif reviewed_already:
+            blocked_reason = "review_already_recorded"
+        elif not op_accepted or not batch_items_accepted:
+            blocked_reason = "operation_not_pending"
+        return {
+            "task_id": task_id,
+            "state": task.state,
+            "effect": task.effect,
+            "reason": task.reason,
+            "batch": bool(attempt.get("batch")),
+            "item_count": len(items),
+            "streams": sorted({str(item.get("stream") or "") for item in items if item.get("stream")}),
+            "target_count": len(attempt.get("target_revisions") or ()),
+            "request_ref": task.spec.request_ref,
+            "created_at": attempt.get("created_at"),
+            "updated_at": task_row["updated_at"],
+            "retry_task_id": retry_id if already_retried else None,
+            "retryable": blocked_reason is None,
+            "blocked_reason": blocked_reason,
+        }
 
     def _bound(self, context, instruction):
         bound = self.app.state_maintenance.bindings.get(context.key)
@@ -241,12 +390,184 @@ class GrowthProgressService:
         job = self.prepare(context, instruction, stream, operation_id)
         if job is None:
             return {"state": "no_active_target", "task_id": identifier}
-        with self.runtime.transaction():
+        return await self._submit(context, job, identifier)
+
+    async def retry(self, context, instruction, stream, operation_id, *, retry_of):
+        """A deliberate retry of a known failed single review, never called by the scanner."""
+        if self.closed:
+            raise TaskError("growth_progress_closed", "progress worker is stopped")
+        if KIND not in self.gateway.router.profiles:
+            raise TaskError("model_task_unregistered", "growth progress needs its background profile")
+        await self.guard(context, instruction)
+        identifier = self.identifier(context, operation_id)
+        if retry_of != identifier:
+            raise TaskError("growth_progress_receipt_changed", "select the original failed review")
+        retry_id = self.retry_identifier(context, identifier)
+        if self.operations.get(retry_id).is_success:
+            return {"state": "already_attempted", "task_id": retry_id}
+        job = self.prepare(context, instruction, stream, operation_id)
+        if job is None:
+            raise TaskError("growth_progress_target_changed", "the original target is no longer available")
+        job["retry_of"] = retry_of
+        return await self._submit(context, job, retry_id)
+
+    async def retry_failed(self, context, instruction, *, retry_of):
+        """Explicitly retry one settled failed single or batch review, preserving original fingerprints."""
+        from datetime import datetime
+
+        if self.closed:
+            raise TaskError("growth_progress_closed", "progress worker is stopped")
+        if KIND not in self.gateway.router.profiles:
+            raise TaskError("model_task_unregistered", "growth progress needs its background profile")
+        await self.guard(context, instruction)
+        attempt = self.read_attempt_metadata(context, retry_of)
+        if attempt is None:
+            raise TaskError("growth_progress_retry_unavailable", "the prior failed attempt cannot be reconstructed")
+        if attempt.get("retry_of"):
+            raise TaskError("growth_progress_retry_unavailable", "retry attempts cannot be chained automatically")
+        retry_id = self.retry_identifier(context, retry_of)
+        if self.operations.get(retry_id).is_success:
+            return {"state": "already_attempted", "task_id": retry_id}
+        items = attempt.get("items") or ()
+        if not items:
+            raise TaskError("growth_progress_retry_unavailable", "the prior attempt has no valid receipts")
+        if not attempt.get("batch"):
+            only = items[0]
+            return await self.retry(context, instruction, only["stream"], only["operation_id"], retry_of=retry_of)
+
+        prepared_items = []
+        item_ids = []
+        original_item_timestamps = []
+        for entry in items:
+            stream, op_id, expected_hash = entry["stream"], entry["operation_id"], entry["receipt_hash"]
+            item_job = self.prepare(context, instruction, stream, op_id)
+            if item_job is None:
+                raise TaskError("growth_progress_target_changed", "the original target is no longer available")
+            if item_job["receipt_hash"] != expected_hash:
+                raise TaskError("growth_progress_receipt_changed", "completed receipt changed or was withdrawn")
+            prepared_items.append(item_job)
+            item_ids.append(self.identifier(context, op_id))
+            original_item_timestamps.append(datetime.fromisoformat(entry["at"]))
+        batch_at = max(item["at"] for item in prepared_items)
+        merged_targets = {}
+        for item in prepared_items:
+            for target in item["targets"]:
+                merged_targets.setdefault(target["growth_id"], target)
+        batch_job = {
+            "batch": True,
+            "context": context,
+            "instruction": instruction,
+            "at": batch_at,
+            "items": tuple(prepared_items),
+            "item_ids": tuple(item_ids),
+            "targets": tuple(merged_targets.values()),
+            "retry_of": retry_of,
+        }
+        with self.runtime.transaction() as connection:
+            self._check_failed_batch_review(context, batch_job, original_item_timestamps=original_item_timestamps)
+            reservation = require(self.operations.reserve(
+                OperationRef(retry_id, OWNER, context.scope, VersionRef(retry_id, 1), retry_id),
+                parameter_hash=digest([context.key, [(i["stream"], i["operation_id"]) for i in prepared_items], retry_of]),
+                observed_at=batch_at,
+            ))
+            if reservation.replayed:
+                return {"state": "already_attempted", "task_id": retry_id}
+            self._record_attempt(connection, task_id=retry_id, context=context, job=batch_job)
+            self.pending[retry_id] = batch_job
+            try:
+                require(self.tasks.submit(TaskSpec(
+                    retry_id, context, KIND, digest(batch_job), retry_id,
+                    batch_at, batch_at + timedelta(seconds=GROWTH_BUDGET_SECONDS),
+                )))
+            except BaseException:
+                self.pending.pop(retry_id, None)
+                raise
+        try:
+            result = require(await self.runner.run(context, retry_id))
+            report = {
+                "state": result.task.state,
+                "task_id": retry_id,
+                "code": result.failure_code or result.task.reason,
+                "batch_size": len(prepared_items),
+            }
+            self.results[context.key] = report
+            return report
+        finally:
+            self.pending.pop(retry_id, None)
+            self.committed.discard(retry_id)
+
+    def _check_failed_batch_review(self, context, batch_job, *, original_item_timestamps):
+        identifier = batch_job["retry_of"]
+        original = require(self.operations.get(identifier))
+        task = require(self.tasks.read(context, identifier))
+        if (original.operation.owner != OWNER or original.operation.scope != context.scope
+                or original.state is not OperationState.ACCEPTED or task.spec.kind != KIND
+                or task.state != "failed" or task.effect != "none" or task.operation_id is not None
+                or self.runtime.read_one(
+                    """SELECT 1 FROM model_calls WHERE task_id = ?
+                       AND state IN ('reserved','dispatched','unknown') LIMIT 1""",
+                    (identifier,),
+                )
+                or self.runtime.read_one(
+                    "SELECT 1 FROM execution_attempts WHERE task_id = ? AND slot_held = 1 LIMIT 1",
+                    (identifier,),
+                )):
+            raise TaskError("growth_progress_retry_unavailable", "the prior batch attempt is not a settled failure")
+        owner_key = digest(self.growth.owner(context))
+        scope_key = digest(context.scope)
+        for item_id, item in zip(batch_job["item_ids"], batch_job["items"]):
+            item_op = require(self.operations.get(item_id))
+            if (item_op.operation.owner != OWNER or item_op.operation.scope != context.scope
+                    or item_op.state is not OperationState.ACCEPTED):
+                raise TaskError("growth_progress_retry_unavailable", "a receipt in this batch is no longer pending")
+            if self.runtime.read_one(
+                """SELECT 1 FROM role_growth_progress_reviews
+                   WHERE owner_key = ? AND scope_key = ? AND receipt_operation_id = ? LIMIT 1""",
+                (owner_key, scope_key, item["operation_id"]),
+            ):
+                raise TaskError("growth_progress_retry_unavailable", "a receipt in this batch was already reviewed")
+        reconstructed_items = tuple(
+            dict(item, at=orig_at)
+            for item, orig_at in zip(batch_job["items"], original_item_timestamps)
+        )
+        basis = dict(batch_job, at=task.spec.not_before, items=reconstructed_items)
+        del basis["retry_of"]
+        if task.spec.request_ref != digest(basis):
+            raise TaskError("growth_progress_receipt_changed", "the original batch inputs have changed")
+
+    def _check_failed_review(self, context, job):
+        identifier = job["retry_of"]
+        original = require(self.operations.get(identifier))
+        task = require(self.tasks.read(context, identifier))
+        if (original.operation.owner != OWNER or original.operation.scope != context.scope
+                or original.state is not OperationState.ACCEPTED or task.spec.kind != KIND
+                or task.state != "failed" or task.effect != "none" or task.operation_id is not None
+                or self.runtime.read_one("""SELECT 1 FROM model_calls WHERE task_id = ?
+                    AND state IN ('reserved','dispatched','unknown') LIMIT 1""", (identifier,))
+                or self.runtime.read_one(
+                    "SELECT 1 FROM execution_attempts WHERE task_id = ? AND slot_held = 1 LIMIT 1",
+                    (identifier,),
+                )
+                or self.runtime.read_one("""SELECT 1 FROM role_growth_progress_reviews
+                    WHERE owner_key = ? AND scope_key = ? AND receipt_operation_id = ?""",
+                    (digest(self.growth.owner(context)), digest(context.scope), job["operation_id"]))):
+            raise TaskError("growth_progress_retry_unavailable", "the prior attempt is not a settled failure")
+        # Reconstruct the exact original request, including target revisions and evidence.
+        basis = dict(job, at=task.spec.not_before)
+        del basis["retry_of"]
+        if task.spec.request_ref != digest(basis):
+            raise TaskError("growth_progress_receipt_changed", "the original inputs have changed")
+
+    async def _submit(self, context, job, identifier):
+        with self.runtime.transaction() as connection:
+            if "retry_of" in job:
+                self._check_failed_review(context, job)
             reservation = require(self.operations.reserve(OperationRef(identifier, OWNER, context.scope,
                 VersionRef(identifier, 1), identifier),
-                parameter_hash=digest([context.key, stream, operation_id]), observed_at=job["at"]))
+                parameter_hash=digest([context.key, job["stream"], job["operation_id"]]), observed_at=job["at"]))
             if reservation.replayed:
                 return {"state": "already_attempted", "task_id": identifier}
+            self._record_attempt(connection, task_id=identifier, context=context, job=job)
             self.pending[identifier] = job
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, digest(job), identifier,
@@ -256,7 +577,7 @@ class GrowthProgressService:
                 raise
         try:
             result = require(await self.runner.run(context, identifier))
-            report = {"state": result.task.state, "task_id": identifier, "code": result.task.reason}
+            report = {"state": result.task.state, "task_id": identifier, "code": result.failure_code or result.task.reason}
             self.results[context.key] = report
             return report
         finally:
@@ -293,7 +614,7 @@ class GrowthProgressService:
             return await self.run(context, instruction, only["stream"], only["operation_id"])
         batch_id = None
         batch_job = None
-        with self.runtime.transaction():
+        with self.runtime.transaction() as connection:
             active_items = []
             active_item_ids = []
             for item in prepared:
@@ -336,6 +657,7 @@ class GrowthProgressService:
                     "item_ids": tuple(active_item_ids),
                     "targets": tuple(merged_targets.values()),
                 }
+            self._record_attempt(connection, task_id=batch_id, context=context, job=batch_job)
             self.pending[batch_id] = batch_job
             try:
                 require(self.tasks.submit(TaskSpec(batch_id, context, KIND, digest(batch_job), batch_id,
@@ -348,7 +670,7 @@ class GrowthProgressService:
             report = {
                 "state": result.task.state,
                 "task_id": batch_id,
-                "code": result.task.reason,
+                "code": result.failure_code or result.task.reason,
                 "batch_size": len(batch_job["items"]) if batch_job.get("batch") else 1,
             }
             self.results[context.key] = report
@@ -435,6 +757,9 @@ class GrowthProgressService:
                     for item_id in job["item_ids"]:
                         require(self.operations.transition(item_id, expected_state=OperationState.ACCEPTED,
                             next_state=OperationState.COMPLETED, observed_at=now))
+                if "retry_of" in job:
+                    require(self.operations.transition(job["retry_of"], expected_state=OperationState.ACCEPTED,
+                        next_state=OperationState.COMPLETED, observed_at=now))
                 require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
                     next_state=OperationState.COMPLETED, observed_at=now))
                 self.committed.add(run.task.task_id)

@@ -1537,6 +1537,10 @@ class LayaDecisionService:
                                  decision={"task": "dsh_completion", **result})
         return {"status": "ok", **result}
 
+    def turn_question_limit(self, values: dict) -> int | None:
+        inspect_limit = getattr(self.client_factory, "question_limit", None)
+        return inspect_limit(values, self.astrbot_context) if callable(inspect_limit) else None
+
     async def classify_questions(
         self,
         state: str,
@@ -1567,6 +1571,7 @@ class LayaDecisionService:
             if question_plan:
                 trace["processing"] = {**(trace.get("processing") or {}), "question_plan": question_plan}
             return trace
+
         try:
             client = self._client(values, lane=resolved_lane)
             classify = getattr(client, "classify_questions", None)
@@ -1598,7 +1603,7 @@ class LayaDecisionService:
                        else ans.get("value") if isinstance(ans, dict) else None)
                 for head, ans in answers.items()
             }
-            await self._record_async(values, "ok", elapsed_ms, decision=summary, trace=_intervention_trace(client),
+            await self._record_async(values, "ok", elapsed_ms, decision=summary, trace=diagnostics(),
                                      source=call_source)
             return {
                 "status": "ok",
@@ -1613,14 +1618,14 @@ class LayaDecisionService:
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_multimodal_unsupported", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", elapsed_ms,
                                          reason_code=error.code, reason=error.reason,
-                                         trace=_intervention_trace(client), source=call_source)
+                                         trace=diagnostics(), source=call_source)
                 return {"status": "skipped", "reason": error.code}
             http_status = error_http_status(error)
             await self._record_async(values, "failed", elapsed_ms,
                                      reason_code=error.code,
                                      reason=_safe_log_reason(error.code, error.reason, api_key=str(values.get("api_key") or ""),
                                                              http_status=http_status),
-                                     trace=_intervention_trace(client), source=call_source,
+                                     trace=diagnostics(), source=call_source,
                                      http_status=http_status)
             raise
         except Exception as error:
@@ -1628,7 +1633,7 @@ class LayaDecisionService:
             await self._record_async(values, "failed", elapsed_ms,
                                      reason_code=type(error).__name__,
                                      reason=_safe_log_reason(type(error).__name__, str(error)),
-                                     trace=_intervention_trace(client), source=call_source)
+                                     trace=diagnostics(), source=call_source)
             raise
 
     def _observations_available(self) -> bool:

@@ -301,7 +301,7 @@ window.CompanionStoragePage = (() => {
         <section class="storage-panel"><h4>自动滚动备份</h4>
           <div class="option-row"><div>启用自动备份<small>最近完整快照到期或不存在时自动新建，目录和保留策略与手动备份共用。</small></div>
             <button class="switch" type="button" role="switch" aria-checked="${state.form.auto_backup_enabled}"
-              aria-label="启用自动备份" data-storage-auto-toggle${state.busy ? " disabled" : ""}></button></div>
+              aria-label="启用自动备份" data-search-key="storage.auto_backup_enabled" data-storage-auto-toggle${state.busy ? " disabled" : ""}></button></div>
           <fieldset class="storage-retention">
             <div class="storage-retention-fields"><label>每隔<input name="auto_backup_interval_minutes" type="number" min="1" max="43200" step="1" required value="${text(state.form.auto_backup_interval_minutes)}">分钟</label></div>
             <small>默认 1440 分钟。手动快照也计入间隔。删除最后一份后会自动补建。</small>

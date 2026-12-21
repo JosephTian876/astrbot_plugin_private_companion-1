@@ -97,65 +97,68 @@ window.CompanionSoulPage = (() => {
     voice_reply_enabled: "语音回复开关",
   };
 
-  function firstPrivateSwitchOption(product) {
-    const targets = typeof product?.targets === "function" ? product.targets() : [];
-    if (!Array.isArray(targets)) return null;
-    for (const target of targets) {
-      if (!target || target.scope_kind === "group") continue;
-      const roles = Array.isArray(target.roles) ? target.roles : [];
-      for (const item of roles) {
-        if (item && typeof item.soul_api === "string" && item.soul_api) {
-          return {
-            targetId: target.target_id || "",
-            roleId: item.role_id || "",
-            label: item.role_name || item.role_id || "私聊角色",
-          };
-        }
-      }
-    }
-    return null;
-  }
-
   function resolveSoulScope() {
     const product = window.CompanionProduct;
-    const role = typeof product?.role === "function" ? product.role() : null;
-    const currentTarget = typeof product?.target === "function" ? product.target() : null;
-    const targets = typeof product?.targets === "function" ? product.targets() : [];
-    const hasMultiCatalog = Array.isArray(targets) && targets.length > 0;
+    const current = product?.target?.();
+    const selected = product?.selection?.() || {};
+    const roleId = selected.role_id || product?.windowRole?.()?.role_id || product?.role?.()?.role_id;
+    const targets = product?.targets?.() || [];
+    const unavailable = {
+      supported: false, retry: true,
+      reason: "角色目录未读完整，暂时无法确认灵魂画像的地址。请重新读取目录后再试。",
+    };
+    if (!roleId || !Array.isArray(targets) || !targets.length) return unavailable;
+    const account = current || product?.roleTarget?.();
+    if (!account || (selected.target_id && selected.target_id !== current?.target_id)
+        || (selected.bot_id && selected.bot_id !== account.bot_id)) return unavailable;
 
-    if (role && typeof role.soul_api === "string" && role.soul_api) {
-      let base = role.soul_api;
-      if (typeof product?.relative === "function") {
-        try { base = product.relative(role.soul_api); } catch {}
+    const candidates = [];
+    let incomplete = false;
+    for (const target of targets) {
+      if (target?.scope_kind !== "private" || target.participant_id === "*" || !target.target_id) continue;
+      if (["bot_id", "account_id", "platform_id"].some(key => account[key] !== target[key])) continue;
+      if (!Array.isArray(target.roles)) {
+        incomplete = true;
+        continue;
       }
-      base = String(base || "").replace(/^\/+|\/+$/g, "");
-      if (base) {
-        return {
-          supported: true,
-          base,
-          roleId: String(role.role_id || ""),
-          targetId: String(currentTarget?.target_id || ""),
-        };
+      const role = target.roles.find(item => item?.role_id === roleId);
+      if (!role) continue;
+      let base;
+      try {
+        base = role.soul_api && product.relative(role.soul_api);
+      } catch { base = null; }
+      const single = base === "soul" && targets.length === 1 && target.roles.length === 1;
+      const prefix = `host/targets/${target.target_id}/roles/`;
+      if (!single && !(typeof base === "string" && base.startsWith(prefix)
+          && /^[\w-]+\/soul$/.test(base.slice(prefix.length)))) {
+        incomplete = true;
+        continue;
       }
+      candidates.push({ target, role, base });
     }
-
-    const explicitlyGroupOrMissing = (
-      currentTarget?.scope_kind === "group"
-      || (role && role.soul_api === null)
-      || (role && hasMultiCatalog)
-    );
-    if (explicitlyGroupOrMissing) {
+    const group = current?.scope_kind === "group";
+    const choice = candidates.find(item => item.target.target_id === current?.target_id);
+    if (group || current?.participant_id === "*" || !current) {
+      const options = candidates.map(({target, role}) => ({
+        targetId: target.target_id, roleId: role.role_id,
+        label: [product?.accountLabel?.(target), role.role_name || role.role_id,
+          product?.targetLabel?.(target) || target.display_name || "私聊"].filter(Boolean).join(" · "),
+      }));
+      if ((!group || incomplete) && !options.length) return unavailable;
       return {
-        supported: false,
-        reason: "当前选中的是群聊专属角色，灵魂画像与主动联系预设仅对私聊角色生效；请先切换至私聊角色后再配置。",
-        switchOption: firstPrivateSwitchOption(product),
+        supported: false, options,
+        reason: group ? (options.length
+          ? "当前选中群聊。此角色有私聊画像，请先切换到对应私聊。"
+          : "当前为群聊专属角色。请切换到私聊角色后再编辑灵魂画像和主动联系预设。")
+          : "请先选择要编辑的具体私聊窗口。",
       };
     }
+    if (!choice) return unavailable;
+    const { base } = choice;
+    const targetId = choice.target.target_id;
     return {
-      supported: true,
-      base: "soul",
-      roleId: String(role?.role_id || ""),
-      targetId: String(currentTarget?.target_id || ""),
+      supported: true, base, roleId, targetId,
+      key: JSON.stringify([product.scopeKey?.(), account.bot_id, targetId, roleId, base]),
     };
   }
 
@@ -168,23 +171,36 @@ window.CompanionSoulPage = (() => {
 
   async function requestSoul(method, suffix, body) {
     const scope = resolveSoulScope();
-    if (!scope.supported) {
-      const err = new Error(scope.reason);
-      err.code = "soul_scope_unsupported";
-      throw err;
-    }
+    const owner = suffix.startsWith("profile") ? profile : presets;
+    const version = owner.version;
+    const verify = () => {
+      if (!scope.supported || owner.version !== version || scope.key !== owner.key
+          || resolveSoulScope().key !== scope.key) {
+        throw Object.assign(new Error("soul_target_changed"), { code: "soul_target_changed" });
+      }
+    };
+    verify();
     const product = window.CompanionProduct;
-    if (!product || typeof product.request !== "function") {
-      throw new Error("陪伴小屋桥接尚未就绪，请稍后刷新重试。");
-    }
-    if (typeof product.whenBridgeReady === "function") {
-      try { await product.whenBridgeReady(); } catch {}
-    }
-    const cleanSuffix = String(suffix || "").replace(/^\/+/, "");
-    const endpoint = (cleanSuffix ? `${scope.base}/${cleanSuffix}` : scope.base).replace(/^\/+/, "");
-    return product.request(method, endpoint, body);
+    if (product.whenBridgeReady) await product.whenBridgeReady();
+    verify();
+    const data = await product.request(method, `${scope.base}/${suffix}`, {
+      ...body, target_id: scope.targetId, role_id: scope.roleId,
+    });
+    verify();
+    return data;
   }
 
+  function retrySoulDirectory(owner) {
+    if (owner.busy) return;
+    const version = owner.version;
+    owner.busy = true;
+    Promise.resolve().then(() => window.CompanionProduct?.refreshDirectory?.()).catch(() => false).then(() => {
+      if (version !== owner.version) return;
+      owner.busy = false;
+      if (owner === presets) void loadPresets(++owner.version);
+      else void loadProfile(++owner.version);
+    });
+  }
   async function askConfirm(options) {
     if (typeof window.CompanionConfirm === "function") {
       try {
@@ -204,20 +220,10 @@ window.CompanionSoulPage = (() => {
   }
 
   function switchToPrivateRole(targetId, roleId) {
-    const product = window.CompanionProduct;
-    if (!product) return;
-    if (typeof product.chooseRoleKey === "function" && targetId && roleId) {
-      const key = typeof product.roleChoiceKey === "function"
-        ? product.roleChoiceKey(targetId, roleId)
-        : `${targetId}::${roleId}`;
-      void product.chooseRoleKey(key);
-      return;
-    }
-    if (typeof product.choose === "function" && targetId) {
-      void product.choose(targetId, roleId || undefined);
-    }
+    const options = resolveSoulScope().options || [];
+    if (!options.some(item => item.targetId === targetId && item.roleId === roleId)) return;
+    void window.CompanionProduct?.choose?.(targetId, roleId);
   }
-
   function newOpKey(prefix) {
     const rand = globalThis.crypto?.randomUUID?.()
       || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -374,25 +380,19 @@ window.CompanionSoulPage = (() => {
   }
 
   function renderUnsupportedScopeCard(title, scope) {
-    const switchBtn = scope.switchOption
-      ? `<button type="button" class="soul-btn is-primary" data-soul-switch-target="${esc(scope.switchOption.targetId)}" data-soul-switch-role="${esc(scope.switchOption.roleId)}">切换到私聊角色「${esc(scope.switchOption.label)}」</button>`
-      : "";
-    return `
-      <div class="soul-card soul-empty-card" data-soul-unsupported="true">
-        <div class="soul-head">
-          <div class="soul-head-copy">
-            <div class="soul-eyebrow-row">
-              <span class="soul-eyebrow">仅私聊角色生效</span>
-            </div>
-            <h3 class="soul-title">${esc(title)}</h3>
-            <p class="soul-subtitle">${esc(scope.reason)}</p>
-          </div>
-          ${switchBtn}
-        </div>
+    const switches = (scope.options || []).map(item =>
+      `<button type="button" class="soul-btn is-primary" data-soul-switch-target="${esc(item.targetId)}"
+        data-soul-switch-role="${esc(item.roleId)}">切换到私聊角色「${esc(item.label)}」</button>`).join("");
+    return `<div class="soul-card soul-empty-card" data-soul-unsupported="true">
+      <div class="soul-head-copy" role="status">
+        <h3 class="soul-title">${esc(title)}</h3>
+        <p class="soul-subtitle">${esc(scope.reason)}</p>
       </div>
-    `;
+      <div class="soul-scope-actions">${switches}
+        ${scope.retry ? '<button type="button" class="soul-btn" data-soul-retry>重新读取目录</button>' : ""}
+      </div>
+    </div>`;
   }
-
   /* =====================================================================
    * 1. 「开箱即活 · 灵魂预设」面板（挂载于 #soulPresetsWorkspace）
    * ===================================================================== */
@@ -435,7 +435,7 @@ window.CompanionSoulPage = (() => {
       host.innerHTML = renderUnsupportedScopeCard("灵魂预设 · 三档一键调校", scope);
       return;
     }
-    if (presets.loading && !presets.data) {
+    if (scope.key !== presets.key || (presets.loading && !presets.data)) {
       host.innerHTML = `<div class="soul-loading">正在读取开箱即活 · 灵魂预设…</div>`;
       return;
     }
@@ -508,7 +508,7 @@ window.CompanionSoulPage = (() => {
           }).join("")
         : `<tr><td colspan="4">当前所有设置已与「${esc(pv.title)}」完全一致，无需变更。</td></tr>`;
       previewHtml = `
-        <div class="soul-preview-box" data-soul-preview="${esc(pv.preset_id)}">
+        <div class="soul-preview-box" data-soul-preview="${esc(pv.preset_id)}" tabindex="-1">
           <div class="soul-preview-head">
             <h5>预览「${esc(pv.title)}」 · 共 ${changes.length} 项改动</h5>
             <span class="soul-badge">覆盖 ${Number(pv.total_keys || 0)} 项真实设置</span>
@@ -552,6 +552,11 @@ window.CompanionSoulPage = (() => {
 
   async function loadPresets(ticket) {
     const scope = resolveSoulScope();
+    presets.key = scope.key;
+    presets.busy = false;
+    presets.data = null;
+    presets.editToken = "";
+    presets.preview = null;
     if (!scope.supported) {
       presets.loading = false;
       presets.data = null;
@@ -594,6 +599,9 @@ window.CompanionSoulPage = (() => {
       if (result?.edit_token) presets.editToken = String(result.edit_token);
       presets.busy = false;
       renderPresets();
+      const preview = presets.root?.querySelector?.("[data-soul-preview]");
+      preview?.scrollIntoView?.({ block: "start", behavior: "instant" });
+      preview?.focus?.({ preventScroll: true });
     } catch (error) {
       if (ticket !== presets.version) return;
       presets.busy = false;
@@ -700,6 +708,7 @@ window.CompanionSoulPage = (() => {
   }
 
   function onPresetsClick(event) {
+    if (event.target?.closest?.("[data-soul-retry]")) { retrySoulDirectory(presets); return; }
     const switchBtn = event.target?.closest?.("[data-soul-switch-target]");
     if (switchBtn) {
       switchToPrivateRole(switchBtn.dataset.soulSwitchTarget, switchBtn.dataset.soulSwitchRole);
@@ -843,7 +852,7 @@ window.CompanionSoulPage = (() => {
       host.innerHTML = renderUnsupportedScopeCard("角色灵魂画像", scope);
       return;
     }
-    if (profile.loading && !profile.draft) {
+    if (scope.key !== profile.key || profile.loading) {
       host.innerHTML = `<div class="soul-loading">正在读取角色灵魂画像…</div>`;
       return;
     }
@@ -889,7 +898,7 @@ window.CompanionSoulPage = (() => {
             max="100"
             step="1"
             value="${intVal}"
-            data-soul-slider="${esc(spec.key)}"
+            data-soul-slider="${esc(spec.key)}" data-search-key="soul_profile.${esc(spec.key)}"
             aria-label="${esc(spec.label)}"
           >
           <div class="soul-slider-poles">
@@ -909,6 +918,7 @@ window.CompanionSoulPage = (() => {
         type="button"
         class="soul-chip${d.worldview_era === era.id ? " is-selected" : ""}"
         data-soul-era="${esc(era.id)}"
+        ${d.worldview_era === era.id ? 'data-search-key="soul_profile.worldview_era"' : ""}
         data-default-metaphor="${esc(era.default_metaphor || "零花钱")}"
         aria-pressed="${d.worldview_era === era.id}"
       >${esc(era.label)}</button>
@@ -941,7 +951,7 @@ window.CompanionSoulPage = (() => {
         </div>
 
         <label class="soul-optin-card${d.profile_enabled ? " is-enabled" : ""}" data-soul-optin-card>
-          <input type="checkbox" data-soul-profile-enabled${d.profile_enabled ? " checked" : ""}>
+          <input type="checkbox" data-soul-profile-enabled data-search-key="role.soul.profile_enabled"${d.profile_enabled ? " checked" : ""}>
           <span class="soul-optin-copy">
             <strong>启用灵魂画像行为联动（默认关闭）</strong>
             <small>${d.profile_enabled
@@ -963,7 +973,7 @@ window.CompanionSoulPage = (() => {
             <span class="soul-badge" data-soul-metaphor-badge>零花钱称呼：${esc(d.allowance_metaphor)}</span>
           </div>
           <label class="soul-lock-toggle">
-            <input type="checkbox" data-soul-lock${d.manual_override_lock ? " checked" : ""}>
+            <input type="checkbox" data-soul-lock data-search-key="soul_profile.manual_override_lock"${d.manual_override_lock ? " checked" : ""}>
             <span>锁定手动微调（更换人设时不自动覆盖）</span>
           </label>
         </div>
@@ -987,6 +997,7 @@ window.CompanionSoulPage = (() => {
               value="${esc(d.allowance_metaphor)}"
               placeholder="例如：零花钱、饭卡、钱包、银两"
               data-soul-metaphor-input
+              data-search-key="soul_profile.allowance_metaphor"
               aria-label="额度自然称呼"
             >
           </div>
@@ -1014,6 +1025,9 @@ window.CompanionSoulPage = (() => {
         </div>
       </div>
     `;
+    if (profile.busy) {
+      for (const control of host.querySelectorAll?.("input,button") || []) control.disabled = true;
+    }
   }
 
   function updateBehaviorStripLive() {
@@ -1033,6 +1047,12 @@ window.CompanionSoulPage = (() => {
 
   async function loadProfile(ticket) {
     const scope = resolveSoulScope();
+    if (profile.key !== scope.key) {
+      profile.data = profile.draft = profile.baseline = null;
+      profile.editToken = profile.pendingSaveSignature = profile.pendingSaveOpKey = "";
+      profile.busy = profile.dirty = false;
+    }
+    profile.key = scope.key;
     if (!scope.supported) {
       profile.loading = false;
       profile.data = null;
@@ -1194,7 +1214,7 @@ window.CompanionSoulPage = (() => {
       });
       if (ticket !== profile.version || !confirmed) return;
     }
-    await loadProfile(ticket);
+    await loadProfile(++profile.version);
   }
 
   function onProfileInput(event) {
@@ -1233,6 +1253,7 @@ window.CompanionSoulPage = (() => {
   }
 
   function onProfileClick(event) {
+    if (event.target?.closest?.("[data-soul-retry]")) { retrySoulDirectory(profile); return; }
     const switchBtn = event.target?.closest?.("[data-soul-switch-target]");
     if (switchBtn) {
       switchToPrivateRole(switchBtn.dataset.soulSwitchTarget, switchBtn.dataset.soulSwitchRole);
@@ -1307,7 +1328,12 @@ window.CompanionSoulPage = (() => {
         discard: discardChanges,
       },
     ) || null;
-    void loadProfile(profile.version);
+    if (profile.key && profile.key === resolveSoulScope().key && isDirty() && !profile.busy) {
+      renderProfile();
+    } else {
+      profile.busy = false;
+      void loadProfile(profile.version);
+    }
   }
 
   function unmountProfile() {
@@ -1344,7 +1370,7 @@ window.CompanionSoulPage = (() => {
       location: {
         next: "manage", tab: "contact",
         root: "#soulPresetsWorkspace",
-        selector: "#soulPresetsWorkspace",
+        selector: '[data-soul-action="preview-preset"]',
         scopeRequirement: "private",
         scopeHint: "灵魂预设为私聊角色专属设置；请切换到私聊窗口后配置。",
       },
@@ -1383,23 +1409,41 @@ window.CompanionSoulPage = (() => {
         scopeHint: "角色灵魂画像仅对私聊角色生效；请切换到私聊窗口后编辑。",
       },
     })),
-    {
+    ...[
+      {
+        field: "soul_profile.worldview_era",
+        label: "世界观语境",
+        help: "选择角色所处的时代，让日常比喻和默认称呼符合角色设定。",
+        aliases: ["世界观时代", "世界观时代与零花钱称呼", ...WORLDVIEW_ERAS.map(era => era.label)],
+        selector: '[data-soul-era][aria-pressed="true"]',
+      },
+      {
+        field: "soul_profile.allowance_metaphor",
+        label: "额度 / 经费自然称呼",
+        help: "用符合世界观的日常用语描述额度变化。",
+        aliases: ["额度自然称呼", "零花钱称呼", ...METAPHOR_SUGGESTIONS],
+        selector: "[data-soul-metaphor-input]",
+      },
+      {
+        field: "soul_profile.manual_override_lock",
+        label: "锁定手动微调",
+        help: "更换人设时保留已保存的画像微调。",
+        aliases: ["灵魂锁定", "手动锁定", "manual_override_lock"],
+        selector: "[data-soul-lock]",
+      },
+    ].map(({selector, ...item}) => ({
       group: "soul.profile",
       groupTitle: "自我 · 角色灵魂画像",
-      section: "worldview",
-      sectionTitle: "时代与经费称呼",
-      field: "soul_profile.worldview_era",
-      label: "角色灵魂画像 · 世界观时代与零花钱称呼",
-      help: "配置角色的现代日常、校园青春、古风江湖、奇幻异界或科幻星际时代标签及生活化经费称呼。",
-      aliases: ["世界观时代", "零花钱称呼", "饭卡", "银两", "金币", "星币", "灵魂锁定", "manual_override_lock"],
+      section: "profile",
+      sectionTitle: "画像设置",
+      ...item,
       location: {
         next: "manage", tab: "governance", subtab: "profile",
-        root: "#soulProfileWorkspace",
-        selector: "[data-soul-metaphor-input], [data-soul-lock]",
+        root: "#soulProfileWorkspace", selector,
         scopeRequirement: "private",
-        scopeHint: "角色灵魂画像仅对私聊角色生效；请切换到私聊窗口后编辑。",
+        scopeHint: "角色灵魂画像仅对私聊角色生效，请切换到私聊窗口后编辑。",
       },
-    },
+    })),
   ]);
 
   return {

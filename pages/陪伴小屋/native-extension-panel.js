@@ -188,7 +188,7 @@ window.CompanionNativeExtensionPanel = (() => {
       return Promise.resolve(extensionsCache);
     }
     if (!force && extensionsInflight) return extensionsInflight;
-    const promise = window.CompanionProduct.request("GET", "extensions").then(result => {
+    const promise = window.CompanionProduct.request("GET", "extensions", undefined, {bypassCache:force}).then(result => {
       extensionsCache = result;
       extensionsCacheAt = Date.now();
       return result;
@@ -202,6 +202,12 @@ window.CompanionNativeExtensionPanel = (() => {
      只用于一次性定位，不改变面板自己的展开状态。 */
   let audioFocusPending = false;
   let pendingFieldFocus = null;
+  let fieldFocusVersion = 0;
+  let lastFieldFocusAt = 0;
+  function cancelFieldFocus() {
+    fieldFocusVersion++;
+    pendingFieldFocus = null;
+  }
   const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   const secret = name => /token|secret|password|cookie|api_key|access_key|sessdata|auth_code/i.test(name);
@@ -305,6 +311,18 @@ window.CompanionNativeExtensionPanel = (() => {
       /* 只挂一组时（手机连接页复用现实触及的 mobile 分组），不显示分组栏，
          否则同一份设置会出现两条导航。 */
       this.onlyGroup = typeof options?.onlyGroup === "string" ? options.onlyGroup : "";
+      const header = root.closest?.(".detail-dialog")?.querySelector?.(".dialog-head");
+      if (header && !this.onlyGroup && typeof ResizeObserver === "function") {
+        this.headerObserver = new ResizeObserver(() => {
+          if (!this.alive) return;
+          const height = Math.ceil(header.getBoundingClientRect().height);
+          if (height > 0) {
+            root.style.setProperty("--native-dialog-header", height + "px");
+            root.dataset.measuredHeader = "";
+          }
+        });
+        this.headerObserver.observe(header);
+      }
       this.click = event => this.onClick(event);
       this.input = event => this.onInput(event);
       this.keydown = event => this.onKeydown(event);
@@ -337,6 +355,11 @@ window.CompanionNativeExtensionPanel = (() => {
     current(ticket = this.ticket) { return this.alive && this.root.isConnected !== false && this.ticket === ticket; }
     stop() {
       this.alive = false; this.ticket++;
+      if (this.headerObserver) {
+        this.headerObserver.disconnect();
+        this.root.style.removeProperty("--native-dialog-header");
+        delete this.root.dataset.measuredHeader;
+      }
       this.management?.stop();
       clearTimeout(this.statusTimer); this.statusTimer = null;
       clearTimeout(this.searchTimer); this.searchTimer = null;
@@ -379,7 +402,7 @@ window.CompanionNativeExtensionPanel = (() => {
       if (kind === "template_list") {
         const templateNames = Object.keys(field.templates || {}), rows = Array.isArray(value) ? value : [];
         const templateSelector = templateNames.length > 1 ? `<select aria-label="新增条目类型" data-native-template-kind="${escape(keyOf(path))}">${templateNames.map(name => `<option value="${escape(name)}">${escape(field.templates[name].name || name)}</option>`).join("")}</select>` : "";
-        return `<fieldset class="native-extension-templates" data-native-field-label="${escape(title)}"><legend>${escape(title)}</legend>${hint ? `<p class="native-extension-hint">${escape(hint)}</p>` : ""}<div data-native-template-list="${escape(keyOf(path))}">${rows.map((row, index) => {
+        return `<fieldset class="native-extension-templates" data-field="${escape(path.join("."))}" data-native-field-label="${escape(title)}"><legend>${escape(title)}</legend>${hint ? `<p class="native-extension-hint">${escape(hint)}</p>` : ""}<div data-native-template-list="${escape(keyOf(path))}">${rows.map((row, index) => {
           const templateName = field.templates?.[row.__template_key] ? row.__template_key : templateNames[0];
           const template = field.templates?.[templateName] || {items:{}};
           return `<section class="native-extension-template"><header><strong>${escape(row.name || template.name || "条目")} <span>${index + 1}</span></strong><button class="button small" type="button" data-native-remove="${escape(keyOf([...path, index]))}" aria-label="移除第 ${index + 1} 个${escape(title)}">移除</button></header>${Object.entries(template.items || {}).map(([child, descriptor]) =>
@@ -543,10 +566,15 @@ window.CompanionNativeExtensionPanel = (() => {
         }
       }
       row.hidden = false;
-      const focusable = row.querySelector?.("input, select, textarea, button");
-      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+      const focusable = row.matches?.("input,select,textarea,button") ? row
+        : row.querySelector?.("[data-native-add]") || row.querySelector?.("input, select, textarea, button");
+      const now = Date.now();
+      const reduced = now - lastFieldFocusAt < 600 || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
         || ["low", "off"].includes(document.documentElement?.dataset?.motion);
+      lastFieldFocusAt = now;
+      const version = fieldFocusVersion;
       const timer = setTimeout(() => {
+        if (version !== fieldFocusVersion || !this.alive || row.isConnected === false) return;
         row.scrollIntoView?.({behavior: reduced ? "instant" : "smooth", block: "center"});
         focusable?.focus?.({preventScroll: true});
         window.CompanionSearchHighlight?.(row);
@@ -566,8 +594,23 @@ window.CompanionNativeExtensionPanel = (() => {
       }
       const queryRow = pathStr => {
         const safe = globalThis.CSS?.escape?.(pathStr) || String(pathStr).replace(/["\\]/g, "\\$&");
-        return this.root.querySelector(`[data-field="${safe}"]`);
+        return this.root.querySelector(`[data-field="${safe}"]`)
+          || this.root.querySelector(`[data-search-key="${safe}"]`);
       };
+      const indexed = /^(.+)\[(\d*)\]\.(.+)$/.exec(fieldPath);
+      if (indexed) {
+        const [, list, index, key] = indexed;
+        const rows = at(this.draft, list.split("."));
+        const selected = index === "" ? (rows?.length === 1 ? 0 : -1) : Number(index);
+        const field = selected >= 0 && queryRow(`${list}.${selected}.${key}`);
+        if (field) return this.focusRowElement(field);
+        const editor = queryRow(list);
+        if (editor) {
+          this.notice(rows?.length ? "请在现有列表中核对条目与字段。没有更改任何条目。"
+            : "列表还没有条目。请先添加条目后再编辑此字段。");
+          return this.focusRowElement(editor);
+        }
+      }
       const row = queryRow(fieldPath);
       if (row) return this.focusRowElement(row);
       /* 条件字段在父开关关闭时未渲染：回溯条件链，定位到依赖开关并给出明确引导提示。 */
@@ -938,7 +981,7 @@ window.CompanionNativeExtensionPanel = (() => {
           this.statusTimer = null;
           this.statusReads = (this.statusReads || 0) + 1;
           try {
-            const result = await window.CompanionProduct.request("GET", "extensions");
+            const result = await window.CompanionProduct.request("GET", "extensions", undefined, {bypassCache:true});
             if (!this.current(ticket)) return;
             const record = result?.extensions?.[this.name];
             if (!validRecord(record)) return;
@@ -1512,7 +1555,7 @@ window.CompanionNativeExtensionPanel = (() => {
       this.searchTimer = setTimeout(() => {
         this.searchTimer = null;
         this.filter();
-      }, 120);
+      }, 40);
       this.searchTimer?.unref?.();
     }
     flushSearchFilter() {
@@ -1528,11 +1571,13 @@ window.CompanionNativeExtensionPanel = (() => {
         return;
       }
       if (event.target.hasAttribute?.("data-native-search")) {
+        const previous = this.query;
         this.query = event.target.value;
         const clearButton = this.root.querySelector("[data-mobile-search-clear]");
         if (clearButton) clearButton.hidden = !this.query.trim();
         if (event.isComposing || this.composing) return;
-        this.scheduleSearchFilter();
+        if (!this.query || Math.abs(previous.length - this.query.length) > 1) this.flushSearchFilter();
+        else this.scheduleSearchFilter();
         return;
       }
       if (event.target.hasAttribute?.("data-native-field")) {
@@ -1704,6 +1749,7 @@ window.CompanionNativeExtensionPanel = (() => {
   }
   function focusField(extensionId, fieldPath, options = {}) {
     if (!extensionId || !fieldPath) return false;
+    cancelFieldFocus();
     prune();
     const inferredGroup = extensionId === "reality" && String(fieldPath).startsWith("mobile.") ? "mobile" : "";
     const targetOnlyGroup = options && Object.prototype.hasOwnProperty.call(options, "onlyGroup")
@@ -1718,7 +1764,7 @@ window.CompanionNativeExtensionPanel = (() => {
     pendingFieldFocus = {extensionId, fieldPath, onlyGroup: targetOnlyGroup};
     return true;
   }
-  return {mount, unmount, prune, refreshStatus, syncRuntime, conditionMet, focusField, fetchExtensions, invalidateExtensionsCache,
+  return {mount, unmount, prune, refreshStatus, syncRuntime, conditionMet, focusField, cancelFieldFocus, fetchExtensions, invalidateExtensionsCache,
     /* 打开「现实触及」设置时把「本机语音与叫醒」展开并滚到视线内。 */
     focusAudio: () => { audioFocusPending = true; }};
 })();

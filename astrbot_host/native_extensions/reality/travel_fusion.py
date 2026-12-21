@@ -491,9 +491,24 @@ def fuse_travel_context(
     plan_status = _clean_text(plan.get("status"), 24).lower() if plan else ""
     plan_closed = bool(
         plan.get("cancelled") is True
+        or plan.get("canceled") is True
         or plan.get("completed") is True
-        or plan_status in {"cancelled", "completed"}
+        or plan_status in {"cancelled", "canceled", "completed", "arrived"}
     ) if plan else True
+    dev_terminal = bool(
+        dev.get("active") is False
+        and dev_phase in {"arrived", "cancelled", "canceled", "completed"}
+    )
+    if dev_terminal and plan and not plan_closed:
+        dev_plan_id = _clean_text(dev.get("trip_plan_id"), 128)
+        plan_id = _clean_text(plan.get("plan_id"), 128)
+        last_ev = dev.get("last_event") if isinstance(dev.get("last_event"), Mapping) else {}
+        dev_ts = _parse_timestamp(last_ev.get("occurred_at")) or _parse_timestamp(dev.get("updated_at"))
+        plan_ts = _parse_timestamp(plan.get("updated_at"))
+        if (dev_plan_id and plan_id and dev_plan_id == plan_id) or (
+            not dev_plan_id and (dev_ts is None or plan_ts is None or dev_ts >= plan_ts)
+        ):
+            plan_closed = True
     if plan and not plan_closed:
         dep_at = plan.get("departure_at") or plan.get("depart_at") or plan.get("start_at")
         dist_km = _finite_float(
@@ -520,7 +535,12 @@ def fuse_travel_context(
 
     active = bool(dev_active or plan_active)
     if not active:
-        phase = "arrived" if dev_phase == "arrived" else "idle"
+        if dev_phase in {"cancelled", "canceled"}:
+            phase = "cancelled"
+        elif dev_phase in {"arrived", "completed"}:
+            phase = "arrived"
+        else:
+            phase = "idle"
         return {
             "active": False,
             "current_phase": phase,

@@ -178,6 +178,7 @@ class PokePolicy:
     super_poke_probability: float = SUPER_POKE_DEFAULT_PROBABILITY
     super_poke_times: int = SUPER_POKE_DEFAULT_TIMES
     super_poke_cooldown_seconds: int = SUPER_POKE_DEFAULT_COOLDOWN_SECONDS
+    super_poke_back_only_enabled: bool = False
     super_poke_trigger_mode: str = DEFAULT_SUPER_POKE_TRIGGER_MODE
     tool_max_times: int = DEFAULT_TOOL_MAX_TIMES
     tool_rate_limit_per_min: int = DEFAULT_TOOL_RATE_LIMIT_PER_MIN
@@ -194,7 +195,7 @@ class PokePolicy:
                 "context_reply_enabled", "context_delay_seconds",
                 "poke_response_mode", "poke_decision_engine",
                 "super_poke_enabled", "super_poke_probability",
-                "super_poke_times", "super_poke_cooldown_seconds",
+                "super_poke_times", "super_poke_cooldown_seconds", "super_poke_back_only_enabled",
                 "super_poke_trigger_mode", "tool_max_times", "tool_rate_limit_per_min",
                 "poke_pacing_min_ms", "poke_pacing_max_ms"}:
             raise ValueError("poke settings contain unknown fields")
@@ -206,6 +207,7 @@ class PokePolicy:
         poke_response_mode = value.get("poke_response_mode", DEFAULT_POKE_RESPONSE_MODE)
         poke_decision_engine = value.get("poke_decision_engine", DEFAULT_POKE_DECISION_ENGINE)
         super_poke_enabled = value.get("super_poke_enabled", False)
+        back_only = value.get("super_poke_back_only_enabled", False)
         super_poke_times = value.get("super_poke_times", SUPER_POKE_DEFAULT_TIMES)
         super_poke_cooldown_seconds = value.get("super_poke_cooldown_seconds", SUPER_POKE_DEFAULT_COOLDOWN_SECONDS)
         super_poke_trigger_mode = value.get("super_poke_trigger_mode", DEFAULT_SUPER_POKE_TRIGGER_MODE)
@@ -215,7 +217,7 @@ class PokePolicy:
         poke_pacing_max_ms = value.get("poke_pacing_max_ms", DEFAULT_POKE_PACING_MAX_MS)
         if (type(enabled) is not bool or type(model_reply_enabled) is not bool
                 or type(context_reply_enabled) is not bool
-                or type(super_poke_enabled) is not bool
+                or type(super_poke_enabled) is not bool or type(back_only) is not bool
                 or type(context_delay_seconds) is not int or not 0 <= context_delay_seconds <= 30
                 or type(super_poke_times) is not int or not 2 <= super_poke_times <= MAX_BACK_TIMES
                 or type(super_poke_cooldown_seconds) is not int or not 0 <= super_poke_cooldown_seconds <= 86400
@@ -258,6 +260,7 @@ class PokePolicy:
             probability("super_poke_probability", SUPER_POKE_DEFAULT_PROBABILITY),
             super_poke_times,
             super_poke_cooldown_seconds,
+            back_only,
             super_poke_trigger_mode,
             tool_max_times,
             tool_rate_limit_per_min,
@@ -294,7 +297,9 @@ class PokePolicy:
         return SUPER_POKE_REPLIES[index]
 
     def should_super_poke(self, event_key, *, decision: PokeDecision | None = None) -> bool:
-        if decision is not None and not (decision.should_poke_back and decision.should_reply):
+        if decision is not None and not (
+            decision.should_poke_back and (decision.should_reply or self.super_poke_back_only_enabled)
+        ):
             return False
         return (self.enabled and self.trigger_probability > 0.0
                 and self.super_poke_times > self.back_times
@@ -568,6 +573,10 @@ class PokeReplyModel:
         require(self.tasks.check_context_access(job.context, action="conversation.reply", observed_at=at))
         return True
 
+    def confirm_delivery(self, context, text, *, at):
+        """Only the transport can confirm that this speaker heard a reply."""
+        self._recent_replies.record(context.key, text, at=at)
+
     async def reply(self, context, role_instruction, event_key, *, mode: str = "reply",
                     recent_context: str = "", poker_label: str = "", super_poke: bool = False,
                     recent_count: int = 1, poke_back_times: int = 0, poke_intensity: str = "normal"):
@@ -641,7 +650,7 @@ class PokeReplyModel:
         role_state = getattr(self.app, "role_state", None)
         if role_state is not None:
             try:
-                view = role_state.read(job.context, at=at, injection=True)
+                view = await asyncio.to_thread(role_state.read, job.context, at=at, injection=True)
                 values = view.get("values") if isinstance(view, dict) else None
                 if isinstance(values, dict):
                     parts = []
@@ -663,7 +672,7 @@ class PokeReplyModel:
         if recent_text:
             notice_text += "\n" + recent_text
         context_mode = job.mode == "context"
-        scope_key = str(getattr(job.context.scope, "key", None) or job.context.key)
+        scope_key = job.context.key
         if not context_mode:
             flavor_hint = PokePolicy.pick_flavor_hint(
                 job.event_key,
@@ -675,7 +684,7 @@ class PokeReplyModel:
         if recent_used:
             history_summary = " / ".join(f"「{item}」" for item in recent_used)
             notice_text += (
-                "\n刚才已用过的回应（请换不同的开头、句式和角度，不要复读）："
+                "\n刚才已用过的回应（语气可以延续，避免逐句复读）："
                 + history_summary
             )
         material = PromptMaterial(MODEL_REPLY_OWNER, "native_poke_notice", notice_text)
@@ -719,7 +728,6 @@ class PokeReplyModel:
                 self.gateway.ledger.discard(completion.call_id)
             raise TaskError("poke_model_output_invalid", "the poke response was empty or too long")
         run.validate()
-        self._recent_replies.record(scope_key, text, at=at)
         self.results[run.task.task_id] = text
         return TaskResult("succeeded", result_ref=digest(text))
 

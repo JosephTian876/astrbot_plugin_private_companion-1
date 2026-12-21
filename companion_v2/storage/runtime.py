@@ -120,14 +120,12 @@ from .schema import (
     SCHEMA_VERSION_V22, SCHEMA_VERSION_V23, MIGRATION_V22_TO_V23_ID, MIGRATION_V22_TO_V23_FINGERPRINT,
     V23_MIGRATION_STATEMENTS, V23_REQUIRED_TABLES, V23_SCHEMA_STATEMENTS,
     MIGRATION_V21_TO_V22_FINGERPRINT, MIGRATION_V21_TO_V22_ID,
-    SCHEMA_VERSION_V21, V21_SCHEMA_STATEMENTS,
+    SCHEMA_VERSION_V21,
     V22_MIGRATION_STATEMENTS, V22_REQUIRED_TABLES, V22_SCHEMA_STATEMENTS,
     MIGRATION_V20_TO_V21_FINGERPRINT, MIGRATION_V20_TO_V21_ID,
     SCHEMA_VERSION_V20, V20_SCHEMA_STATEMENTS,
     V21_MIGRATION_STATEMENTS, V21_REQUIRED_TABLES, V21_SCHEMA_STATEMENTS,
-    SCHEMA_VERSION_V19, V19_SCHEMA_STATEMENTS,
-    MIGRATION_V19_TO_V20_ID, MIGRATION_V19_TO_V20_FINGERPRINT,
-    V20_MIGRATION_STATEMENTS, V20_REQUIRED_TABLES,
+    V20_REQUIRED_TABLES,
     MIGRATION_V1_TO_V2_FINGERPRINT,
     MIGRATION_V1_TO_V2_ID,
     MIGRATION_V2_TO_V3_FINGERPRINT,
@@ -1137,6 +1135,14 @@ class StorageRuntime:
             return None
         return int(row[0]) if row is not None else None
 
+    def committed_data_version(self) -> int | None:
+        """Compare two commits on the same probe, including writes by other connections.
+
+        For a read-to-write handoff, sample before opening the read snapshot and
+        again after BEGIN IMMEDIATE, before any writes. None cannot prove freshness.
+        """
+        return self._probe_data_version()
+
     def _probe_data_version(self) -> int | None:
         """Read ``PRAGMA data_version`` via the dedicated read-only probe without ``self._lock``."""
         with self._dv_lock:
@@ -1783,6 +1789,7 @@ class StorageRuntime:
                 if owns_diagnostic:
                     with self._meta_cache_lock:
                         snapshot_epoch = self._write_epoch
+                    published_state = self._published_epoch_state
                     diagnostic = {
                         "slow_child": False,
                         "read_count": 0,
@@ -1792,6 +1799,7 @@ class StorageRuntime:
                         "max_read_statement": "",
                         "writer_owned": writer_owned,
                         "snapshot_epoch": snapshot_epoch,
+                        "published_state": published_state,
                         "snapshot_data_version": (self._read_cache.snapshot_data_version()
                                                   if not writer_owned else None),
                         "table_cache": {},
@@ -4717,13 +4725,13 @@ def _index_shapes(connection: sqlite3.Connection, table: str) -> list[tuple]:
 _BROKEN_REFERENCE_ROW_LIMIT = 20000
 
 
-def summarize_foreign_key_violations(violations: Iterable, *, max_tables: int = 6) -> str:
+def summarize_foreign_key_violations(violations: Iterable, *, max_tables: int = 6, separator: str = ":") -> str:
     """Summarize a check cursor without retaining row ids or logging data."""
     counts = Counter(str(row[0]) for row in violations)
     parts = []
     for name, count in counts.most_common(max_tables):
         table = name if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,95}", name) else "unknown"
-        parts.append(f"{table}:{count}")
+        parts.append(f"{table}{separator}{count}")
     if len(counts) > max_tables:
         parts.append(f"+{len(counts) - max_tables} more table(s)")
     return "; ".join(parts)

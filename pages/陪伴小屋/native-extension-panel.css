@@ -922,6 +922,10 @@
 .native-management-camera-test p { margin: .5rem 0; color: var(--secondary); }
 .native-management-camera-preview { display: block; width: min(100%, 480px); max-height: 360px; margin-top: .75rem; object-fit: contain; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--t-surface, var(--bg)); }
 .native-management-days { display: flex; flex-wrap: wrap; gap: 0 var(--sp-4); }
+.native-management-days label { min-height: 44px; min-width: 44px; }
+.native-alarm-options { min-width: 0; }
+.native-alarm-options summary { min-height: 44px; line-height: 44px; cursor: pointer; }
+.native-alarm-options[open] { display: grid; gap: var(--sp-2); }
 .native-management-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 0 var(--sp-4); }
 .native-management-reminders { list-style: none; padding: 0; font-size: var(--fs-tiny); }
 .native-management-reminders li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); margin: var(--sp-3) 0; }
@@ -1084,6 +1088,12 @@
   .native-management summary,
   .mobile-config-section > summary { min-height: 44px; }
   .native-extension-workspace { grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); }
+  .detail-dialog-native-extension .native-extension-nav {
+    top: max(73px, calc(57px + env(safe-area-inset-top)));
+  }
+  .detail-dialog-native-extension [data-measured-header] .native-extension-nav {
+    top: var(--native-dialog-header);
+  }
   .native-extension-nav {
     position: sticky;
     top: var(--shell-sticky-top, calc(58px + env(safe-area-inset-top, 0px)));

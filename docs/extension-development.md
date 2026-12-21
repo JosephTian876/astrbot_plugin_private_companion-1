@@ -212,7 +212,9 @@ if result["ok"]:
 
 ## 游戏 / 小组件通信协议：`companion.game-session.v1`
 
-- `await api.get_role_public_identity(user_id="", platform_id="", account_id="", *, extension_id, extension_token, role_id="", window_id="")`（需要 `role_identity.read`） -> `{schema, ok, available, role_id, display_name, persona_name, avatar_url}`（仅公开身份，绝不泄露原始人设提示词）。
+- `await api.get_role_public_identity(user_id="", platform_id="", account_id="", *, extension_id, extension_token, authorization_version, role_id="", window_id="")` 需要 `role_identity.read`，返回 `{schema, ok, available, role_id, display_name, persona_name, avatar_url}`。不返回人设提示词。
+  - 按窗口授权时，传入目标回执中的身份字段与授权版本。可选的 `avatar_data_url` 为去除元数据的 JPEG 缩略图，最长边 384 像素，解码后不超过 1 MiB。`avatar_version` 为缩略图字节的 SHA-256。旧式 `avatar_url` 只供旧授权方式使用。
+  - 在同一授权目标下，只有 `avatar_removed: true` 表示已明确清空头像。未设置或读取失败时省略头像字段。切换窗口或撤销授权后，不能继续展示旧窗口头像。
 - UI 卡片 / 3D 家具锚点：`api.register_ui_extension_card(card_spec)`；
 - 移动网关受限前缀反代：`api.register_gateway_extension(namespace, prefix=..., http_handler=..., ws_handler=...)`；
 - 手机游戏房间提供方：`api.register_mobile_game_provider(provider_id, provider)`；
@@ -276,6 +278,60 @@ class ExampleWidgetExtension:
             kind="game", summary=summary, mood_cue="意犹未尽", invite_interest=0.7,
         )
 ```
+
+## 为一个私聊窗口申请授权
+
+请在每次宿主加载后重新获取 `extension_api`。当 `cep_v2_primitives` 包含 `get_extension_target` 时，先登记实际已加载的 Star 实例。只申请当前功能需要、且出现在 `extension_data_capabilities` 中的权限。用户在「陪伴小屋 → 管理 → 行动 → 外部插件授权」选好私聊和扩展后，逐项开启并保存。未授权时仍可使用扩展的独立功能。
+
+```python
+plugin_id = "example_trip"
+offered = api.capabilities()
+if "get_extension_target" in offered["cep_v2_primitives"]:
+    requested = {"role_activities.read"} & set(offered["extension_data_capabilities"])
+    token = api.register_extension(
+        plugin_id, plugin_id=plugin_id, plugin=self, capabilities=tuple(requested),
+    )
+    identity = dict(extension_id=plugin_id, extension_token=token)
+    target = api.get_extension_target(**identity)
+    if target["ok"] and "role_activities.read" in target["capabilities"]:
+        keys = ("user_id", "account_id", "role_id", "window_id", "authorization_version")
+        auth = {**identity, **{key: target[key] for key in keys}}
+        result = api.list_role_activities(limit=32, **auth)
+        if result["ok"]:
+            consume_activity_metadata(result["activities"])
+```
+
+将凭证保存在扩展实例内存中，停用时调用 `api.unregister_extension(plugin_id, extension_token=token)`。每次操作都要核对原窗口。多个窗口获准时，可在 `get_extension_target` 中指定已知的原始编号来限定查询。不得按昵称猜测。遇到 `ambiguous_target` 请让用户明确选择。遇到 `authorization_changed`、`account_not_authorized` 或 `capability_denied` 请停止待办操作，重新查看权限。切换角色后不得把未完成的操作改投新窗口。
+
+| 功能 | 权限与回执 |
+| --- | --- |
+| 读取公开资料、生活状态、活动 | 分别使用 `role_identity.read`、`role_context.read`、`role_activities.read`。后两项通过同步 `get_extension_role_snapshot`、`list_role_activities` 读取。活动上限 100，撤回后隐藏来源编号。工具参数归因用 `source_evidence=model_report`，不要当作用户确认。 |
+| 更新状态与房间 | `external_state.write`、`external_state.read`、`room_state.sync` 独立。先读取 `sync_room_state("get", **auth)` 返回的 `state.revision`，再用 `expected_revision` 提交修改。冲突时保留本机草稿并重新核对。 |
+| 设备与主动候选 | `device_context.read` 只读当前设备近况。`proactive.signal` 接受单项或列表，事件号在当前来源和窗口内去重。宿主仍检查睡眠、免打扰和额度。入队后按 `contact_id` 查投递结果。 |
+| 私聊随聊 | `await api.extension_scene_whisper(text=..., request_id=..., **auth)` 需要 `scene_chat.reply`。选择 `sync_to_chat=True` 另需 `scene_chat.deliver`。分别检查 `history_recorded`、`delivered` 和 `delivery_status`。未决请求不得换号重发。 |
+| 图片和媒体 | `image.generate` 允许异步提交 `submit_extension_image(payload, **auth)` 和查询 `get_extension_image_status(request_id=..., attempt=..., **auth)`。同一次操作复用请求编号与尝试号。通过 `artifacts.read` 在 `list_extension_artifacts` 读取已完成作品清单，用 `read_extension_artifact` 读取原图。手机主动选择钉图时也需此项授权。`album.write` 的 `recorded` 与 `deduplicated` 分别表示首次入库和重复确认。分享媒体还需 `media_moment.submit`。 |
+| 关联记忆 | `memory.sync` 允许接收方通过 `authorize_extension_memory_target(payload)` 复核既有窗口和授权版本。只传必要的目标字段，不转交扩展凭证。 |
+
+日程同步时同时检查 `calendar_date`、`calendar_timezone`、`calendar_revision` 和 `calendar_source`。仅当 `calendar_complete` 明确为真，才可以用当天列表替换同一窗口、日期和来源的旧日程。完整空列表可以清空上述来源，超时或截断则保留上次确认结果。
+
+图片提交参数包含 `source_plugin`、`request_id`、从 1 起的 `attempt`、`operation`、`prompt` 和按需指定的 `negative_prompt`、`include_character`、`aspect_ratio`、`model`、`references`。生成时不附参考图。编辑时提供原图，遮罩编辑另提供同尺寸蒙版并省略画幅比。每份参考图只传用途 `role`、原始字节 `content` 和 `sha256`。当状态为 `accepted` 或 `unknown`，只查询原请求。切换通道须同时确认 `submitted=false`、`may_be_billed=false` 和 `retryable=true`，且新通道仍在用户许可范围内。
+
+## 一起房间和游戏的活动通知
+
+已获得对应私聊窗口 `role_activities.read` 的订阅方可监听 `activity.interaction`。房主实际进入原生单人房间时产生 `start`，切换模式或心跳时产生 `update`，关闭或有访客加入时产生 `end`。只创建链接、重连或重放都不会再次启动同一活动。
+
+事件沿用 `cep.activity.v1`，包含 `window_id`、`role_id`、`user_id`、`session_id`、`phase`、`active`、`revision` 和 UTC 时间 `occurred_at`。按同一窗口和会话内递增的版本处理通知，旧活动的结束不能关闭新活动。游戏由已经复核角色的手机桥接层在建局或再来一局成功时通知，匹配编号优先使用提供方的 `match_id`。通知不携带房间链接、播放标题、用户正文或画面内容。
+
+## 一起看单次账号授权
+
+普通链接使用访客模式。对于 B 站视频，房主独处并明确选择「本次使用已授权账号」时，房间才会向已启用的 `astrbot_plugin_video_watch` 请求已绑定账号的播放信息。两个方法都接受纯字典，不要求扩展导入陪伴插件代码。
+
+- `get_bilibili_room_binding(*, context)` 同步查询当前有效授权。返回 `{"binding_id": "opaque", "revision": 1}` 或 `None`。只读现有授权记录，不做网络请求。账号、归属或授权变化时更换修订，撤销后不能复用。
+- `await resolve_bilibili_room_playurl(*, context, binding_id, revision, params)` 在请求前后核对相同授权。只按固定播放信息接口允许的参数查询，返回 `code` 和选轨需要的 `data`，不可用时返回 `None`。不接收任意网址，不返回登录凭据或请求头。
+
+`context.schema` 为 `companion.together.media.v1`。`session_id` 是当前房间编号。`window_id`、`platform`、`bot_id`、`account_id`、`user_id`、`role_id` 来自本次已授权私聊，`account_id` 表示聊天平台登录账号。提供方需将用户选定的视频账号绑定到这个目标。旧接口不支持归属核对时，继续以访客身份打开。
+
+客户端只在打开链接输入框时查询 `media_access`。服务端返回 `available`、一次性的 `offer_id` 和有效秒数 `expires_in_seconds`。显式选择后，在本次 `resolve_media` 请求附上它。授权变化时不再使用旧结果，`media_ready.account_mode` 区分 `authorized` 和 `anonymous`。初次和恢复连接始终使用同一组房间内的轨道路径，回放带 `replayed`。
 
 ## 版本兼容与发布
 

@@ -9,6 +9,7 @@ configuration fingerprints; every live session uses the OneBot sender.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 
 
@@ -36,7 +37,7 @@ from companion_v2.conversation.content.authoring_tasks import authoring_output_b
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
 from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
-from companion_v2.model_gateway.models import BudgetPolicy, MAX_MODEL_OUTPUT_TOKENS, ModelTaskProfile
+from companion_v2.model_gateway.models import BudgetPolicy, ModelTaskProfile
 from companion_v2.model_gateway.output_defaults import with_thinking_margins
 from companion_v2.role_work.journal.writing import writing_profiles
 from companion_v2.proactive.service import contact_profile, persona_judge_profile, plan_profile
@@ -67,8 +68,6 @@ from companion_v2.model_gateway.pricing import tariff_resolver_for
 from .provider import AstrBotTextProvider, REPLY_TASK_CAPABILITIES, UsageTariff, provider_fingerprint
 from .provider_catalog import (TextProviderSettings, apply_global_fallback_profiles,
                                assemble_providers, attach_native_video, loaded_routing)
-from .staging_config import DELIVERY_CAPABILITY, DELIVERY_GRANT_ID
-from .staging_delivery import delivery_grants, require_delivery_access
 
 
 @dataclass(frozen=True)
@@ -101,6 +100,7 @@ class NativeAdapterTypes:
     persona_snapshot_lookup: object | None = None
     persona_selection_lookup: object | None = None
     text_provider_types: tuple[type, ...] = ()
+    staging_provider_lookup: Callable[[object, NativeAdapterTypes, str], tuple[str, object | None]] | None = None
 
     @property
     def provider_types(self):
@@ -284,34 +284,10 @@ class AstrBotStagingSession:
         self.identity = PersistentIdentityDirectory(runtime)
         # These identities are stable across a restart of the same native config.
         native = context.get_provider_by_id(profile.provider_id)
-        if native is None:
-            raise ValueError(
-                f"staging provider '{profile.provider_id}' was not found; "
-                "it may have been deleted or renamed in AstrBot"
-            )
-        if not native_types.is_text_provider(native):
-            raise ValueError("staging provider is unavailable or has an unverified native type")
-        binding = ProviderBinding("model.text", profile.provider_id, native_types.version,
-            provider_fingerprint(native))
         self._tariff_resolver = tariff_resolver_for(runtime.data_root)
-        self.model = AstrBotTextProvider(context, bridge=self.bridge, binding=binding,
-            provider_id=profile.provider_id, version=native_types.version, provider_type=native_types.provider_types,
-            function_tool_type=native_types.function_tool, tool_set_type=native_types.tool_set,
-            tariff=profile.tariff, maximum_output_tokens=max(profile.max_output_tokens, 8192),
-            maximum_input_estimate=profile.maximum_input_estimate, output_parameter=profile.output_parameter,
-            streaming=profile.streaming, tariff_resolver=self._tariff_resolver)
-        if self.model.native is not native:
-            raise TaskError("host_provider_changed", "native provider changed during staging assembly")
-        self.model._current()
-        self._model_defaults = TextProviderSettings(profile.provider_id, profile.tariff,
-                max(profile.max_output_tokens, 8192), profile.maximum_input_estimate,
-                profile.output_parameter, profile.streaming)
-        self.model = attach_native_video(context, bridge=self.bridge, native_types=native_types,
-            text=self.model, settings=self._model_defaults)
-        self.models = (self.model,) + assemble_providers(context, bridge=self.bridge, native_types=native_types,
-            primary_id=profile.provider_id, additional=additional_providers,
-            defaults=self._model_defaults,
-            tariff_resolver=self._tariff_resolver)
+        self._model_defaults, self.models = self._assemble_models(profile, native)
+        self.model = self.models[0]
+        binding = self.model.binding
         fallback_provider_id, replacement_rules = loaded_routing(fallback_provider_id, replacement_rules,
             (model.binding.provider for model in self.models))
         narration_profiles = tuple(image_narration_profile(model.binding.provider)
@@ -487,6 +463,38 @@ class AstrBotStagingSession:
             raise TaskError("staging_review_only", "this internal rehearsal session only records local drafts")
         return None
 
+    def _assemble_models(self, profile, native):
+        """Verify a complete replacement before publishing any changes to the session."""
+        context, native_types = self._context, self.native_types
+        if native is None:
+            raise ValueError(
+                f"staging provider '{profile.provider_id}' was not found; "
+                "it may have been deleted or renamed in AstrBot"
+            )
+        if not native_types.is_text_provider(native):
+            raise ValueError("staging provider is unavailable or has an unverified native type")
+        binding = ProviderBinding("model.text", profile.provider_id, native_types.version,
+            provider_fingerprint(native))
+        model = AstrBotTextProvider(context, bridge=self.bridge, binding=binding,
+            provider_id=profile.provider_id, version=native_types.version, provider_type=native_types.provider_types,
+            function_tool_type=native_types.function_tool, tool_set_type=native_types.tool_set,
+            tariff=profile.tariff, maximum_output_tokens=max(profile.max_output_tokens, 8192),
+            maximum_input_estimate=profile.maximum_input_estimate, output_parameter=profile.output_parameter,
+            streaming=profile.streaming, tariff_resolver=self._tariff_resolver)
+        if model.native is not native:
+            raise TaskError("host_provider_changed", "native provider changed during staging assembly")
+        model._current()
+        defaults = TextProviderSettings(profile.provider_id, profile.tariff,
+                max(profile.max_output_tokens, 8192), profile.maximum_input_estimate,
+                profile.output_parameter, profile.streaming)
+        model = attach_native_video(context, bridge=self.bridge, native_types=native_types,
+            text=model, settings=defaults)
+        models = (model,) + assemble_providers(context, bridge=self.bridge, native_types=native_types,
+            primary_id=profile.provider_id, additional=self._additional_providers,
+            defaults=defaults,
+            tariff_resolver=self._tariff_resolver)
+        return defaults, models
+
     def rebind_global_model_defaults(
         self,
         new_settings=None,
@@ -504,20 +512,16 @@ class AstrBotStagingSession:
             if primary_id is not None
             else str(getattr(source, "provider_id", "") or "").strip()
         )
-        context = getattr(self, "_context", None)
-        if not resolved_primary and context is not None:
-            try:
-                from astrbot_host.bootstrap_provider import resolve_bootstrap_provider, text_provider_predicate
+        lookup = self.native_types.staging_provider_lookup
+        if lookup is not None:
+            resolved_primary, native = lookup(self._context, self.native_types, resolved_primary)
+        else:
+            resolved_primary = resolved_primary or self.profile.provider_id
+            native = self._context.get_provider_by_id(resolved_primary)
+        if not resolved_primary or native is None:
+            return {"rebound": False, "reason": "provider_unavailable", "primary_id": self.profile.provider_id,
+                    "profiles_updated": 0, "together_updated": False}
 
-                selection = resolve_bootstrap_provider(
-                    context, text_provider_predicate(self.native_types), ""
-                )
-                if selection.provider_id:
-                    resolved_primary = selection.provider_id
-            except Exception:
-                pass
-        if not resolved_primary:
-            resolved_primary = str(getattr(self.profile, "provider_id", "") or "").strip()
         if fallback_provider_id is not None:
             from companion_v2.model_gateway.fallbacks import fallback_ids
 
@@ -529,83 +533,17 @@ class AstrBotStagingSession:
         else:
             resolved_fallback = ""
 
-        if resolved_primary and getattr(self.profile, "provider_id", "") != resolved_primary:
-            try:
-                self.profile = replace(self.profile, provider_id=resolved_primary)
-            except Exception:
-                pass
-
-        rebuilt_local_providers = None
-        context = getattr(self, "_context", None)
-        if resolved_primary and context is not None:
-            try:
-                from astrbot_host.live_provider_catalog import get_live_provider
-
-                native = get_live_provider(context, resolved_primary, kind="text")
-                if native is not None:
-                    self._model_defaults = TextProviderSettings(
-                        resolved_primary,
-                        self.profile.tariff,
-                        max(self.profile.max_output_tokens, 8192),
-                        self.profile.maximum_input_estimate,
-                        self.profile.output_parameter,
-                        self.profile.streaming,
-                    )
-                    binding = ProviderBinding(
-                        "model.text", resolved_primary, self.native_types.version, provider_fingerprint(native)
-                    )
-                    rebuilt_model = AstrBotTextProvider(
-                        context,
-                        bridge=self.bridge,
-                        binding=binding,
-                        provider_id=resolved_primary,
-                        version=self.native_types.version,
-                        provider_type=self.native_types.provider_types,
-                        function_tool_type=self.native_types.function_tool,
-                        tool_set_type=self.native_types.tool_set,
-                        tariff=self.profile.tariff,
-                        maximum_output_tokens=max(self.profile.max_output_tokens, 8192),
-                        maximum_input_estimate=self.profile.maximum_input_estimate,
-                        output_parameter=self.profile.output_parameter,
-                        streaming=self.profile.streaming,
-                        tariff_resolver=self._tariff_resolver,
-                    )
-                    rebuilt_model._current()
-                    rebuilt_model = attach_native_video(
-                        context,
-                        bridge=self.bridge,
-                        native_types=self.native_types,
-                        text=rebuilt_model,
-                        settings=self._model_defaults,
-                    )
-                    assembled = assemble_providers(
-                        context,
-                        bridge=self.bridge,
-                        native_types=self.native_types,
-                        primary_id=resolved_primary,
-                        additional=getattr(self, "_additional_providers", ()),
-                        defaults=self._model_defaults,
-                        tariff_resolver=self._tariff_resolver,
-                    )
-                    self.model = rebuilt_model
-                    self.models = (self.model,) + assembled
-                    rebuilt_local_providers = tuple(model.local_provider() for model in self.models)
-            except Exception:
-                pass
-
-        profiles_updated = 0
-        router = getattr(getattr(self, "application", None), "router", None)
-        if router is not None and callable(getattr(router, "rebind_profile_defaults", None)):
-            profiles_updated = int(
-                router.rebind_profile_defaults(
-                    resolved_primary,
-                    resolved_fallback,
-                    providers=rebuilt_local_providers,
-                    preferred_target_id=preferred_target_id,
-                    replace_from_id=replace_from_id,
-                )
-                or 0
-            )
+        profile = replace(self.profile, provider_id=resolved_primary)
+        defaults, models = self._assemble_models(profile, native)
+        profiles_updated = self.application.router.rebind_profile_defaults(
+            resolved_primary,
+            resolved_fallback,
+            providers=tuple(model.local_provider() for model in models),
+            preferred_target_id=preferred_target_id,
+            replace_from_id=replace_from_id,
+        )
+        self.profile, self._model_defaults = profile, defaults
+        self.model, self.models = models[0], models
 
         together_updated = False
         for ext_holder in (native_extensions, getattr(self, "native_tool_port", None)):

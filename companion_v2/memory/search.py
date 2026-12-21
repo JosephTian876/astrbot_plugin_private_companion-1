@@ -1,8 +1,6 @@
 """Rebuildable, partitioned Chinese/Latin lexical and optional vector recall."""
 
-from collections import Counter
 from contextlib import closing, contextmanager
-import json
 import math
 import re
 import sqlite3
@@ -33,6 +31,10 @@ def terms(value):
         parts = [word] if not cjk else [*word, *(word[i:i + 2] for i in range(len(word) - 1))]
         result.extend("t" + p.encode("utf-8").hex() for p in parts)
     return tuple(result)
+
+
+class DocumentReplaced(ValueError):
+    """A vector completed after its indexed document was replaced or withdrawn."""
 
 
 class SearchIndex:
@@ -211,13 +213,16 @@ class SearchIndex:
         if any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1e30 for v in values):
             raise ValueError("embedding values must be finite float32 values")
         with closing(self._open()) as db, db:
+            # SQLite otherwise starts the transaction at INSERT, allowing a
+            # document replacement between validating its hash and the write.
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT hash FROM documents WHERE id = ? AND owner = ?", (identifier, owner)).fetchone()
             table = "vectors"
             if row is None:
                 row = db.execute("SELECT hash FROM recall_documents WHERE id = ? AND owner = ?", (identifier, owner)).fetchone()
                 table = "recall_vectors"
             if row is None or row["hash"] != expected_hash:
-                raise ValueError("embedding refers to a replaced document")
+                raise DocumentReplaced("embedding refers to a replaced document")
             db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?, ?, ?, ?, ?, ?)",
                        (identifier, owner, model, expected_hash, len(values), struct.pack('<' + 'f' * len(values), *values)))
             if table == "recall_vectors":

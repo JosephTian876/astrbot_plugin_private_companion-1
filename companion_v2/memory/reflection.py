@@ -8,7 +8,7 @@ import logging
 
 from companion_v2.conversation.foreground import PromptMaterial, PromptRequest, SealedForegroundContext
 from companion_v2.conversation.models import InboundConversationEvent
-from companion_v2.execution.models import (Lane, ProviderBinding, QUEUED, SideEffect, TaskContext, TaskDefinition,
+from companion_v2.execution.models import (Lane, ProviderBinding, QUEUED, SideEffect, TERMINAL, TaskContext, TaskDefinition,
     TaskError, TaskRegistration, TaskResult, TaskSpec, digest, encode, encode_prompt, require, stamp)
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
@@ -68,7 +68,7 @@ class MemoryReflection:
         self.notify = notify
         self.memory = self.gateway = self.runner = None
         self._require_running = None
-        self._closed, self._invocations = False, set()
+        self._closed, self._invocations = False, {}
         self.selection = ReflectionSelection(self)
         binding = ProviderBinding("memory.extract", "local", "1", "memory-extract-1")
         # Model routing allows 600 seconds per provider, with one fallback.
@@ -270,6 +270,12 @@ class MemoryReflection:
         self._validate_inputs(spec.context, row)
         return True
 
+    def _check_idle(self, batch_id):
+        # A manual and a scheduled continuation can reach the same batch.
+        # Only live local work is retryable. An orphaned call remains unknown.
+        if batch_id in self._invocations:
+            raise TaskError("memory_task_worker_not_stopped", "the batch already has a live worker")
+
     async def run(self, context, batch_id):
         try:
             if self._closed or self.runner is None:
@@ -277,6 +283,7 @@ class MemoryReflection:
             if self._require_running:
                 self._require_running()
             row = recovery.reconcile_prepared(self, context, batch_id)
+            self._check_idle(batch_id)
             if row["state"] == "selecting":
                 row = self.selection.advance(context, row)
                 if row["state"] == "selecting":
@@ -313,12 +320,11 @@ class MemoryReflection:
                 if row["task_id"] is None:
                     require(self.tasks.submit(TaskSpec(task_id, context, KIND, batch_id, batch_id,
                         now, now + timedelta(seconds=timeout_seconds))))
-            invocation = asyncio.current_task()
-            self._invocations.add(invocation)
+            self._invocations[batch_id] = asyncio.current_task()
             try:
                 result = await self.runner.run(context, task_id)
             finally:
-                self._invocations.discard(invocation)
+                del self._invocations[batch_id]
             if not result.is_success:
                 return result
             attempt = result.unwrap()
@@ -479,6 +485,7 @@ class MemoryReflection:
     async def _continue_repair(self, context, batch_id):
         leaf_id = self._repair_chain(context, batch_id)[-1]
         leaf = self._row(context, leaf_id)
+        self._check_idle(leaf_id)
         if leaf["state"] == "running":
             return Outcome.failed("memory_reflection_uncertain", "the linked model attempt still needs reconciliation")
         if leaf["state"] in ("failed", "partial"):
@@ -494,6 +501,37 @@ class MemoryReflection:
         elif leaf["state"] not in ("selecting", "prepared", "received", "modelled", "complete", "empty"):
             return None
         return await self.run(context, leaf_id)
+
+    def has_unresolved_attempt(self, row) -> bool:
+        """True when a batch still has a running, slot-held, or unresolved model call."""
+        if row["state"] == "running":
+            return True
+        task_id = row["task_id"]
+        if not task_id:
+            return False
+        if self.runtime.read_one(
+            "SELECT 1 FROM execution_attempts WHERE task_id = ? AND slot_held = 1 LIMIT 1",
+            (task_id,),
+        ) is not None:
+            return True
+        if self.runtime.read_one(
+            """SELECT 1 FROM model_calls WHERE task_id = ?
+               AND state IN ('reserved', 'dispatched', 'unknown') LIMIT 1""",
+            (task_id,),
+        ) is not None:
+            return True
+        task = self.runtime.read_one("SELECT state FROM execution_tasks WHERE task_id = ?", (task_id,))
+        if task is not None:
+            if task["state"] not in TERMINAL:
+                return True
+            if task["state"] == "uncertain":
+                try:
+                    captured = "raw_output" in json.loads(row["result_json"] or "{}")
+                except (TypeError, ValueError):
+                    captured = False
+                if not captured:
+                    return True
+        return False
 
     @outcome
     def retry(self, context, batch_id, *, request_id):
@@ -511,6 +549,8 @@ class MemoryReflection:
             batch_id = linked
         if row["state"] not in ("failed", "partial"):
             raise TaskError("memory_reflection_retry_denied", "only a known failed attempt can be retried")
+        if self.has_unresolved_attempt(row):
+            raise TaskError("memory_reflection_uncertain", "the prior model attempt is still unresolved and cannot be retried")
         prior = json.loads(row["manifest_json"])
         with self.runtime.transaction():
             schedule, role_instruction = prior.get("schedule_ref"), prior["role_instruction"]
@@ -755,15 +795,18 @@ class MemoryReflection:
                 "selection": {key: manifest["selection"][key] for key in ("phase", "examined", "blocked_code")
                               if key in manifest.get("selection", {})},
                 "resumable": row["state"] in ("selecting", "prepared", "received", "modelled"),
-                "retryable": row["state"] in ("failed", "partial") and not receipts.get("repair_batch")}
+                "retryable": (row["state"] in ("failed", "partial")
+                              and not receipts.get("repair_batch")
+                              and not self.has_unresolved_attempt(row))}
 
     @property
     def active_handles(self):
-        return (self.runner.active_handles if self.runner else ()) + tuple("memory-reflection:" + str(id(t)) for t in self._invocations)
+        return (self.runner.active_handles if self.runner else ()) + tuple(
+            "memory-reflection:" + str(id(t)) for t in self._invocations.values())
 
     async def close(self):
         self._closed = True
         if self.runner:
             await self.runner.close()
         if self._invocations:
-            await asyncio.wait(tuple(self._invocations), timeout=0.25)
+            await asyncio.wait(tuple(self._invocations.values()), timeout=0.25)

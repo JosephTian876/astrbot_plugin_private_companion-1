@@ -68,14 +68,13 @@ from companion_v2.relationships.profile import ConversationRelationshipProfileCo
 from companion_v2.relationships.group_network import GroupRelationshipStore
 from .life_context import ConversationLifeContext, life_reference_instruction
 from .growth_context import ConversationRoleGrowthContext, ROLE_GROWTH_INSTRUCTION
-from .self_review_context import ConversationSelfReviewContext, SELF_REVIEW_INSTRUCTION
+from .self_review_context import ConversationSelfReviewContext
 from .style_context import ConversationExpressionStyleContext, EXPRESSION_STYLE_INSTRUCTION
 from .open_items_context import ConversationOpenItems, INSTRUCTION as OPEN_ITEMS_INSTRUCTION
 from .state_context import ConversationStateContext
 from .group_context import GroupConversationContext, INSTRUCTION as GROUP_CONTEXT_INSTRUCTION
 from .awareness_context import ConversationAwarenessContext, INSTRUCTION as AWARENESS_INSTRUCTION
 from .recalls import ConversationRecalls
-from companion_v2.role_work.state.service import INSTRUCTION as STATE_INSTRUCTION
 from companion_v2.expression.configuration import read_settings as read_expression_settings
 from companion_v2.knowledge.context import (
     MEMBER_CLUE_INSTRUCTION,
@@ -770,29 +769,32 @@ class ConversationMessages:
                 raise TaskError("tool_owner_unavailable", "original tool results require their registered owners")
             if (self.reference_materials is not None and context.scope.kind in (ScopeKind.PRIVATE, ScopeKind.GROUP)
                     and self.tools is not None):
-                try:
-                    actions = {tool.action for tool in self.tools.catalog_for(context, row["batch_id"])}
-                    has_edit = "image.edit" in actions
-                    has_generate = "image.generate" in actions
-                    if has_edit or has_generate:
-                        from zoneinfo import ZoneInfo
-                        from companion_v2.references.prompts import (
-                            image_reference_instruction,
-                            text_wardrobe_instruction,
-                        )
-                        local_date = calendar_at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
-                        material = self.reference_materials.prompt_material(context, local_date=local_date)
-                        instruction = (
-                            image_reference_instruction(material)
-                            if has_edit
-                            else text_wardrobe_instruction(material)
-                        )
-                        if instruction:
-                            request = replace(request, instruction=request.instruction + "\n" + instruction)
-                except TaskError:
-                    # A reference library is optional context; failure to read it
-                    # must not stop an otherwise valid conversation turn.
-                    pass
+                external_tools = getattr(self.tools, "external", None)
+                external_actions = getattr(external_tools, "actions", ()) if external_tools is not None else ()
+                if "image.edit" in external_actions or "image.generate" in external_actions:
+                    try:
+                        actions = {tool.action for tool in self.tools.catalog_for(context, row["batch_id"])}
+                        has_edit = "image.edit" in actions
+                        has_generate = "image.generate" in actions
+                        if has_edit or has_generate:
+                            from zoneinfo import ZoneInfo
+                            from companion_v2.references.prompts import (
+                                image_reference_instruction,
+                                text_wardrobe_instruction,
+                            )
+                            local_date = calendar_at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
+                            material = self.reference_materials.prompt_material(context, local_date=local_date)
+                            instruction = (
+                                image_reference_instruction(material)
+                                if has_edit
+                                else text_wardrobe_instruction(material)
+                            )
+                            if instruction:
+                                request = replace(request, instruction=request.instruction + "\n" + instruction)
+                    except TaskError:
+                        # A reference library is optional context; failure to read it
+                        # must not stop an otherwise valid conversation turn.
+                        pass
         if context.scope.kind is ScopeKind.GROUP:
             request = replace(request, instruction=request.instruction + "\n" + GROUP_CONTEXT_INSTRUCTION)
         generated_image_instruction = False
@@ -1003,14 +1005,18 @@ class ConversationMessages:
                     pass
             return require(self.tasks.submit(task))
 
+    def _generation_batch(self, spec: TaskSpec):
+        row = self.batch(spec.request_ref)
+        if row["origin_key"] != spec.context.key or row["generation_task_id"] != spec.task_id or spec.kind != REPLY_KIND:
+            raise TaskError("message_task_mismatch", "generation must use the original batch task")
+        if row["state"] not in ("sealed", "ready"):
+            raise TaskError("message_batch_closed", "input batch was cancelled or withdrawn")
+        return row
+
     @outcome
     def validate_generation(self, spec: TaskSpec, at: datetime):
         with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
-            row = self.batch(spec.request_ref)
-            if row["origin_key"] != spec.context.key or row["generation_task_id"] != spec.task_id or spec.kind != REPLY_KIND:
-                raise TaskError("message_task_mismatch", "generation must use the original batch task")
-            if row["state"] not in ("sealed", "ready"):
-                raise TaskError("message_batch_closed", "input batch was cancelled or withdrawn")
+            row = self._generation_batch(spec)
             self._request(row, spec.context, at, include_tools=False)
             return True
 
@@ -1074,13 +1080,13 @@ class ConversationMessages:
                        context=replace(request.context, materials=tuple(materials)))
 
     def request(self, run, *, include_tools=True):
-        run.validate()
-        at = self.tasks.now()
         with self.runtime.read_snapshot():
+            # The supervisor validates the claim and its stored inputs. Bind the
+            # supplied task to that batch, then read the live sources with tools
+            # under the same snapshot, using a fresh time for expiry checks.
             run.validate()
-            row = self.batch(run.task.spec.request_ref)
-            require(self.validate_generation(run.task.spec, self.tasks.now()))
-            request = self._request(row, run.task.spec.context, at, include_tools=include_tools)
+            row = self._generation_batch(run.task.spec)
+            request = self._request(row, run.task.spec.context, self.tasks.now(), include_tools=include_tools)
         request = self._record_open_items_exposure(row, run.task.spec.context, request)
         notice_ids = tuple(
             json.loads(material.payload)["occurrence_id"]
@@ -1111,7 +1117,9 @@ class ConversationMessages:
         actual = self._request(self.owned(context, batch_id), context, self.tasks.now(), include_tools=False)
         expected = tuple(m for m in actual.context.materials if self.optional_guidance(m))
         style_purposes = {"expression_style_context", "expression_style_rule"}
-        other = lambda items: tuple(m for m in items if m.purpose not in style_purposes)
+        def other(items):
+            return tuple(m for m in items if m.purpose not in style_purposes)
+
         if other(new) != other(expected):
             return False
         previous_other = iter(other(old))

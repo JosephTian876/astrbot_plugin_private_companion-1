@@ -374,6 +374,7 @@ class CoreReplyObservations:
                         "role_id": role_id,
                         "scope_kind": scope_kind,
                         "context_key": getattr(context, "key", ""),
+                        "window_id": getattr(context, "key", ""),
                     })
                 if "calendar" in selected:
                     from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
@@ -553,20 +554,23 @@ class CoreReplyObservations:
                               and not prepared.get("_life_lease_applied"))
         if should_apply_lease:
             prepared["_life_lease_applied"] = True
+        if state == "send_returned":
+            steering_handle = prepared.get("steering_handle") if isinstance(prepared, dict) else None
+            if steering_handle is not None and callable(getattr(steering_handle, "mark_first_bubble_emitted", None)):
+                steering_handle.mark_first_bubble_emitted()
+            should_notify_sleep_wakeup = not prepared.get("_active_reply_wakeup_notified")
+            if should_notify_sleep_wakeup:
+                prepared["_active_reply_wakeup_notified"] = True
+        else:
+            should_notify_sleep_wakeup = False
         focus_meta = False
         if state == "send_returned" and isinstance(text, str) and text.strip():
             if not prepared.get("_focus_moment_recorded"):
                 prepared["_focus_moment_recorded"] = True
                 # A user's affect is not the role's own state. The observer
                 # derives the summary from the privacy-filtered, delivered source.
-                mood = state_delta.get("mood_shift") if isinstance(state_delta, dict) else None
+                mood = state_delta.get("mood") if isinstance(state_delta, dict) else None
                 focus_meta = {"active_mood": mood[:24] if isinstance(mood, str) else ""}
-        if state == "send_returned":
-            should_notify_sleep_wakeup = not prepared.get("_active_reply_wakeup_notified")
-            if should_notify_sleep_wakeup:
-                prepared["_active_reply_wakeup_notified"] = True
-        else:
-            should_notify_sleep_wakeup = False
         trailing_meta_active = (
             prepared.get("trailing_meta_enabled")
             if type(prepared.get("trailing_meta_enabled")) is bool
@@ -577,10 +581,16 @@ class CoreReplyObservations:
             self.session.authorize(context)
             if should_finalize_feedback:
                 self._apply_deferred_feedback_sync(prepared)
-            reference = self.owner.capture_output(
-                context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
-                text=text, at=at, state=state, focus_meta=focus_meta,
-            )
+            try:
+                reference = self.owner.capture_output(
+                    context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
+                    text=text, at=at, state=state, focus_meta=focus_meta,
+                )
+            except TypeError:
+                reference = self.owner.capture_output(
+                    context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
+                    text=text, at=at, state=state,
+                )
             if should_notify_sleep_wakeup:
                 notify_wakeup = getattr(self.session, "notify_active_reply_wakeup", None)
                 if callable(notify_wakeup):
@@ -616,10 +626,6 @@ class CoreReplyObservations:
                         )
                 except Exception as error:
                     logger.debug("[CompanionV2] 活动租约写入跳过 error_type=%s", type(error).__name__)
-            if state == "send_returned":
-                steering_handle = prepared.get("steering_handle") if isinstance(prepared, dict) else None
-                if steering_handle is not None and callable(getattr(steering_handle, "mark_first_bubble_emitted", None)):
-                    steering_handle.mark_first_bubble_emitted()
             if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
                 try:
                     from companion_v2.role_work.life import rest_gate

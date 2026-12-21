@@ -430,6 +430,35 @@ class BackgroundHistory:
             raise TaskError("delivery_history_changed", "historical body no longer matches the dispatch")
         return row, request, body
 
+    def check_current_receipts(self, snapshot, context, at):
+        """Recheck owner rights, routing and withdrawals after a version-fenced read."""
+        if snapshot["context_key"] != context.key:
+            raise TaskError("delivery_history_invalid", "history belongs to another context")
+        refs = snapshot["references"]
+        if not refs:
+            return
+        with self.validation_scope():
+            self._prefetch_delivery_batch(
+                None,
+                [ref["delivery_id"] for ref in refs],
+                context,
+                at,
+                historical=True,
+                include_owner_prefetch=False,
+            )
+            for ref in refs:
+                identifier = ref["delivery_id"]
+                row = self._delivery_row(identifier)
+                owner = self.delivery.owners.get(row["owner"])
+                if (row["state"] != "delivered" or row["origin_key"] != context.key
+                        or self.reference(row) != ref or datetime.fromisoformat(row["delivered_at"]) > at
+                        or owner is None or owner.history_read is None):
+                    raise TaskError("delivery_history_changed", "a confirmed delivery changed")
+                self._authorize(context, owner.action, at)
+                if self.verify_platform_message is not None:
+                    actual = self._actual_context(identifier)
+                    self._check_platform_message((actual or context).scope, row["platform_ref"])
+
     def capture(self, context, at, *, action="conversation.reply", limit=None, max_chars=None, since=None):
         with validation_batch(self.runtime, at), self.validation_scope() as cache:
             return self._capture(context, at, action=action, limit=limit, max_chars=max_chars, since=since,

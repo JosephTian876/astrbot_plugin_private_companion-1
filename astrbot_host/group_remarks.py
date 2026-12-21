@@ -47,8 +47,9 @@ class GroupRemarks:
 
     def write(self, route, remark, expected_revision):
         values = _route(route)
-        if (any(type(value) is not str or not value.strip() or len(value) > 512 for value in values)
-                or values[-1] == "*" or type(remark) is not str
+        if (any(type(value) is not str or not value or value == "*" or value != value.strip()
+                or len(value) > 512 for value in values)
+                or type(remark) is not str
                 or type(expected_revision) is not int or expected_revision < 0):
             raise TaskError("group_remark_command_invalid", "provide one exact group route and remark")
         remark = " ".join(remark.split())

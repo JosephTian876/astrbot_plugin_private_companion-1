@@ -159,10 +159,13 @@ class _GroupRhythmState:
     last_bot_reply_at: float | None = None
     consecutive_waits: int = 0
     wait_until: float | None = None
+    repaid_events: deque[str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.recent_external_intervals is None:
             self.recent_external_intervals = deque(maxlen=MAX_INTERVAL_SAMPLES)
+        if self.repaid_events is None:
+            self.repaid_events = deque(maxlen=128)
 
 
 class GroupRhythmLedger:
@@ -272,7 +275,12 @@ class GroupRhythmLedger:
                 debt_consumed=False,
                 debt_remaining=state.debt,
             )
+        # Retried admission must not pay twice or turn a silent draw into speech.
+        if event_id and event_id in state.repaid_events:
+            return ViewDecision(False, "debt_repaid", prob, debt_remaining=state.debt)
         if state.debt > 0:
+            if event_id:
+                state.repaid_events.append(event_id)
             state.debt -= 1
             if state.debt == 0:
                 state.active_turns = 0
@@ -530,11 +538,14 @@ def probabilistic_quote_probability(
     elapsed_seconds: float,
     target_distance: int,
 ) -> float:
-    """Compute human-like quote probability from 8 state buckets x distance multiplier.
+    """Compute human-like quote probability from reply length, speaker, elapsed time, and scroll distance.
 
-    - Tightly adjacent fast replies (``distance == 0``) stay restrained (~12-20%).
-    - Replies targeting an older message (``distance >= 6``) quote at high probability (~80-98%).
-    - Consecutive self-messages suppress redundant quoting unless messages intervened.
+    - Empty/media-only replies (``reply_chars == 0``) stay very restrained (~1-3%).
+    - Long self-contained replies (``reply_chars > 50``) quote less often than concise
+      short replies (``1 <= reply_chars <= 50``), matching natural group chat habits.
+    - Consecutive self-messages suppress redundant quoting unless enough time/messages intervened.
+    - Adjacent fast replies (``distance == 0``) stay restrained (~11%), while short replies
+      to older messages (``distance >= 6``) still disambiguate clearly (~81%).
     """
     chars = max(0, int(reply_chars))
     elapsed = max(0.0, float(elapsed_seconds))
@@ -543,23 +554,25 @@ def probabilistic_quote_probability(
 
     if is_empty:
         if prev_was_self:
-            base = 0.12 if elapsed < 3.0 else (0.24 if elapsed < 60.0 else 0.42)
+            base = 0.01 if elapsed < 10.0 else 0.02
         else:
-            base = 0.20 if elapsed < 3.0 else (0.38 if elapsed < 60.0 else 0.58)
+            base = 0.02
     elif prev_was_self:
-        if elapsed < 3.0:
-            base = 0.22 if is_long else 0.16
+        if elapsed < 10.0:
+            base = 0.015 if is_long else 0.02
         elif elapsed < 60.0:
-            base = 0.40 if is_long else 0.30
+            base = 0.06 if is_long else 0.09
         else:
-            base = 0.62 if is_long else 0.52
+            base = 0.10 if is_long else 0.14
     else:
         if elapsed < 3.0:
-            base = 0.34 if is_long else 0.26
+            base = 0.09 if is_long else 0.22
+        elif elapsed < 10.0:
+            base = 0.14 if is_long else 0.40
         elif elapsed < 60.0:
-            base = 0.64 if is_long else 0.56
+            base = 0.14 if is_long else 0.54
         else:
-            base = 0.78 if is_long else 0.68
+            base = 0.16 if is_long else 0.56
 
     scaled = base * distance_quote_multiplier(target_distance)
     return round(_clamp(scaled, 0.0, 0.98), 4)

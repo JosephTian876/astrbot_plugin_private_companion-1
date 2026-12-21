@@ -200,10 +200,11 @@ class ContactSchedule:
                 seen.setdefault(ctx.key, ctx)
         return tuple(seen.values())
 
-    def bind_extension_proactive_poller(self, poller, *, has_providers=None):
+    def bind_extension_proactive_poller(self, poller, *, has_providers=None, authorized=None):
         """Attach an optional zero-overhead proactive signal poller for external extensions."""
         self._extension_proactive_poller = poller if callable(poller) else None
         self._extension_proactive_has_providers = has_providers if callable(has_providers) else None
+        self._extension_proactive_authorized = authorized
 
     def _has_extension_proactive_providers(self):
         if self._closed or not callable(getattr(self, "_extension_proactive_poller", None)):
@@ -285,18 +286,27 @@ class ContactSchedule:
             or ""
         ).strip()
         sig_id = self._extension_signal_id(signal, fallback_role=role_id)
+        window = getattr(context, "key", None) if context is not None else signal.get("_context_key")
+        provider = signal.get("source_plugin") or signal.get("provider_id")
+        if provider:
+            sig_id = "ext-sig-" + digest([window, provider, sig_id])[:32]
         if sig_id in self._extension_proactive_consumed_ids:
             return False
         if any(isinstance(item, dict) and item.get("_signal_id") == sig_id for item in self._extension_proactive_signals):
             return False
-        ttl_s = max(60, min(7200, int(signal.get("ttl_seconds") or 1800)))
+        try:
+            ttl_s = min(7200, int(signal.get("ttl_seconds", 1800)))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if ttl_s <= 0:
+            return False
         entry = {
             **signal,
             "urgency": clean_urgency,
             "user_explicit": False,
             "_signal_id": sig_id,
             "_role_id": role_id,
-            "_context_key": getattr(context, "key", None) if context is not None else signal.get("_context_key"),
+            "_context_key": window,
             "_polled_at": at,
             "_expires_at": at + timedelta(seconds=ttl_s),
         }
@@ -321,10 +331,15 @@ class ContactSchedule:
                 continue
             entry_role = str(entry.get("_role_id") or "").strip()
             entry_ctx = entry.get("_context_key")
-            if entry_ctx and ctx_key and entry_ctx != ctx_key:
+            if entry_ctx and entry_ctx != ctx_key:
                 continue
-            if entry_role and role_id and entry_role != role_id:
+            if entry_role and entry_role != role_id:
                 continue
+            version = entry.get("_authorization_version")
+            if version:
+                check = getattr(self, "_extension_proactive_authorized", None)
+                if not callable(check) or not check(entry["source_plugin"], ctx_key, version):
+                    continue
             matches.append(entry)
         if not matches:
             return None

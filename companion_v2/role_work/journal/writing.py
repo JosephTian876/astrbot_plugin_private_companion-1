@@ -20,6 +20,7 @@ from companion_v2.conversation.models import InboundConversationEvent
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ReferenceValidationError, RoleOwnerRef, SourceRef, VersionRef
 from companion_v2.model_gateway.models import ModelTaskProfile
+from companion_v2.sources.dependencies import active_validation_batch, prefetch_sources_in_batch, validation_batch
 from companion_v2.system_prompts.context import SystemPromptContext
 
 from .materials import JournalMaterial, validate_materials
@@ -151,19 +152,22 @@ class RoleJournalWriter:
         self.gateway = gateway
         self._require_running = require_running
         self.tasks = gateway.tasks
-        self.runner = ExactTaskRunner(self.tasks, WRITING_KINDS, self._generate, waiting=waiting)
+        self.runner = ExactTaskRunner(
+            self.tasks, WRITING_KINDS, self._generate, waiting=waiting, offload_supervisor=True,
+        )
 
     def _recent(self, target):
         references = []
         # A role owner may have many other scopes among the latest archive rows.
         # Search a bounded page inside one shared read snapshot so validated
         # ancestors and sources are reused instead of re-locking SQLite per row.
-        with self.runtime.read_snapshot():
+        at = self.tasks.now()
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
             for head in self.journal.recent_days(target.key.owner, through_date=target.key.local_date, limit=100):
                 if head.key == target.key:
                     continue
                 try:
-                    entry = self.journal.get(head.key)
+                    entry = self.journal.get(head.key, observed_at=at)
                 except TaskError as error:
                     if error.code not in {"journal_unavailable", "journal_dependency_changed", "source_revoked", "source_expired"}:
                         raise
@@ -339,11 +343,20 @@ class RoleJournalWriter:
                 self._prepare_invoke, kind, job, task_id, request_hash, request_id)
             if existing_outcome is not None:
                 return existing_outcome
+            if task_id in self._pending:
+                raise TaskError("journal_request_in_flight", "another invocation is preparing this writing")
             self._pending[task_id] = job
             invocation = asyncio.current_task()
             self._invocations.add(invocation)
             try:
-                require(await asyncio.to_thread(self.tasks.submit, spec))
+                submission = asyncio.create_task(asyncio.to_thread(self.tasks.submit, spec))
+                try:
+                    require(await asyncio.shield(submission))
+                except asyncio.CancelledError:
+                    result = await asyncio.shield(submission)
+                    if result.is_success:
+                        await asyncio.to_thread(self.tasks.discard_queued, task_id, reason="owner_unavailable")
+                    raise
                 return await self.runner.run(job.context, task_id)
             finally:
                 self._pending.pop(task_id, None)
@@ -392,6 +405,16 @@ class RoleJournalWriter:
                 raise TaskError("journal_revision_conflict", "derived material has changed")
 
     def _inputs(self, job, at):
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+            return self._read_inputs(job, at)
+
+    def _read_inputs(self, job, at):
+        if (job.parent is None and job.target.key.kind is JournalKind.DREAM
+                and not dream_settings(self.runtime, job.context).get("dream_enabled", True)):
+            raise TaskError("dream_disabled", "new dream writing is disabled")
+        source_batch = active_validation_batch(self.runtime, at)
+        if source_batch is not None and job.sources:
+            prefetch_sources_in_batch(self.runtime, source_batch, job.sources)
         for source in job.sources:
             require(self.journal.sources.validate_reference(source, observed_at=at))
             if isinstance(job, _CollectedJob):
@@ -410,8 +433,8 @@ class RoleJournalWriter:
             if activity.reading is not None and activity.reading.source not in job.sources:
                 raise TaskError("journal_reading_source_required", "reading material must retain its original source")
         entries = []
-        for ref in job.recent:
-            entry = self.journal.get(ref.key, observed_at=at)
+        recent_entries = self.journal.get_many(job.recent, observed_at=at) if job.recent else ()
+        for ref, entry in zip(job.recent, recent_entries):
             if entry.reference != ref:
                 raise TaskError("journal_dependency_changed", "recent journal changed during writing")
             if entry.draft.context.scope != job.target.scope:
@@ -484,7 +507,8 @@ class RoleJournalWriter:
 
     def _commit_writing(self, run, job, parent, material):
         # The local effect and its receipt share one transaction and the final lease check.
-        with self.runtime.transaction():
+        at = self.tasks.now()
+        with self.runtime.transaction(), validation_batch(self.runtime, at):
             run.validate()
             self._target_current(job)
             run.begin_effect()
@@ -492,7 +516,12 @@ class RoleJournalWriter:
             save = self.journal.save_derivatives if parent is not None else self.journal.save
             if isinstance(job, _CollectedJob) and job.expected_revision > 0:
                 save = self.journal.restore
-            receipt = save(material, expected_revision=job.expected_revision, operation_id=operation_id)
+            receipt = save(
+                material,
+                expected_revision=job.expected_revision,
+                operation_id=operation_id,
+                observed_at=at,
+            )
             run.record_operation(receipt.operation_id)
         return receipt
 
@@ -548,6 +577,10 @@ class RoleJournalWriter:
             if completion is not None and not committed:
                 self.gateway.ledger.discard(completion.call_id)
             raise
+        # An identical generated save has its own operation receipt but no new
+        # life event, derivative revision, dream fragment or memory to publish.
+        if receipt.action == "unchanged":
+            return result
         # 内联衍生保存放在正文提交事务与 BaseException 分支之外：即便衍生校验失败，
         # 正文和模型回执都保持落库完整，由后续 DERIVE_KIND 异步补提兜底。
         if parent is None and inline_derivatives and raw_inline_derivatives is not None:
@@ -631,6 +664,10 @@ class RoleJournalWriter:
             return
         key, head = job.target.key, receipt.head
         dream = key.kind is JournalKind.DREAM
+        if dream:
+            settings = await asyncio.to_thread(dream_settings, self.runtime, job.context)
+            if not settings.get("dream_enabled", True):
+                return
         content = persona_life_content(material, key.local_date)
         if not content:
             return

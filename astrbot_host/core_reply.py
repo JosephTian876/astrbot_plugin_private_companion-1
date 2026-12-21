@@ -7,7 +7,7 @@ from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, is_dataclass
+from dataclasses import dataclass, field, is_dataclass
 from inspect import isawaitable
 import json
 import logging
@@ -18,6 +18,7 @@ import weakref
 from companion_v2.execution.models import TaskContext, TaskError, encode, require
 from companion_v2.foundation.outcome import Outcome
 from .group_courtesy import DENIALS as GROUP_COURTESY_DENIALS
+from .group_voice_receipts import note_group_text, replaced_narration, slot_current, target_current
 
 
 logger = logging.getLogger(__name__)
@@ -60,10 +61,16 @@ QQ_RECORD_PART_PACE_SECONDS = 0.65
 _IN_MANAGED_CORE_DELIVERY: ContextVar[Any] = ContextVar(
     "_companion_v2_in_managed_core_delivery", default=None
 )
-# Per-session tail tasks ensuring background post-text media (whole-reply TTS
-# and separate-after reaction stickers) always deliver in turn order without
-# holding AstrBot's session lock across synthesis latency.
-_SESSION_POST_DELIVERY_CHAINS: dict[str, asyncio.Task[Any]] = {}
+
+
+@dataclass
+class _PostDeliverySession:
+    # An independent waiter can be cancelled without cancelling its predecessor.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+
+
+_SESSION_POST_DELIVERY_CHAINS: dict[str, _PostDeliverySession] = {}
 # Per-session FIFO voice queue guaranteeing zero cross-turn interleaving while
 # allowing stale queued AMBIENT voice turns to be preempted by newer turns
 # (STRICTLY NEVER preempting EXPLICIT / ASMR / singing turns).
@@ -190,12 +197,14 @@ def _session_voice_turn_queue(session_key: str) -> _SessionVoiceTurnQueue:
     queue = _SessionVoiceTurnQueue()
     _SESSION_VOICE_TURN_QUEUES[session_key] = queue
     _SESSION_VOICE_TURN_LOCKS[session_key] = queue.lock
-    while len(_SESSION_VOICE_TURN_QUEUES) > _MAX_VOICE_TURN_LOCKS:
-        oldest_key, oldest_queue = next(iter(_SESSION_VOICE_TURN_QUEUES.items()))
-        if oldest_queue.lock.locked() or oldest_queue.waiting:
-            break
-        _SESSION_VOICE_TURN_QUEUES.pop(oldest_key, None)
-        _SESSION_VOICE_TURN_LOCKS.pop(oldest_key, None)
+    if len(_SESSION_VOICE_TURN_QUEUES) > _MAX_VOICE_TURN_LOCKS:
+        for oldest_key, oldest_queue in tuple(_SESSION_VOICE_TURN_QUEUES.items()):
+            if oldest_queue.lock.locked() or oldest_queue.waiting or oldest_queue is queue:
+                continue
+            _SESSION_VOICE_TURN_QUEUES.pop(oldest_key)
+            _SESSION_VOICE_TURN_LOCKS.pop(oldest_key, None)
+            if len(_SESSION_VOICE_TURN_QUEUES) <= _MAX_VOICE_TURN_LOCKS:
+                break
     return queue
 
 
@@ -284,28 +293,26 @@ def lookup_recent_bot_self_sent_message_id(
     anchor_ts = float(since_monotonic or 0.0)
     horizon = max(1.0, float(window_seconds or VOICE_SELF_ECHO_CORRELATION_WINDOW_SECONDS))
     expected_clean = " ".join(str(expected_text or "").split()).strip()[:80]
-    fallback_mid = ""
+    matched = set()
     for ts, mid, preview in reversed(bucket):
         if anchor_ts > 0.0:
             if ts < anchor_ts - 1.0:
                 continue
             if ts > anchor_ts + horizon:
                 continue
-        if expected_clean and preview and (expected_clean in preview or preview in expected_clean):
-            return mid
-        if not fallback_mid:
-            fallback_mid = mid
-    return fallback_mid
+        if expected_clean and expected_clean == preview[:80]:
+            matched.add(mid)
+    return matched.pop() if len(matched) == 1 else ""
 
 
 def _extract_sent_message_id(send_result: Any) -> str:
     """Extract a OneBot v11 message_id from ``send_result`` when the adapter returns it."""
     if isinstance(send_result, Mapping):
         direct = send_result.get("message_id")
-        if direct is not None and str(direct).strip():
+        if type(direct) in (int, str) and str(direct).strip():
             return str(direct).strip()
         data = send_result.get("data")
-        if isinstance(data, Mapping) and data.get("message_id") is not None:
+        if isinstance(data, Mapping) and type(data.get("message_id")) in (int, str):
             mid = str(data.get("message_id")).strip()
             if mid:
                 return mid
@@ -332,15 +339,9 @@ async def _send_with_onebot_mid_capture(
     capture_onebot_mid: bool = False,
     **kwargs: Any,
 ) -> tuple[Any, str]:
-    """Send ``wire`` while capturing OneBot v11 ``send_group_msg`` ``message_id`` when available.
-
-    ``AiocqhttpMessageEvent.send()`` discards the dict returned by ``bot.send_group_msg()``.
-    When sending a normal group text bubble through an unmodified ``AiocqhttpMessageEvent``,
-    dispatching through ``bot.call_action("send_group_msg", ...)`` + ``super().send(wire)``
-    preserves identical OneBot wire payloads and AstrBot bookkeeping while capturing the
-    exact self-sent ``message_id`` for group voice ``[Reply]`` anchoring.
-    """
-    if capture_onebot_mid and not args and not kwargs and _is_onebot_direct_group_text_chain(wire):
+    """Use host receipts when supported, retaining the legacy OneBot text adapter."""
+    if (getattr(event, "supports_send_receipts", False) is not True
+            and capture_onebot_mid and not args and not kwargs and _is_onebot_direct_group_text_chain(wire)):
         platform_getter = getattr(event, "get_platform_name", None)
         platform_name = ""
         if callable(platform_getter):
@@ -582,34 +583,28 @@ def enqueue_session_post_delivery(
 ) -> asyncio.Task[Any]:
     """Queue a per-session ordered background post-text delivery task."""
     key = _post_delivery_session_key(event, state)
-    previous = _SESSION_POST_DELIVERY_CHAINS.get(key)
+    session = _SESSION_POST_DELIVERY_CHAINS.setdefault(key, _PostDeliverySession())
 
     async def _run() -> Any:
-        if previous is not None and not previous.done():
+        async with session.lock:
+            if is_core_reply_turn_discarded(event) or state.get("send_unknown"):
+                return None
             try:
-                await previous
-            except BaseException:
-                pass
-        try:
-            return await coro_factory()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("[CompanionV2] 异步后置媒体投递异常 session=%s", key, exc_info=True)
-            return None
+                return await coro_factory()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning("[CompanionV2] 异步后置媒体投递异常 error_type=%s", type(error).__name__)
+                return None
 
-    task: asyncio.Task[Any] = asyncio.create_task(_run())
-    _SESSION_POST_DELIVERY_CHAINS[key] = task
+    task = asyncio.create_task(_run())
+    session.tasks.add(task)
     state["_post_delivery_task"] = task
 
     def _cleanup(done: asyncio.Task[Any]) -> None:
-        if _SESSION_POST_DELIVERY_CHAINS.get(key) is done:
-            _SESSION_POST_DELIVERY_CHAINS.pop(key, None)
-        if not done.cancelled():
-            try:
-                done.exception()
-            except Exception:
-                pass
+        session.tasks.discard(done)
+        if not session.tasks and _SESSION_POST_DELIVERY_CHAINS.get(key) is session:
+            _SESSION_POST_DELIVERY_CHAINS.pop(key)
 
     task.add_done_callback(_cleanup)
     return task
@@ -629,49 +624,21 @@ async def await_core_reply_post_delivery(event: Any, *, timeout: float | None = 
 
 async def drain_or_cancel_post_delivery_chains(timeout: float = 2.0) -> int:
     """Gracefully drain active per-session post-delivery chains, cancelling stragglers on shutdown."""
-    drained = 0
-    wait_budget = max(0.0, float(timeout))
-    deadline = time.monotonic() + wait_budget
-    while True:
-        snapshot = tuple(_SESSION_POST_DELIVERY_CHAINS.values())
-        pending = [task for task in snapshot if not task.done()]
-        if not pending:
-            break
-        remaining = deadline - time.monotonic()
-        done: set[asyncio.Task[Any]] = set()
-        still_pending: set[asyncio.Task[Any]] = set(pending)
-        if remaining > 0:
-            try:
-                done, still_pending = await asyncio.wait(pending, timeout=remaining)
-            except asyncio.CancelledError:
-                for task in pending:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                _SESSION_POST_DELIVERY_CHAINS.clear()
-                raise
-        for task in done:
-            drained += 1
-            if not task.cancelled():
-                try:
-                    task.exception()
-                except Exception:
-                    pass
-        if still_pending:
-            for task in still_pending:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*still_pending, return_exceptions=True)
-            drained += len(still_pending)
-            break
-    # Clear any completed/stray references so shutdown always leaves the registry empty.
-    for task in tuple(_SESSION_POST_DELIVERY_CHAINS.values()):
-        if not task.done():
+    pending = {task for session in _SESSION_POST_DELIVERY_CHAINS.values()
+               for task in session.tasks if not task.done()}
+    if not pending:
+        return 0
+    try:
+        await asyncio.wait(pending, timeout=max(0.0, float(timeout)))
+    finally:
+        # Include work enqueued while draining so a reload leaves no live sender.
+        outstanding = {task for session in _SESSION_POST_DELIVERY_CHAINS.values()
+                       for task in session.tasks if not task.done()}
+        for task in outstanding:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            drained += 1
-    _SESSION_POST_DELIVERY_CHAINS.clear()
-    return drained
+        if outstanding:
+            await asyncio.gather(*outstanding, return_exceptions=True)
+    return len(pending | outstanding)
 
 
 @contextmanager
@@ -925,7 +892,8 @@ def register_active_core_reply(event: Any, prepared: Any = None) -> tuple[tuple[
         try:
             ref: Callable[[], Any] = weakref.ref(event, _on_gc)
         except TypeError:
-            ref = lambda _ev=event: _ev
+            def ref(_ev=event):
+                return _ev
         entries = _ACTIVE_CORE_REPLY_EVENTS.get(key)
         if entries is None:
             entries = []
@@ -1748,7 +1716,9 @@ def prepare_core_reply_event(
             except Exception:
                 pass
 
-        def _record_qq_send(*, had_record: bool) -> None:
+        def _record_send(result=None, *, had_record: bool, message_id="") -> None:
+            from .core_reply_outbound import observe_group_send
+            observe_group_send(event, state, message_id or _extract_sent_message_id(result))
             if _is_qq_platform():
                 state["_qq_last_send_monotonic"] = time.monotonic()
                 state["_qq_last_send_had_record"] = had_record
@@ -1789,7 +1759,7 @@ def prepare_core_reply_event(
                 return False, None
             arm_private_reply_interrupt()
             state["send_attempts"] += 1
-            notify_delivery("started", part=wire)
+            notify_part("started", part=wire)
             from .core_reply_behavior import observe_core_behavior_delivery
             observe_core_behavior_delivery(event, part, "started")
             try:
@@ -1798,24 +1768,24 @@ def prepare_core_reply_event(
                 if is_definite_platform_rejection(error):
                     release_pending_voice_claim(event)
                     state["send_failed"] += 1
-                    notify_delivery("failed")
+                    notify_part("failed")
                     observe_core_behavior_delivery(event, part, "failed")
                     raise
                 state["send_unknown"] += 1
-                notify_delivery("unknown")
+                notify_part("unknown")
                 observe_core_behavior_delivery(event, part, "unknown")
                 raise
             if send_result is False:
                 release_pending_voice_claim(event)
                 state["send_failed"] += 1
-                notify_delivery("failed")
+                notify_part("failed")
                 observe_core_behavior_delivery(event, part, "failed")
                 raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
-            _record_qq_send(had_record=attachment_has_record)
+            _record_send(send_result, had_record=attachment_has_record)
             _observe_outbound_images(wire, part)
             state["send_returns"] += 1
             record_core_reply_delivery(event, part)
-            notify_delivery("returned")
+            notify_part("returned", result=send_result, part=part)
             observe_core_behavior_delivery(event, part, "returned")
             try:
                 from .core_reply_reaction_delivery import observe_core_reaction_returned
@@ -1847,6 +1817,7 @@ def prepare_core_reply_event(
             is_voice: bool = False,
             is_reaction: bool = False,
             quote_msg_id: str = "",
+            invalidated: Callable[[], bool] | None = None,
         ) -> bool:
             from astrbot.core.message.components import Record, Reply
             from astrbot.core.message.message_event_result import MessageChain
@@ -1859,12 +1830,14 @@ def prepare_core_reply_event(
             )
             from .core_reply_voice import commit_pending_voice_claim, release_pending_voice_claim
 
-            if chain is None:
+            if chain is None or state.get("send_unknown") or is_core_reply_turn_discarded(event):
                 if is_voice:
                     release_pending_voice_claim(event)
                 return False
             if is_voice or (is_reaction and quote_msg_id):
-                anchor_id = _resolve_deferred_voice_quote_id(quote_msg_id)
+                # QQ Record bubbles cannot be assumed to support a reply segment.
+                can_quote = not is_voice or getattr(event, "supports_voice_quote", False) is True
+                anchor_id = _resolve_deferred_voice_quote_id(quote_msg_id) if can_quote else ""
                 raw_items = getattr(chain, "chain", None)
                 if (anchor_id and isinstance(raw_items, (list, tuple))
                         and not any(isinstance(item, Reply) for item in raw_items)):
@@ -1894,12 +1867,13 @@ def prepare_core_reply_event(
                     if is_voice and not delivered_any:
                         release_pending_voice_claim(event)
                     raise
-                if private_reply_interrupted(state, has_media=True):
+                if (is_core_reply_turn_discarded(event) or private_reply_interrupted(state, has_media=True)
+                        or (invalidated is not None and invalidated())):
                     if is_voice and not delivered_any:
                         release_pending_voice_claim(event)
                     return delivered_any
                 state["send_attempts"] += 1
-                notify_delivery("started", part=wire)
+                notify_part("started", part=wire)
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     if current_has_record:
@@ -1912,7 +1886,7 @@ def prepare_core_reply_event(
                                 or state.get("send_unknown")
                                 or is_core_reply_turn_discarded(event)
                                 or private_reply_interrupted(state, has_media=True)
-                                or (callable(state.get("invalidated")) and state["invalidated"]())
+                                or (invalidated is not None and invalidated())
                             )
 
                         send_result = await send_voice_part_with_highway_retry(
@@ -1928,33 +1902,33 @@ def prepare_core_reply_event(
                         if is_voice and not delivered_any:
                             release_pending_voice_claim(event)
                         state["send_failed"] += 1
-                        notify_delivery("failed")
+                        notify_part("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         raise
                     state["send_unknown"] += 1
-                    notify_delivery("unknown")
+                    notify_part("unknown")
                     observe_core_behavior_delivery(event, part, "unknown")
                     raise
                 if send_result is False:
                     if is_voice and not delivered_any:
                         release_pending_voice_claim(event)
                     if is_optional_singing_message(part):
-                        record_receipt("failed")
+                        notify_part("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         break
                     state["send_failed"] += 1
-                    notify_delivery("failed")
+                    notify_part("failed")
                     observe_core_behavior_delivery(event, part, "failed")
                     return delivered_any
                 delivered_any = True
-                _record_qq_send(had_record=current_has_record)
+                _record_send(send_result, had_record=current_has_record)
                 if not current_has_record:
                     _observe_outbound_images(wire, part)
                 state["send_returns"] += 1
                 record_core_reply_delivery(event, part)
                 if current_has_record:
                     commit_pending_voice_claim(event)
-                notify_delivery("returned")
+                notify_part("returned", result=send_result, part=part)
                 observe_core_behavior_delivery(event, part, "returned")
                 if is_reaction:
                     try:
@@ -1986,7 +1960,6 @@ def prepare_core_reply_event(
                 build_voice_failure_feedback_text,
                 prepare_deferred_whole_voice_stream,
                 release_pending_voice_claim,
-                resolve_group_drift_bridge_text,
                 resolve_voice_intent_tier,
                 stream_deferred_whole_voice,
             )
@@ -2016,7 +1989,9 @@ def prepare_core_reply_event(
             else:
                 text_delivered_at = time.monotonic()
 
-            def _resolve_bridge_anchor_id(explicit_quote_id: str = "") -> str:
+            def _resolve_feedback_anchor_id(explicit_quote_id: str = "") -> str:
+                if not _resolve_deferred_voice_quote_id(explicit_quote_id):
+                    return ""
                 explicit = str(explicit_quote_id or "").strip()
                 if explicit:
                     return explicit
@@ -2032,25 +2007,7 @@ def prepare_core_reply_event(
                     if echo_mid:
                         state["_last_sent_text_msg_id"] = echo_mid
                         return echo_mid
-                return str(prepared_ctx.get("event_id") or "").strip()
-
-            def _should_drop_stale_group_ambient(
-                *,
-                tier: Any,
-                policy: Any,
-                intervening: int,
-                elapsed: float,
-            ) -> bool:
-                if channel != "group" or tier is not VoiceIntentTier.AMBIENT:
-                    return False
-                if policy is None:
-                    return False
-                if getattr(policy, "delivery_mode", "voice_and_text") == "voice_only":
-                    return False
-                max_stale = int(getattr(policy, "group_ambient_max_stale_seconds", 55) or 0)
-                if max_stale <= 0:
-                    return False
-                return elapsed >= max_stale and intervening >= VOICE_DRIFT_BRIDGE_MIN_INTERVENING
+                return ""
 
             def _current_intervening_group_messages(spec_override: Mapping[str, Any] | None = None) -> int:
                 if channel != "group":
@@ -2096,7 +2053,7 @@ def prepare_core_reply_event(
                     pulse_task.cancel()
                     await asyncio.gather(pulse_task, return_exceptions=True)
 
-            async def _send_text_bridge_or_feedback(text: str, *, anchor_id: str = "") -> bool:
+            async def _send_voice_failure_feedback(text: str, *, anchor_id: str = "") -> bool:
                 cleaned = str(text or "").strip()
                 if not cleaned:
                     return False
@@ -2111,7 +2068,7 @@ def prepare_core_reply_event(
                     raise
                 except Exception as error:
                     logger.warning(
-                        "[CompanionV2] 语音上下文桥接/反馈发送跳过 event_ref=%s error_type=%s",
+                        "[CompanionV2] 语音失败提示发送跳过 event_ref=%s error_type=%s",
                         prepared_ctx.get("event_ref", "unknown"),
                         type(error).__name__,
                     )
@@ -2128,9 +2085,10 @@ def prepare_core_reply_event(
                 unit_quote_id: str,
                 unit_slot_context: Mapping[str, Any] | None,
                 skip_cooldown_claim: bool,
-                force_multitarget_bridge: bool,
                 spec_for_drift: Mapping[str, Any] | None,
             ) -> bool:
+                if not await target_current(event, state, unit_slot_context):
+                    return False
                 plan = await prepare_deferred_whole_voice_stream(
                     event,
                     state["prepared"],
@@ -2146,32 +2104,25 @@ def prepare_core_reply_event(
                 )
                 if plan is None:
                     return False
-                pre_synth_intervening = _current_intervening_group_messages(spec_for_drift)
-                pre_synth_elapsed = max(0.0, time.monotonic() - text_delivered_at)
-                if _should_drop_stale_group_ambient(
-                    tier=plan.tier,
-                    policy=plan.policy,
-                    intervening=pre_synth_intervening,
-                    elapsed=pre_synth_elapsed,
-                ):
-                    plan.note["state"] = "ambient_stale_dropped"
-                    plan.note["stale_elapsed_seconds"] = round(pre_synth_elapsed, 2)
-                    plan.note["intervening_group_messages"] = pre_synth_intervening
+                def invalid_voice() -> bool:
+                    if not slot_current(event, unit_slot_context):
+                        plan.note["state"] = "slot_recalled"
+                        return True
+                    if not replaced_narration(state, tier=plan.tier, policy=plan.policy,
+                                               visible=unit_visible, slot=unit_slot_context):
+                        return False
+                    plan.note["state"] = "ambient_superseded"
+                    plan.note["stale_elapsed_seconds"] = round(max(0.0, time.monotonic() - text_delivered_at), 2)
+                    return True
+
+                if invalid_voice():
                     if plan.claim is not None:
                         plan.delivery.release(plan.claim, plan.claim["part_id"])
                     release_pending_voice_claim(event)
-                    logger.info(
-                        "[CompanionV2] 群聊自发语音排队超时且话题已漂移，已安静放弃合成 "
-                        "event_ref=%s elapsed=%.1fs intervening=%d",
-                        prepared_ctx.get("event_ref", "unknown"),
-                        pre_synth_elapsed,
-                        pre_synth_intervening,
-                    )
                     return False
                 pulse_task = _start_long_voice_presence_pulse(plan)
                 stream_report: dict[str, Any] = {}
                 delivered_clips = 0
-                bridge_sent = False
                 stale_dropped = False
                 try:
                     async for _idx, _total, chunk_chain, _lang in stream_deferred_whole_voice(
@@ -2188,62 +2139,28 @@ def prepare_core_reply_event(
                             break
                         if delivered_clips == 0 and channel == "group":
                             intervening = _current_intervening_group_messages(spec_for_drift)
-                            elapsed_since_text = max(0.0, time.monotonic() - text_delivered_at)
-                            if _should_drop_stale_group_ambient(
-                                tier=plan.tier,
-                                policy=plan.policy,
-                                intervening=intervening,
-                                elapsed=elapsed_since_text,
-                            ):
+                            if invalid_voice():
                                 stale_dropped = True
-                                plan.note["state"] = "ambient_stale_dropped"
-                                plan.note["stale_elapsed_seconds"] = round(elapsed_since_text, 2)
-                                plan.note["intervening_group_messages"] = intervening
                                 release_pending_voice_claim(event)
-                                logger.info(
-                                    "[CompanionV2] 群聊自发语音合成滞后且话题已漂移，已安静放弃发送 "
-                                    "event_ref=%s elapsed=%.1fs intervening=%d",
-                                    prepared_ctx.get("event_ref", "unknown"),
-                                    elapsed_since_text,
-                                    intervening,
-                                )
                                 break
-                            anchor_id = _resolve_bridge_anchor_id(unit_quote_id)
-                            need_bridge = bool(
-                                anchor_id
-                                and (
-                                    intervening >= VOICE_DRIFT_BRIDGE_MIN_INTERVENING
-                                    or (force_multitarget_bridge and bool(unit_quote_id))
-                                )
-                            )
-                            if need_bridge:
-                                bridge_text, bridge_source = await resolve_group_drift_bridge_text(
-                                    plan.tier,
-                                    policy=plan.policy,
-                                    prepared=prepared_ctx,
-                                    application=state.get("application"),
-                                    speech=plan.speech,
-                                    slot_context=unit_slot_context,
-                                )
-                                plan.note["drift_bridge_mode"] = getattr(
-                                    plan.policy, "drift_bridge_mode", "persona_llm"
-                                )
-                                plan.note["drift_bridge_source"] = bridge_source
-                                plan.note["drift_bridge_anchor_id"] = anchor_id
-                                if bridge_text:
-                                    bridge_sent = await _send_text_bridge_or_feedback(
-                                        bridge_text,
-                                        anchor_id=anchor_id,
-                                    )
-                                plan.note["drift_bridge_sent"] = bridge_sent
-                                plan.note["intervening_group_messages"] = intervening
+                            plan.note["intervening_group_messages"] = intervening
+                            threshold = plan.policy.group_ambient_max_stale_seconds
+                            if threshold and time.monotonic() - text_delivered_at >= threshold:
+                                plan.note["delayed"] = True
+                        if not await target_current(event, state, unit_slot_context):
+                            release_pending_voice_claim(event)
+                            break
                         sent_ok = await _send_deferred_media_chain(
                             chunk_chain,
                             is_voice=True,
-                            quote_msg_id="" if bridge_sent else unit_quote_id,
+                            quote_msg_id=unit_quote_id,
+                            invalidated=invalid_voice if delivered_clips == 0 else (
+                                lambda: not slot_current(event, unit_slot_context)
+                            ),
                         )
-                        if sent_ok:
-                            delivered_clips += 1
+                        if not sent_ok:
+                            break
+                        delivered_clips += 1
                     plan.note["delivered_clips"] = delivered_clips
                     if stale_dropped:
                         return False
@@ -2252,7 +2169,8 @@ def prepare_core_reply_event(
                         or state.get("recall_aborted")
                         or private_reply_interrupted(state, has_media=True)
                     )
-                    if not aborted and plan.tier is VoiceIntentTier.EXPLICIT:
+                    if (not aborted and not state.get("send_unknown") and slot_current(event, unit_slot_context)
+                            and plan.tier is VoiceIntentTier.EXPLICIT):
                         failed_count = int(stream_report.get("failed", 0))
                         has_err = bool(stream_report.get("error"))
                         if delivered_clips == 0 and (failed_count > 0 or has_err):
@@ -2260,8 +2178,8 @@ def prepare_core_reply_event(
                                 plan.tier, partial=False, prepared=prepared_ctx,
                             )
                             if feedback:
-                                anchor_id = _resolve_bridge_anchor_id(unit_quote_id) if channel == "group" else ""
-                                plan.note["failure_feedback_sent"] = await _send_text_bridge_or_feedback(
+                                anchor_id = _resolve_feedback_anchor_id(unit_quote_id) if channel == "group" else ""
+                                plan.note["failure_feedback_sent"] = await _send_voice_failure_feedback(
                                     feedback, anchor_id=anchor_id,
                                 )
                         elif delivered_clips > 0 and failed_count > 0:
@@ -2269,8 +2187,8 @@ def prepare_core_reply_event(
                                 plan.tier, partial=True, prepared=prepared_ctx,
                             )
                             if feedback:
-                                anchor_id = _resolve_bridge_anchor_id(unit_quote_id) if channel == "group" else ""
-                                plan.note["partial_failure_feedback_sent"] = await _send_text_bridge_or_feedback(
+                                anchor_id = _resolve_feedback_anchor_id(unit_quote_id) if channel == "group" else ""
+                                plan.note["partial_failure_feedback_sent"] = await _send_voice_failure_feedback(
                                     feedback, anchor_id=anchor_id,
                                 )
                     return delivered_clips > 0
@@ -2358,8 +2276,10 @@ def prepare_core_reply_event(
                             if use_multitarget_voice:
                                 claimed_any_slot_voice = False
                                 for slot_item in slot_specs:
-                                    if state.get("silent_suppressed") or state.get("recall_aborted"):
+                                    if state.get("send_unknown") or is_core_reply_turn_discarded(event):
                                         break
+                                    if not slot_current(event, slot_item):
+                                        continue
                                     slot_repair_fn = None
                                     base_repair_fn = voice_spec.get("repair_fn")
                                     if callable(base_repair_fn):
@@ -2402,7 +2322,6 @@ def prepare_core_reply_event(
                                                 unit_quote_id=str(slot_item.get("quote_msg_id") or ""),
                                                 unit_slot_context=slot_item,
                                                 skip_cooldown_claim=claimed_any_slot_voice,
-                                                force_multitarget_bridge=True,
                                                 spec_for_drift=voice_spec,
                                             )
                                             if delivered_slot:
@@ -2483,7 +2402,6 @@ def prepare_core_reply_event(
                                                 else None
                                             ),
                                             skip_cooldown_claim=False,
-                                            force_multitarget_bridge=False,
                                             spec_for_drift=voice_spec,
                                         )
                                     except asyncio.CancelledError:
@@ -2677,14 +2595,18 @@ def prepare_core_reply_event(
                 logger.debug("[CompanionV2] 群聊回复后表情补片降级 error_type=%s", type(error).__name__)
             from .core_reply_media_delivery import is_optional_singing_message, native_reply_messages, native_wire_message
             from .core_reply_voice import commit_pending_voice_claim, release_pending_voice_claim
-            from .core_reply_image_delivery import observe_generated_image_send
+            from .core_reply_image_delivery import observe_bundled_images, observe_generated_image_send
             from .core_reply_idempotency import (record_core_reply_delivery,
                                                   should_drop_core_reply_duplicate)
             result = None
-            outbound_parts = native_reply_messages(event, message)
+            from .core_reply_voice import restore_rejected_voice_text
+            fallback = state.pop("_voice_rejection_fallback", None)
+            outbound_parts = deque(native_reply_messages(event, message))
             from astrbot.core.message.components import Record
 
-            for part in outbound_parts:
+            returned_body = False
+            while outbound_parts:
+                part = outbound_parts.popleft()
                 part_has_media = _message_has_media(part)
                 if private_reply_interrupted(state, has_media=part_has_media):
                     break
@@ -2700,6 +2622,10 @@ def prepare_core_reply_event(
                     event, part, source="core_reply_final"
                 )
                 if gate_outcome.blocked_count > 0:
+                    remaining = getattr(gate_outcome.message, "chain", ())
+                    removed = [c for c in getattr(part, "chain", ()) if all(c is not other for other in remaining)]
+                    if removed and state.get("_bundled_image_parts"):
+                        observe_bundled_images(state, removed, "blocked")
                     if gate_outcome.message is None:
                         release_pending_voice_claim(event)
                         continue
@@ -2715,19 +2641,21 @@ def prepare_core_reply_event(
                 except BaseException:
                     release_pending_voice_claim(event)
                     raise
-                if state.get("soft_barge_in_aborted") or private_reply_interrupted(
-                        state, has_media=part_has_media or _message_has_media(wire)):
+                if (not await target_current(event, state, state.get("_multitarget_active_route"))
+                        or state.get("soft_barge_in_aborted") or private_reply_interrupted(
+                            state, has_media=part_has_media or _message_has_media(wire))):
                     release_pending_voice_claim(event)
                     if state.get("soft_barge_in_aborted"):
                         suppress_recalled_turn_history(event)
                     break
                 arm_private_reply_interrupt()
                 state["send_attempts"] += 1
-                notify_delivery("started", part=wire)
+                notify_part("started", part=wire)
                 from .core_reply_behavior import observe_core_behavior_delivery
                 image_delivery = state.get("_generated_image_delivery")
                 observe_generated_image_send(image_delivery, part, "started")
                 observe_core_behavior_delivery(event, part, "started")
+                rejection = None
                 try:
                     if current_has_record:
                         from .core_reply_voice import send_voice_part_with_highway_retry
@@ -2765,30 +2693,35 @@ def prepare_core_reply_event(
                             **kwargs,
                         )
                 except BaseException as error:
-                    if is_definite_platform_rejection(error):
-                        release_pending_voice_claim(event)
-                        state["send_failed"] += 1
-                        notify_delivery("failed")
-                        observe_generated_image_send(image_delivery, part, "failed")
-                        observe_core_behavior_delivery(event, part, "failed")
+                    if not is_definite_platform_rejection(error):
+                        state["send_unknown"] += 1
+                        notify_part("unknown")
+                        observe_generated_image_send(image_delivery, part, "unknown")
+                        observe_bundled_images(state, part, "unknown")
+                        observe_core_behavior_delivery(event, part, "unknown")
                         raise
-                    state["send_unknown"] += 1
-                    notify_delivery("unknown")
-                    observe_generated_image_send(image_delivery, part, "unknown")
-                    observe_core_behavior_delivery(event, part, "unknown")
-                    raise
+                    rejection, send_result = error, False
                 if send_result is False:
                     release_pending_voice_claim(event)
-                    if is_optional_singing_message(part):
-                        record_receipt("failed")
+                    if rejection is None and is_optional_singing_message(part):
+                        notify_part("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         break
+                    recovered = restore_rejected_voice_text(state, part, outbound_parts, fallback)
                     state["send_failed"] += 1
-                    notify_delivery("failed")
+                    notify_part("failed", continuing=recovered)
                     observe_generated_image_send(image_delivery, part, "failed")
                     observe_core_behavior_delivery(event, part, "failed")
+                    if recovered:
+                        fallback = None
+                        continue
+                    observe_bundled_images(state, part, "failed")
+                    if rejection is not None:
+                        raise rejection
                     raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
                 result = send_result
+                if current_has_record:
+                    fallback = None
                 if not current_has_record:
                     sent_mid = captured_mid or _extract_sent_message_id(send_result)
                     if sent_mid:
@@ -2797,74 +2730,63 @@ def prepare_core_reply_event(
                     preview_txt = sent_core_text(part).strip()
                     if preview_txt:
                         state["_last_sent_text_preview"] = preview_txt[:120]
-                _record_qq_send(had_record=current_has_record)
+                        note_group_text(state, _post_delivery_session_key(event, state), preview_txt)
+                _record_send(send_result, had_record=current_has_record, message_id=captured_mid)
                 if not current_has_record:
                     _observe_outbound_images(wire, part)
                 state["send_returns"] += 1
                 record_core_reply_delivery(event, part)
                 if current_has_record:
                     commit_pending_voice_claim(event)
-                notify_delivery("returned")
+                notify_part("returned", result=send_result, part=part)
                 observe_core_behavior_delivery(event, part, "returned")
                 observe_generated_image_send(image_delivery, part, "returned")
-                notify_sent(sent_core_text(part))
-                if not state.get("_memory_segment_handled_by_seg"):
-                    part_text = sent_core_text(part).strip()
-                    if part_text:
-                        from .core_reply_followup_guard import _event_display_name, event_sender_id
-                        from .core_reply_outbound import record_memory_outgoing_segment
-                        active_route = state.get("_multitarget_active_route")
-                        if isinstance(active_route, Mapping):
-                            seg_sender = str(active_route.get("sender_id") or "") if active_route.get("valid") else ""
-                            seg_name = str(active_route.get("display_name") or "") if active_route.get("valid") else ""
-                            seg_quote = str(active_route.get("quote_msg_id") or "") if active_route.get("valid") else ""
-                        else:
-                            prepared_ctx = state.get("prepared") if isinstance(state.get("prepared"), Mapping) else {}
-                            captured = prepared_ctx.get("native_input")
-                            seg_sender = (
-                                str(getattr(getattr(captured, "principal", None), "native_account_id", "") or "")
-                                or event_sender_id(event)
-                            )
-                            seg_name = _event_display_name(event, "")
-                            seg_quote = str(prepared_ctx.get("event_id") or "")
-                        record_memory_outgoing_segment(
-                            event,
-                            target_sender_id=seg_sender,
-                            target_sender_name=seg_name,
-                            quote_msg_id=seg_quote,
-                            text=part_text,
-                        )
+                observe_bundled_images(state, part, "returned", message_id=captured_mid)
+                body = sent_core_text(part)
+                notify_sent(body)
+                returned_body = returned_body or bool(body.strip())
+                if body:
+                    from .core_reply_outbound import record_memory_outgoing_segment
+                    await record_memory_outgoing_segment(event, state, body, captured_mid)
                 try:
                     from .core_reply_reaction_delivery import observe_core_reaction_returned
                     observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
                 except Exception:
                     pass
-            # Consume the optional image only after the primary output is sent.
-            # Managed incremental streams dispatch deferred media in a
-            # per-session background task instead so session locks release
-            # immediately after text delivery.
-            if (not state.get("_async_post_text_delivery")
-                    and any(sent_core_text(part).strip() for part in outbound_parts)):
-                delivered_attachment, attachment_result = await deliver_deferred_reaction(*args, **kwargs)
-                if delivered_attachment:
-                    result = attachment_result
+            else:
+                # A drained queue has no record of what actually reached the
+                # platform. Never attach on interruption or after skipped parts
+                # alone. Managed streams use their own post-delivery queue.
+                if returned_body and not state.get("_async_post_text_delivery"):
+                    delivered_attachment, attachment_result = await deliver_deferred_reaction(*args, **kwargs)
+                    if delivered_attachment:
+                        result = attachment_result
             return result
 
-        def record_receipt(stage: str, part=None) -> None:
+        def notify_part(stage: str, *, result=None, part=None, continuing=False) -> None:
+            # This runs at the actual platform boundary, including managed
+            # bubbles dispatched while a tool has cleared event.get_result().
+            notify_delivery(stage, part=part, continuing=continuing)
+            observe = state.get("_group_part_observer")
+            if observe is not None:
+                observe(stage, result=result, part=part)
+
+        def notify_delivery(stage: str, *, part=None, continuing=False) -> None:
             try:
                 state["_reply_receipts"].observe(stage, part)
             except Exception:
                 pass  # Diagnostics must never change the send result.
-
-        def notify_delivery(stage: str, *, part=None) -> None:
-            record_receipt(stage, part)
+            if stage in {"finished", "denied"}:
+                observe = state.get("_group_part_observer")
+                if observe is not None:
+                    observe(stage)
             callback = state.get("on_delivery")
             if callback is not None:
                 try:
                     callback(stage)
                 except Exception:
                     pass
-            if stage in {"denied", "unknown", "failed"}:
+            if not continuing and stage in {"denied", "unknown", "failed"}:
                 finish_core_reply_presence(event, force=True)
 
         def notify_sent(text: str) -> None:
@@ -3082,9 +3004,18 @@ def prepare_core_reply_event(
                             notify_delivery("unknown")
                     raise
                 if stream_started and state["send_returns"] == returned_before:
+                    if result is False:
+                        state["send_failed"] += 1
+                        notify_delivery("failed")
+                        return result
                     state["send_returns"] += 1
                     notify_delivery("returned")
-                    notify_sent("".join(chunks))
+                    _record_send(result, had_record=False)
+                    body = "".join(chunks)
+                    notify_sent(body)
+                    if body:
+                        from .core_reply_outbound import record_memory_outgoing_segment
+                        await record_memory_outgoing_segment(event, state, body, _extract_sent_message_id(result))
                 return result
             finally:
                 # RespondStage returns directly for streaming, without its usual
@@ -3106,11 +3037,12 @@ def prepare_core_reply_event(
         state["_streaming_wrapper"] = authorized_streaming
         state["_authorize_delivery"] = authorize_delivery
         state["_notify_delivery"] = notify_delivery
+        state["_notify_part"] = notify_part
         state["_notify_sent"] = notify_sent
         state["_deliver_deferred_reaction"] = deliver_deferred_reaction
         state["_dispatch_post_text_delivery"] = dispatch_post_text_delivery
         state["_pace_qq_send"] = _pace_qq_send
-        state["_record_qq_send"] = _record_qq_send
+        state["_record_qq_send"] = _record_send
 
     state.pop("_text_presentation", None)
     state.pop("_post_delivery_task", None)
@@ -3170,6 +3102,11 @@ def prepare_core_reply_event(
     watch_core_reply_connection(event)
     from .core_reply_idempotency import begin_core_reply_delivery_turn, reset_core_reply_delivery_net
     if begin_core_reply_delivery_turn(event):
+        from .core_reply_outbound import begin_memory_delivery
+        begin_memory_delivery(event)
+        for key in ("_auto_image_receipts", "_pending_auto_send_images", "_bundled_image_parts",
+                    "_pending_auto_send_bundled", "_auto_send_failed_artifacts"):
+            state.pop(key, None)
         # A new turn may legitimately repeat the last turn's words.  Re-entering
         # prepare with the same snapshot keeps the net instead of losing dedupe.
         reset_core_reply_delivery_net(event)

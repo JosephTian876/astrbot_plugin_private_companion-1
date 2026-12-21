@@ -3,10 +3,13 @@
 import asyncio
 from contextlib import contextmanager
 from datetime import datetime, time, timedelta, timezone
+import logging
 import threading
 from types import SimpleNamespace
 import weakref
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
@@ -54,62 +57,6 @@ def _schedule_wake_refresh_in_storage(runtime, context, at: datetime) -> bool:
     return bool(moved)
 
 
-def _build_sleep_state_changed_payload(
-    activity,
-    *,
-    source: str,
-    action: str,
-    now: datetime,
-    resting_override: bool,
-    sleep_state_override: str,
-) -> dict | None:
-    if activity is None:
-        return None
-    try:
-        from companion_v2.role_work.state import snapshot_projection as _sp
-
-        builder = getattr(_sp, "build_sleep_state_changed_payload", None)
-        if callable(builder):
-            return builder(
-                activity,
-                source=source,
-                action=action,
-                now=now,
-                resting_override=resting_override,
-                sleep_state_override=sleep_state_override,
-            )
-    except Exception:
-        pass
-    work = getattr(activity, "work", None)
-    receipt = getattr(activity, "sleep", None)
-    planned_wake = getattr(work, "due_at", None)
-    started_at = getattr(activity, "started_at", None)
-    ended_at = getattr(activity, "ended_at", None)
-    window_id = str(getattr(work, "context_key", "") or "")
-    sleep_kind = str(getattr(receipt, "kind", "") or "manual")
-    return {
-        "kind": "sleep",
-        "action": str(action or "sleep.end"),
-        "asleep": bool(resting_override),
-        "is_sleeping": bool(resting_override),
-        "resting": bool(resting_override),
-        "sleep_state": str(sleep_state_override or "awake"),
-        "sleep_status": str(sleep_state_override or "awake"),
-        "sleep_kind": sleep_kind,
-        "started_at": started_at.isoformat() if isinstance(started_at, datetime) else "",
-        "planned_wake_at": planned_wake.isoformat() if isinstance(planned_wake, datetime) else "",
-        "ended_at": ended_at.isoformat() if isinstance(ended_at, datetime) else "",
-        "revision": int(getattr(activity, "revision", 0) or 0),
-        "updated_at": now.isoformat() if isinstance(now, datetime) else "",
-        "role_id": str(getattr(activity, "role_id", "") or ""),
-        "context_key": window_id,
-        "window_id": window_id,
-        "scope": "private",
-        "scope_kind": "private",
-        "source": str(source or ""),
-    }
-
-
 def _emit_wakeup_cep_event(
     app,
     runtime,
@@ -121,7 +68,9 @@ def _emit_wakeup_cep_event(
     sleep_state_override: str,
     skip_runtime_emitter: bool = False,
 ) -> None:
-    payload = _build_sleep_state_changed_payload(
+    from companion_v2.role_work.state.snapshot_projection import build_sleep_state_changed_payload
+
+    payload = build_sleep_state_changed_payload(
         activity,
         source=source,
         action=action,
@@ -282,6 +231,16 @@ def coordinate_active_reply_wakeup(
             sleep_state_override=new_sleep_state,
             skip_runtime_emitter=False,
         )
+        if getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+            try:
+                from . import rest_gate
+
+                rest_gate.consume(runtime, context, now=utc_now, force=True)
+            except Exception as error:
+                logger.warning(
+                    "V2 active-reply wakeup rest backlog consume failed error_type=%s",
+                    type(error).__name__,
+                )
         if app is not None and getattr(changed, "started_at", None) is not None:
             from companion_v2.agenda.wake_reconciliation import reconcile_schedule_after_wake
 
@@ -407,8 +366,7 @@ class RoleLifeCoordinator:
 
     def _can_reuse_binding(self, routine, context, role_instruction):
         if (routine._retired or routine._closed or routine.instruction != role_instruction
-                or self.route(routine.context) != self.route(context)
-                or routine.context.role_binding.role != context.role_binding.role):
+                or not routine.accepts_context(context)):
             return False
         binding = self.app.tasks.identity.resolve_role(routine.context.scope, observed_at=self.app.now())
         return binding.is_success and binding.unwrap() == routine.context.role_binding

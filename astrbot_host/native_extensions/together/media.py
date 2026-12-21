@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-import json
 import re
 import secrets
 import time
@@ -11,6 +10,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from aiohttp import ClientSession, ClientTimeout
+
+from .media_access import MediaAccess, MediaAccessChanged
 
 
 BVID_PATTERN = re.compile(r"(?<![A-Za-z0-9])(BV[A-Za-z0-9]{10})(?![A-Za-z0-9])", re.IGNORECASE)
@@ -75,6 +76,7 @@ class ResolvedMedia:
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
     source: str = "bilibili"
+    access: MediaAccess | None = field(default=None, repr=False)
 
     @property
     def expired(self) -> bool:
@@ -91,6 +93,7 @@ class BilibiliMediaResolver:
         *,
         room_id: str,
         request_headers: dict[str, str] | None = None,
+        playurl=None,
     ) -> ResolvedMedia:
         normalized = str(page_url or "").strip()[:2000]
         if not is_bilibili_page_url(normalized):
@@ -118,10 +121,12 @@ class BilibiliMediaResolver:
             audio_stream: dict[str, Any] | None = None
             playback_mode = "progressive"
             try:
-                play_data, stream, audio_stream = await self._fetch_dash_stream(session, bvid, cid)
+                play_data, stream, audio_stream = await self._fetch_dash_stream(session, bvid, cid, playurl=playurl)
                 playback_mode = "dash"
+            except MediaAccessChanged:
+                raise
             except Exception:
-                play_data, stream = await self._fetch_progressive_stream(session, bvid, cid)
+                play_data, stream = await self._fetch_progressive_stream(session, bvid, cid, playurl=playurl)
 
             source_url = str(stream.get("url") or "").strip()
             source = urlsplit(source_url)
@@ -173,10 +178,11 @@ class BilibiliMediaResolver:
         session: ClientSession,
         bvid: str,
         cid: int,
+        *,
+        playurl=None,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        play = await self._get_json(
-            session,
-            "https://api.bilibili.com/x/player/playurl",
+        play = await self._playback_info(
+            session, playurl,
             params={
                 "bvid": bvid,
                 "cid": str(cid),
@@ -223,18 +229,24 @@ class BilibiliMediaResolver:
     def _dash_video_sort_key(value: dict[str, Any]) -> tuple[int, int]:
         return int(value.get("id") or 0), int(value.get("bandwidth") or 0)
 
+    async def _playback_info(self, session, playurl, *, params):
+        if playurl is not None:
+            return await playurl(params)
+        return await self._get_json(session, "https://api.bilibili.com/x/player/playurl", params=params)
+
     async def _fetch_progressive_stream(
         self,
         session: ClientSession,
         bvid: str,
         cid: int,
+        *,
+        playurl=None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         last_error: Exception | None = None
         for requested_quality in ("127", "80"):
             try:
-                play = await self._get_json(
-                    session,
-                    "https://api.bilibili.com/x/player/playurl",
+                play = await self._playback_info(
+                    session, playurl,
                     params={
                         "bvid": bvid,
                         "cid": str(cid),
@@ -246,6 +258,8 @@ class BilibiliMediaResolver:
                     },
                 )
                 play_data = self._payload_data(play, "读取播放地址失败")
+            except MediaAccessChanged:
+                raise
             except Exception as exc:
                 last_error = exc
                 continue
@@ -379,12 +393,8 @@ class BilibiliMediaResolver:
             "Referer": "https://www.bilibili.com/",
             "Accept": "application/json, text/plain, */*",
         }
-        cookie = self._bilibili_cookie()
-        if cookie:
-            headers["Cookie"] = cookie
         if isinstance(overrides, dict):
             canonical_keys = {
-                "cookie": "Cookie",
                 "user-agent": "User-Agent",
                 "referer": "Referer",
                 "accept": "Accept",
@@ -394,28 +404,7 @@ class BilibiliMediaResolver:
                 normalized_key = str(key or "").strip()
                 canonical_key = canonical_keys.get(normalized_key.lower())
                 if canonical_key:
-                    text = re.sub(r"[\r\n]", "", str(value or "")).strip()
-                    if text:
+                    text = str(value or "").strip()
+                    if text and not any(ord(c) < 32 for c in text):
                         headers[canonical_key] = text
         return headers
-
-    def _bilibili_cookie(self) -> str:
-        path = self.data_root / "config" / "astrbot_plugin_bilibili_bot_config.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            return ""
-        if not isinstance(data, dict):
-            return ""
-        pairs = []
-        for config_key, cookie_key in (
-            ("SESSDATA", "SESSDATA"),
-            ("BILI_JCT", "bili_jct"),
-            ("DEDE_USER_ID", "DedeUserID"),
-            ("BUVID3", "buvid3"),
-            ("BUVID4", "buvid4"),
-        ):
-            value = re.sub(r"[\r\n;]", "", str(data.get(config_key) or "").strip())
-            if value:
-                pairs.append(f"{cookie_key}={value}")
-        return "; ".join(pairs)

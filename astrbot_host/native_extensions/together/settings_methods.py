@@ -50,9 +50,9 @@ class TogetherSettingsMethods:
         try:
             url = await self.quick_tunnel.start(timeout=40)
         except Exception as exc:
-            logger.warning('[TogetherCompanion] 临时公网访问启动失败: %s', _single_line(exc, 300))
+            logger.warning('[TogetherCompanion] 临时公网访问启动失败: %s', type(exc).__name__)
             return {'status': 'error', 'message': _single_line(exc, 300), 'data': {}}
-        logger.info('[TogetherCompanion] 临时公网访问已启动: %s', url)
+        logger.info('[TogetherCompanion] 临时公网访问已启动')
         return {'status': 'ok', 'data': {'url': url, 'tunnel': self.quick_tunnel.status()}}
 
     async def page_stop_tunnel(self) -> dict[str, Any]:
@@ -87,12 +87,12 @@ class TogetherSettingsMethods:
             try:
                 browser_opened = bool(await asyncio.to_thread(webbrowser.open, browser_url, new=2, autoraise=True))
             except Exception as exc:
-                logger.warning('[TogetherCompanion] 唤起系统浏览器失败: mode=%s error=%s', browser_ticket.mode, _single_line(exc))
+                logger.warning('[TogetherCompanion] 唤起系统浏览器失败: mode=%s error=%s', browser_ticket.mode, type(exc).__name__)
         elif browser_requested:
-            logger.info('[TogetherCompanion] 当前拓展页不是本机访问，跳过服务器浏览器唤起: remote=%s', _single_line(client_host) or '未知')
+            logger.info('[TogetherCompanion] 当前拓展页不是本机访问，跳过服务器浏览器唤起')
         ticket = self._issue_resolved_room_ticket(mode=mode, user_id=resolved_user, native_v2=native_v2)
         room_url = self._ticket_url(ticket)
-        logger.info('[TogetherCompanion] 拓展页已创建房间凭据: mode=%s user=%s expires_in=%ss browser_opened=%s', ticket.mode, ticket.user_id or '未指定', max(0, int(ticket.expires_at - time.time())), browser_opened)
+        logger.info('[TogetherCompanion] 拓展页已创建房间凭据: mode=%s expires_in=%ss browser_opened=%s', ticket.mode, max(0, int(ticket.expires_at - time.time())), browser_opened)
         return {'status': 'ok', 'data': {'url': room_url, 'mode': ticket.mode, 'expires_at': ticket.expires_at, 'browser_opened': browser_opened, 'browser_launch_available': browser_launch_available}}
 
     async def page_config(self) -> dict[str, Any]:
@@ -219,7 +219,7 @@ class TogetherSettingsMethods:
             except TypeError:
                 continue
             except Exception as exc:
-                logger.debug('[TogetherCompanion] 保存拓展页配置失败: method=%s error=%s', method_name, exc)
+                logger.debug('[TogetherCompanion] 保存拓展页配置失败: method=%s error=%s', method_name, type(exc).__name__)
         return False
 
     async def _page_provider_options(self) -> dict[str, list[dict[str, str]]]:
@@ -234,7 +234,7 @@ class TogetherSettingsMethods:
                     result = await result
                 providers.extend(list(result or []))
             except Exception as exc:
-                logger.debug('[TogetherCompanion] 读取 Provider 列表失败: getter=%s error=%s', getter_name, exc)
+                logger.debug('[TogetherCompanion] 读取 Provider 列表失败: getter=%s error=%s', getter_name, type(exc).__name__)
                 continue
         manager = getattr(self.context, 'provider_manager', None)
         inst_map = getattr(manager, 'inst_map', None)

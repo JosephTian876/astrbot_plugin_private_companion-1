@@ -36,7 +36,8 @@ TOGETHER_INPUT_OWNER = "conversation.together_input"
 TOGETHER_ASSISTANT_OWNER = "conversation.together_assistant"
 TOGETHER_OWNERS = frozenset({TOGETHER_INPUT_OWNER, TOGETHER_ASSISTANT_OWNER})
 REALITY_ASSISTANT_OWNER = "conversation.reality_assistant"
-NATIVE_OWNERS = frozenset({INPUT_OWNER, ASSISTANT_OWNER, REALITY_ASSISTANT_OWNER}) | TOGETHER_OWNERS
+MOBILE_INPUT_OWNER = "conversation.mobile_input"
+NATIVE_OWNERS = frozenset({INPUT_OWNER, ASSISTANT_OWNER, REALITY_ASSISTANT_OWNER, MOBILE_INPUT_OWNER}) | TOGETHER_OWNERS
 NATIVE_FEEDS = frozenset({"native_human", "native_reply"})
 logger = logging.getLogger(__name__)
 
@@ -295,6 +296,20 @@ class NativeConversationObservations:
         owner = TOGETHER_INPUT_OWNER if kind == "input" else TOGETHER_ASSISTANT_OWNER
         return self._record(context, observation_id, event_id, event_id, text, at, kind=kind,
             state="input_observed" if kind == "input" else "send_returned", source_owner=owner)
+
+    def capture_mobile_input(self, context, *, observation_id, caption, transcript, media_kind, at):
+        """A shared note is a user input. Never turn it into an assistant send or start a reply."""
+        if context.scope.kind is not ScopeKind.PRIVATE or context.audience.recipients != (context.actor.subject,):
+            raise TaskError("mobile_input_not_private", "mobile input requires the original private audience")
+        parts = [caption] if caption else []
+        if media_kind == "voice":
+            parts.append("[手机语音转写] " + transcript if transcript else "[手机语音，暂无转写]")
+        elif media_kind == "photo":
+            parts.append("[手机照片]")
+        if not parts:
+            return None
+        return self._record(context, observation_id, observation_id, observation_id, "\n".join(parts),
+                            at, kind="input", state="input_observed", source_owner=MOBILE_INPUT_OWNER)
 
     def capture_reality(self, context, *, observation_id, event_id, text, at):
         """Actual local playback or chat send; never a fabricated core reply receipt."""

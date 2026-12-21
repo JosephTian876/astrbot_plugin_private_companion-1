@@ -39,7 +39,6 @@ from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from .breeze_audio import is_breeze
 from .fish_audio import (
     DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS,
-    S3ProHTTPError,
     StreamReadIdleTimeoutError,
     fish_provider_model,
     normalize_fish_emotion_cues,
@@ -437,25 +436,6 @@ _SECRET_KV_RE = re.compile(
     r"((?:api[_-]?key|access[_-]?token|auth(?:orization)?|token|secret)\s*[=:]\s*)[^\s,;\"'&]+",
     re.I,
 )
-_TRANSIENT_HTTP_STATUS_RE = re.compile(r"(?:状态码|status(?:\s*code)?|http)\s*[:：=]?\s*(429|500|502|503|504)\b", re.I)
-_TRANSIENT_TRANSPORT_NAMES = frozenset({
-    "TimeoutError",
-    "ReadTimeout",
-    "ConnectTimeout",
-    "WriteTimeout",
-    "PoolTimeout",
-    "ConnectError",
-    "RemoteProtocolError",
-    "ReadError",
-    "WriteError",
-    "NetworkError",
-    "ClientConnectorError",
-    "ServerDisconnectedError",
-    "ClientPayloadError",
-    "ConnectionResetError",
-    "ConnectionAbortedError",
-    "BrokenPipeError",
-})
 _PRE_SUBMIT_ERRORS = frozenset({
     "ConnectTimeout", "ConnectError", "ClientConnectorError", "ConnectionTimeoutError",
     "ConnectionRefusedError", "PoolTimeout",
@@ -519,8 +499,6 @@ def _can_retry_connection(error):
     if (submitted is True or getattr(error, "may_be_billed", False)
             or getattr(error, "retry_count", 0) or getattr(error, "response", None) is not None):
         return False
-    if _http_status_code(error) is not None:
-        return False
     return (type(error).__name__ in _PRE_SUBMIT_ERRORS
             or (submitted is False and isinstance(error, (TimeoutError, ConnectionError))))
 
@@ -541,26 +519,7 @@ def _can_failover_provider(error: BaseException, *, http_status: int | None = No
         return True
     if getattr(error, "may_be_billed", False):
         return False
-    return isinstance(error, (TimeoutError, ConnectionError)) or type(error).__name__ in _FAILOVER_TRANSPORT_ERRORS
-
-
-def _is_transient_tts_error(error: BaseException) -> bool:
-    """Classify transient network/5xx/429 TTS errors eligible for 1x same-provider retry."""
-    if isinstance(error, (VoiceAudioTooLargeError, asyncio.CancelledError)):
-        return False
-    if isinstance(error, S3ProHTTPError):
-        return error.status_code in {429, 500, 502, 503, 504}
-    if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
-        return True
-    if type(error).__name__ in _TRANSIENT_TRANSPORT_NAMES:
-        return True
-    detail = str(error or "")
-    if _TRANSIENT_HTTP_STATUS_RE.search(detail):
-        return True
-    lowered = detail.casefold()
-    if any(tok in lowered for tok in ("timed out", "timeout", "connection reset", "temporarily unavailable", "bad gateway", "service unavailable", "rate limit")):
-        return True
-    return False
+    return isinstance(error, TimeoutError) or type(error).__name__ in _FAILOVER_TRANSPORT_ERRORS
 
 
 def _tts_provider_allows_model_override(config, model):
@@ -1303,8 +1262,9 @@ class NativeVoiceReply:
                      explicit_voice_override=False,
                      stream_read_idle_timeout_seconds=None,
                      retry_backoff_seconds=DEFAULT_CHUNK_RETRY_BACKOFF_SECONDS,
-                     authorize_retry=None,
-                     failure_report=None):
+                     authorize_retry=None, failure_report=None):
+        deadline = perf_counter() + timeout_seconds
+        attempts = 0
         scope = task_context.scope
         kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
         umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
@@ -1370,9 +1330,6 @@ class NativeVoiceReply:
             # 朗读侧不剥。可见正文侧才按引擎清洗，见 core_reply_segmentation 的
             # Breeze 后处理（那里是本轮可见正文最终外发的唯一收敛点）。
             audio = None
-            attempts = 0
-            deadline = perf_counter() + max(0.1, float(timeout_seconds))
-            switched_from_failure = bool(missing_ids)
             for attempt_index, (cand_id, raw_provider) in enumerate(candidates, start=1):
                 provider = raw_provider
                 if singing and not supports_singsing(provider):
@@ -1421,6 +1378,8 @@ class NativeVoiceReply:
                     render_text = SINGING_PROVIDER_CUE + render_text
                 elif not render_text.strip():
                     continue
+                # Prefer an explicitly configured failover on the second
+                # attempt, otherwise reconnect once to the same provider.
                 max_same_provider_attempts = 1 if singing or len(candidates) > 1 else 2
                 max_total_attempts = max(2, len(candidates))
                 chunk_label = "-" if chunk_index is None else f"{int(chunk_index) + 1}/{max(1, int(chunk_count or 1))}"
@@ -1428,8 +1387,9 @@ class NativeVoiceReply:
                 for same_attempt in range(1, max_same_provider_attempts + 1):
                     if attempts >= max_total_attempts:
                         return None
-                    if attempts and callable(authorize_retry):
-                        await authorize_retry()
+                    if attempts:
+                        if callable(authorize_retry):
+                            await authorize_retry()
                     started = perf_counter()
                     remaining = deadline - started
                     if remaining <= 0:
@@ -1474,6 +1434,10 @@ class NativeVoiceReply:
                                     audio = await self._synthesize(
                                         provider, spoken, remaining, extra_params=attempt_extra_params
                                     )
+                        if audio is None:
+                            # The call returned without a usable payload. Its
+                            # execution and any charge cannot be undone.
+                            return None
                         break
                     except VoiceAudioTooLargeError as error:
                         logger.warning(
@@ -1483,14 +1447,12 @@ class NativeVoiceReply:
                             error.audio_format or "unknown",
                             f"{error.duration_seconds:.1f}s" if error.duration_seconds is not None else "unknown",
                         )
+                        error.submitted = True
                         raise
                     except Exception as error:
                         elapsed_ms = int((perf_counter() - started) * 1000)
                         http_status = _http_status_code(error)
-                        safe_retry = not singing and (
-                            _can_retry_connection(error)
-                            or (int(chunk_count or 1) > 1 and _is_transient_tts_error(error))
-                        )
+                        safe_retry = not singing and _can_retry_connection(error)
                         has_next_candidate = attempt_index < len(candidates)
                         backoff = max(0.0, float(retry_backoff_seconds))
                         within_budget = attempts < max_total_attempts and perf_counter() + backoff < deadline
@@ -1512,31 +1474,21 @@ class NativeVoiceReply:
                             "[CompanionV2] 语音合成失败 provider_id=%s error_type=%s elapsed_ms=%d "
                             "chars=%d chunk_index=%s voice_override=%s model_override=%s asmr=%s "
                             "http_status=%s retry=%s failover=%s detail=%s",
-                            cand_id or "default",
-                            type(error).__name__,
-                            elapsed_ms,
-                            len(render_text),
-                            chunk_label,
-                            attempt_voice_override or "-",
-                            model_override or "-",
-                            asmr_active,
-                            http_status,
-                            can_retry_same,
-                            can_failover,
-                            _sanitize_tts_error_detail(error),
+                            cand_id or "default", type(error).__name__, elapsed_ms,
+                            len(render_text), chunk_label, bool(attempt_voice_override), bool(model_override),
+                            asmr_active, http_status, can_retry_same, can_failover, _sanitize_tts_error_detail(error),
                         )
                         if can_retry_same:
-                            if backoff > 0:
+                            if backoff:
                                 await asyncio.sleep(backoff)
                             continue
                         if can_failover:
-                            switched_from_failure = True
-                            if backoff > 0:
+                            if backoff:
                                 await asyncio.sleep(backoff)
                             break
                         return None
                 if audio is not None:
-                    if switched_from_failure or attempt_index > 1:
+                    if attempt_index > 1:
                         elapsed_ms = int((perf_counter() - started) * 1000)
                         logger.info(
                             "[CompanionV2] 语音合成已切换至备选 Provider provider_id=%s attempt=%d elapsed_ms=%d",
@@ -1545,16 +1497,8 @@ class NativeVoiceReply:
                             elapsed_ms,
                         )
                     break
-                if not switched_from_failure:
-                    elapsed_ms = int((perf_counter() - started) * 1000)
-                    logger.warning(
-                        "[CompanionV2] 语音合成未返回有效音频，尝试下一个备选 provider_id=%s elapsed_ms=%d",
-                        cand_id or "default",
-                        elapsed_ms,
-                    )
-                    switched_from_failure = True
 
-            if audio is None and not singing:
+            if audio is None and not singing and not attempts:
                 # V2 normally uses AstrBot's TTS provider. The V1 MiMo
                 # tool bridge remains a fallback for the native path.
                 mimo_cfg = self._resolve_mimo_settings(
@@ -1568,7 +1512,7 @@ class NativeVoiceReply:
                 )
                 if mimo is not None:
                     logger.info("[CompanionV2] AstrBot TTS 不可用，尝试 MiMo Voice Clone 工具桥")
-                    audio = await self._synthesize(mimo, base_text, timeout_seconds, allow_data=True)
+                    audio = await self._synthesize(mimo, base_text, max(0, deadline - perf_counter()), allow_data=True)
             if audio is not None:
                 if (
                     asmr_active

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time
+from functools import lru_cache
 import json
 import re
 from types import MappingProxyType
@@ -244,6 +245,7 @@ class ContactField(FieldDefinition):
         return value
 
 
+@lru_cache(maxsize=1)
 def configuration_fields():
     defaults = {"enabled": False, "pause_until": "", "note": "", "style_prompt": "",
                 "generation_mode": "single", "quiet_enabled": False,

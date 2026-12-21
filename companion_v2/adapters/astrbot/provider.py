@@ -932,7 +932,7 @@ class AstrBotTextProvider:
         return False
 
     def _effective_provider_timeout(self, requested_timeout):
-        """Resolve per-call provider timeout so explicit child timeouts are never clamped."""
+        """Resolve per-call provider timeout under the #198 non-clamping rule."""
         parent = coerce_positive_timeout(self.config.get("timeout"))
         if parent is None:
             parent = coerce_positive_timeout(getattr(self.native, "timeout", None))

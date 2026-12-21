@@ -815,8 +815,18 @@ class NativePrivateBridge:
                 raise TaskError("host_persona_unavailable", "the V2 persona mapping no longer exists in AstrBot")
             if persona.get("name") != selected:
                 raise TaskError("host_persona_invalid", "AstrBot returned a different persona than the V2 mapping")
+        if not window_snapshot_used:
+            if await bounded_native_lookup(manager.get_curr_conversation_id(umo), operation="conversation_verify") != cid:
+                raise TaskError("host_conversation_changed", "host conversation changed during persona lookup")
+            if self.persona_window_snapshot_lookup is not None:
+                current = self.persona_window_snapshot_lookup(umo, account.self_id)
+                if inspect.isawaitable(current):
+                    current = await bounded_native_lookup(current, operation="persona_snapshot", report_slow=False)
+                previous_revision = snapshot.get("selection_revision") if isinstance(snapshot, dict) else None
+                current_revision = current.get("selection_revision") if isinstance(current, dict) else None
+                if previous_revision != current_revision:
+                    raise TaskError("host_conversation_changed", "window selection changed during persona lookup")
         projection = self._persona_projection(account, selected)
-        special = False
         if (not window_snapshot_used
                 and await bounded_native_lookup(manager.get_curr_conversation_id(umo),
                                                 operation="conversation_verify") != cid):
@@ -829,7 +839,7 @@ class NativePrivateBridge:
                 self.persona_window_snapshot_update(*args, override=True)
             else:
                 self.persona_window_snapshot_update(*args)
-        return cid, selected, persona, special
+        return cid, selected, persona, False
 
     async def _selected_role_snapshot(self, account, umo):
         cid, selected, persona, special = await self._selected_persona(account, umo)

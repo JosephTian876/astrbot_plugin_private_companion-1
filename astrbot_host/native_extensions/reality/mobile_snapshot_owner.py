@@ -321,6 +321,7 @@ class MobileSnapshotOwner:
             state = self._user(user_id)
             state.binding_revision += 1
             now = time.time()
+            active = []
             for item in self.gateway._mobile_sessions.values():
                 if item.get("user_id") != user_id or item.get("expires_at", 0) <= now:
                     continue
@@ -329,6 +330,9 @@ class MobileSnapshotOwner:
                     state.subject_ref = subject
                 item["snapshot_binding_revision"] = state.binding_revision
                 item["snapshot_provider_generation"] = self.generation
+                if not item.get("pending_host_validation"):
+                    active.append(item)
+            self.gateway._mobile_refresh_window(user_id, active)
 
     def session_changed(self, user_id: str, session: dict | None = None) -> None:
         with self.gateway._mobile_state_lock:
@@ -343,12 +347,14 @@ class MobileSnapshotOwner:
                     identity = api.reality_mobile_context(user_id) if api is not None else {}
                 except Exception:
                     identity = {}
+                identity = identity if isinstance(identity, dict) else {}
                 subject = identity.get("subject_ref") if identity.get("schema") == "companion.reality-mobile-context.v1" else ""
                 state.subject_ref = subject or ""
                 state.authority_state = None
                 session["snapshot_subject_ref"] = state.subject_ref
                 session["snapshot_context_key"] = identity.get("context_key", "") if isinstance(identity, dict) else ""
-                session["snapshot_session_ref"] = "session:" + uuid4().hex
+                session["snapshot_persona_id"] = identity.get("persona_id") or ""
+                session.setdefault("snapshot_session_ref", "session:" + uuid4().hex)
             now = time.time()
             active_refs = set()
             for item in self.gateway._mobile_sessions.values():
@@ -359,6 +365,10 @@ class MobileSnapshotOwner:
                             and item.get("snapshot_subject_ref") == state.subject_ref):
                         active_refs.add(item.get("snapshot_session_ref"))
             active_refs.discard(None)
+            self.gateway._mobile_refresh_window(user_id, [
+                item for item in self.gateway._mobile_sessions.values()
+                if item.get("snapshot_session_ref") in active_refs and item.get("user_id") == user_id
+            ])
             # Invalidate old read tickets, but keep samples from an unchanged
             # uploading session. Pairing/closing an observer must not erase a
             # phone's uploads or shorten their original retention deadline.
@@ -423,6 +433,9 @@ class MobileSnapshotOwner:
             return "rejected"
         if (isinstance(context, dict)
                 and context.get("schema") == "companion.reality-mobile-context.v1"
+                and context.get("user_id") == user_id
+                and (not session.get("snapshot_persona_id")
+                     or context.get("persona_id") == session["snapshot_persona_id"])
                 and context.get("subject_ref") == subject
                 and context.get("context_key") == session.get("snapshot_context_key")):
             return "authorized"

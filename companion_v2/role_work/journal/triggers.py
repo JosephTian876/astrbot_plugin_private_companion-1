@@ -331,10 +331,38 @@ class JournalTriggers:
             "preserved_model_calls": list(preserved),
         }
 
-    def _admit(self, context, target, role_instruction, retry_of, retry_id, *, restore_revision=0):
+    @staticmethod
+    def _binding(target, activity_ref, restore_revision):
+        binding = {"kind": target.key.kind.value, "local_date": target.key.local_date,
+                   "restore_revision": restore_revision}
+        if activity_ref is not None:
+            binding.update(activity_id=activity_ref.lineage_id, activity_revision=activity_ref.revision)
+        return binding
+
+    @staticmethod
+    def binding_key(operation_id):
+        return "journal.target." + operation_id
+
+    def _verify_binding(self, operation_id, target, binding):
+        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?",
+                                    (self.binding_key(operation_id),))
+        if row is None:
+            # Old diary receipts carry their full target in the ledger. Old dream
+            # receipts lack the sleep identity and cannot be rebound on date alone.
+            if target.key.kind is JournalKind.DREAM:
+                raise _context_mismatch("sleep_activity")
+            return
+        if row["value"] != json.dumps(binding, sort_keys=True):
+            if target.key.kind is JournalKind.DREAM:
+                raise _context_mismatch("sleep_activity")
+            raise TaskError("journal_revision_conflict", "journal changed since the failed attempt")
+
+    def _admit(self, context, target, role_instruction, retry_of, retry_id, *, restore_revision=0,
+               activity_ref=None):
         if (retry_of is None) != (retry_id is None):
             raise ValueError("explicit retry needs both its original operation and a new request ID")
         parameters = digest([context.key, target, role_instruction])
+        binding = self._binding(target, activity_ref, restore_revision)
         if retry_of is not None:
             if not isinstance(retry_id, str) or not retry_id.strip() or len(retry_id) > 256:
                 raise ValueError("retry requires a stable bounded request ID")
@@ -343,6 +371,7 @@ class JournalTriggers:
             abandoned = False
             if previous.is_success:
                 self.inspect(context, target, retry_of)
+                self._verify_binding(retry_of, target, binding)
                 prev_op = previous.unwrap()
                 abandoned = prev_op.state is OperationState.UNKNOWN and self._is_abandoned_unknown(retry_of)
                 settled = prev_op.state is OperationState.COMPLETED or abandoned
@@ -350,7 +379,8 @@ class JournalTriggers:
                 # A stale page can retain the original ID after a manual cleanup.
                 # Only recreate this exact first attempt when no child remains.
                 first_id = "journal-trigger-" + digest([target.key, None])
-                if (previous.failure.code != "operation_not_found" or retry_of != first_id
+                if (target.key.kind is JournalKind.DREAM
+                        or previous.failure.code != "operation_not_found" or retry_of != first_id
                         or any(original_tasks)):
                     require(previous)
                 retry_of = retry_id = None
@@ -370,7 +400,7 @@ class JournalTriggers:
         operation = OperationRef(identifier, self.OWNER, target.scope, VersionRef(digest(target.key), 1),
                                  identifier + ":" + context.key)
         parameter_hash = digest([parameters, retry_id])
-        with self.runtime.transaction():
+        with self.runtime.transaction() as connection:
             existing = self.runtime.read_one("SELECT 1 FROM operations WHERE operation_id = ?", (identifier,))
             if not existing:
                 head = self.journal.head(target.key)
@@ -379,8 +409,14 @@ class JournalTriggers:
                         raise TaskError("journal_revision_conflict", "deleted journal changed")
                 elif head.state is not JournalState.ABSENT:
                     return JournalTriggerReceipt(None, head.state.value)
-            return require(self.journal.operations.reserve(operation, parameter_hash=parameter_hash,
-                                                           observed_at=self.tasks.now()))
+            reserved = require(self.journal.operations.reserve(operation, parameter_hash=parameter_hash,
+                                                               observed_at=self.tasks.now()))
+            if not reserved.replayed:
+                connection.execute("INSERT OR REPLACE INTO runtime_metadata(key, value) VALUES (?, ?)",
+                                   (self.binding_key(identifier), json.dumps(binding, sort_keys=True)))
+            elif target.key.kind is JournalKind.DREAM:
+                self._verify_binding(identifier, target, binding)
+            return reserved
 
     def _settle(self, context, operation, *, interrupted=False):
         require(self.tasks.check_generation())
@@ -426,11 +462,12 @@ class JournalTriggers:
             self.authorize(context, event, role_instruction=role_instruction)
             restore_revision = 0
             if regenerate:
-                head = self.journal.head(target.key)
+                head = await asyncio.to_thread(self.journal.head, target.key)
                 if head.state is JournalState.DELETED:
                     restore_revision = head.revision
             operation = self._admit(context, target, role_instruction, retry_of, retry_id,
-                                    restore_revision=restore_revision)
+                                    restore_revision=restore_revision,
+                                    activity_ref=extra[0].activity if extra else None)
             if isinstance(operation, JournalTriggerReceipt):
                 return Outcome.success(operation)
             if regenerate and operation.replayed and operation.state is OperationState.ACCEPTED:
@@ -438,7 +475,7 @@ class JournalTriggers:
             if operation.replayed:
                 return Outcome.success(self._receipt(context, operation, replayed=True))
             self._invocations.add(invocation)
-            candidates = self.collector.for_day(context, target)
+            candidates = await asyncio.to_thread(self.collector.for_day, context, target)
             if extra or restore_revision:
                 candidates = replace(candidates, materials=candidates.materials + extra,
                                      restore_revision=restore_revision)

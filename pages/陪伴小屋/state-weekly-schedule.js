@@ -8,6 +8,7 @@ window.CompanionWeeklySchedule = (() => {
   const parity = {all: "每周", odd: "单周", even: "双周"};
   const actions = {cancel: "取消当天固定安排", replace: "改用当天临时安排"};
   const interruptibility = {busy: "忙碌", free: "空闲", do_not_disturb: "勿扰"};
+  const normalizeAvailability = value => value.trim().toLowerCase().replaceAll("-", "_");
   const textLimits = {title: 96, location: 128, presence: 8, detail: 512};
   const entryKeys = ["slot", "start", "end", "interruptibility", ...Object.keys(textLimits)];
   const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -75,7 +76,7 @@ window.CompanionWeeklySchedule = (() => {
           || Object.entries(textLimits).some(([key, max]) => !validText(entry[key], max)))
         return {error: `${label}需要有效的安排名称，请检查文字长度。`};
       if (entry.interruptibility != null && (typeof entry.interruptibility !== "string"
-          || !Object.hasOwn(interruptibility, entry.interruptibility.trim().toLowerCase().replaceAll("-", "_"))))
+          || !Object.hasOwn(interruptibility, normalizeAvailability(entry.interruptibility))))
         return {error: `${label}的忙闲状态无效。`};
       const repeat = Object.hasOwn(entry, "parity") ? entry.parity : "all";
       const weeks = entry.weeks;
@@ -132,6 +133,62 @@ window.CompanionWeeklySchedule = (() => {
     return `${schedule.entries.length} 项每周安排${count ? ` · ${count} 天临时调整` : ""}`;
   }
 
+  const headers = {term_start:"起始日期（可选）", term_end:"结束日期（可选）", skip_holidays:"法定节假日暂停"};
+  const slotLabels = {name:"节次名称", start:"节次开始时间", end:"节次结束时间"};
+  const overrideLabels = {date:"调整日期", action:"当天安排", reason:"调整备注"};
+  const commonLabels = {
+    slot:"时间来源", start:"开始时间", end:"结束时间", location:"地点", interruptibility:"忙闲状态",
+    presence:"公开短文案", detail:"备注",
+  };
+  const weeklyLabels = {title:"安排名称", ...commonLabels, weekday:"星期", parity:"重复周期",
+    weekFrom:"起始周（可选）", weekTo:"结束周（可选）"};
+  const replacementLabels = {title:"临时安排名称", ...commonLabels};
+  function searchFields() {
+    return [
+      ["", "固定课表与排班", headers], ["slots[].", "节次模板", slotLabels],
+      ["entries[].", "每周安排", weeklyLabels], ["overrides[].", "按日调整", overrideLabels],
+      ["overrides[].entries[].", "临时安排", replacementLabels],
+    ].flatMap(([prefix, sectionTitle, labels]) => Object.entries(labels).map(([key, label]) => ({
+      pattern: `${field}.${prefix}${key}`, sectionTitle, label,
+      aliases: key === "interruptibility" ? Object.values(interruptibility) : [],
+    })));
+  }
+
+  // Only array positions travel in a search path. Dates, notes and names stay in the editor.
+  function searchTarget(raw, key) {
+    const schedule = read(raw);
+    if (!schedule) return {selector:"#state-weekly-json", hint:"请先在原始数据中核对课表格式。"};
+    const select = (name, hint = "", day) => ({selector:`[data-search-key="${name}"]`, hint, day});
+    const action = (name, hint) => ({selector:`[data-weekly-action="${name}"]`, hint});
+    const indexed = key.replace(/\[\]/g, "[0]");
+    if (indexed === field + ".term_start") return {selector:"#state-weekly-term_start"};
+    const [, group, index, subIndex, name] = indexed.match(/\.(slots|overrides|entries)\[(\d+)\](?:\.entries\[(\d+)\])?\.(\w+)$/) || [];
+    if (!group) return select(indexed);
+    if (group === "slots") return Object.keys(schedule.slots || {})[index] !== undefined
+      ? select(indexed) : action("add-slot", "未找到该节次，请先添加节次。");
+    const override = Object.values(schedule.overrides || {})[index];
+    if (group === "overrides") {
+      if (!override) return {selector:"#state-weekly-new-date", hint:"未找到当天调整，请先选择日期并添加。"};
+      if (subIndex === undefined) return select(indexed);
+      if (override.action !== "replace") return select(`${field}.overrides[${index}].action`, "请选择改用当天临时安排后再编辑。");
+      if (!override.entries?.[subIndex]) return {
+        selector:`[data-weekly-action="add-replacement"][data-weekly-index="${index}"]`,
+        hint:"未找到这条临时安排，请先添加。",
+      };
+    }
+    const entry = subIndex === undefined ? schedule.entries[index] : override.entries[subIndex];
+    if (!entry) return action("add", "未找到这条固定安排，请先选择星期并添加。");
+    const day = entry.weekday;
+    if (name === "weekday") return {day, selector:`#state-weekly-day-${day}`, hint:"这是该安排所在的星期。"};
+    if (entry.slot && ["start", "end"].includes(name)) {
+      const position = Object.keys(schedule.slots || {}).indexOf(entry.slot);
+      if (position >= 0) return select(`${field}.slots[${position}].${name}`, "当前安排使用节次，时间在对应节次中设置。", day);
+    }
+    if (name === "slot" && !entry.slot && !Object.keys(schedule.slots || {}).length)
+      return action("add-slot", "请先添加节次，再选择时间来源。");
+    return select(indexed, "", day);
+  }
+
   function markup(draft, escape) {
     const raw = draft.values[field] || "";
     const schedule = read(raw);
@@ -144,18 +201,28 @@ window.CompanionWeeklySchedule = (() => {
       <button type="button" class="memory-button" data-weekly-action="export">导出 JSON</button>
       <button type="button" class="memory-button" id="state-weekly-mode" data-weekly-action="mode">${rawMode ? "返回周视图" : "编辑 JSON"}</button>
     </div>`;
-    if (rawMode) return `${tools}<label for="state-weekly-json">课表 JSON<textarea id="state-weekly-json" data-state-field="${field}" rows="8" spellcheck="false">${escape(raw)}</textarea></label>${validation}`;
+    if (rawMode) return `${tools}<label for="state-weekly-json">课表 JSON<textarea id="state-weekly-json" data-state-field="${field}" data-search-key="${field}" rows="8" spellcheck="false">${escape(raw)}</textarea></label>${validation}`;
 
     const idFor = token => "state-weekly-" + token.replaceAll(":", "-");
+    const searchKey = token => {
+      const [section, index, key, subkey] = token.split(":");
+      if (section === "slot") return `${field}.slots[${index}].${key}`;
+      if (section === "override") {
+        const path = subkey ? `entries[${key}].${subkey}` : key;
+        return `${field}.overrides[${index}].${path}`;
+      }
+      if (index) return `${field}.entries[${section}].${index}`;
+      return token === "term_start" ? field : `${field}.${token}`;
+    };
     const inputField = (token, label, type, value, attributes = "") => {
       const id = idFor(token);
       const text = typeof value === "number" ? value : displayText(value);
       const val = type === "checkbox" ? (value ? "checked" : "") : `value="${escape(text)}"`;
-      return `<label for="${id}">${label}<input id="${id}" type="${type}" data-weekly-input="${token}" ${val} ${attributes}></label>`;
+      return `<label for="${id}">${label}<input id="${id}" type="${type}" data-weekly-input="${token}" data-search-key="${searchKey(token)}" ${val} ${attributes}></label>`;
     };
     const select = (token, label, options, picked) => {
       const id = idFor(token);
-      return `<label for="${id}">${label}<select id="${id}" data-weekly-input="${token}">
+      return `<label for="${id}">${label}<select id="${id}" data-weekly-input="${token}" data-search-key="${searchKey(token)}">
         ${Object.entries(options).map(([value, text]) => `<option value="${escape(value)}" ${value === picked ? "selected" : ""}>${escape(text)}</option>`).join("")}
       </select></label>`;
     };
@@ -163,29 +230,32 @@ window.CompanionWeeklySchedule = (() => {
       `<button type="button" class="memory-button" id="${idFor([action, index, subindex].filter(Boolean).join("-"))}" data-weekly-action="${action}" data-weekly-index="${index}" data-weekly-subindex="${subindex}">${label}</button>`;
     const slots = Object.fromEntries(Object.entries(schedule.slots ?? {}).map(([name, time]) =>
       [name, `${name} · ${displayText(time.start) || "?"}–${displayText(time.end) || "?"}`]));
-    const entryFields = (entry, token, weekly) => `<div class="state-weekly-fields">
-      ${inputField(`${token}:title`, weekly ? "安排名称" : "临时安排名称", "text", entry.title, 'maxlength="96"')}
-      ${Object.keys(slots).length || entry.slot ? select(`${token}:slot`, "时间来源", {"": "自定义时间", ...slots}, entry.slot ?? "") : ""}
-      ${entry.slot ? "" : inputField(`${token}:start`, "开始时间", "time", entry.start) + inputField(`${token}:end`, "结束时间", "time", entry.end)}
-      ${weekly ? select(`${token}:parity`, "重复周期", parity, entry.parity ?? "all")
-        + inputField(`${token}:weekFrom`, "起始周（可选）", "number", entry.weeks?.[0], 'min="1" max="53"')
-        + inputField(`${token}:weekTo`, "结束周（可选）", "number", entry.weeks?.[1], 'min="1" max="53"') : ""}
-      ${inputField(`${token}:location`, "地点", "text", entry.location, 'maxlength="128"')}
-      ${select(`${token}:interruptibility`, "忙闲状态", interruptibility,
-        typeof entry.interruptibility === "string" ? entry.interruptibility.trim().toLowerCase().replaceAll("-", "_") : "busy")}
-      ${inputField(`${token}:presence`, "公开短文案", "text", entry.presence, 'maxlength="8"')}
-      ${inputField(`${token}:detail`, "备注", "text", entry.detail, 'maxlength="512"')}</div>`;
+    const entryFields = (entry, token, weekly) => {
+      const labels = weekly ? weeklyLabels : replacementLabels;
+      return `<div class="state-weekly-fields">
+      ${inputField(`${token}:title`, labels.title, "text", entry.title, 'maxlength="96"')}
+      ${Object.keys(slots).length || entry.slot ? select(`${token}:slot`, labels.slot, {"": "自定义时间", ...slots}, entry.slot ?? "") : ""}
+      ${entry.slot ? "" : inputField(`${token}:start`, labels.start, "time", entry.start) + inputField(`${token}:end`, labels.end, "time", entry.end)}
+      ${weekly ? select(`${token}:parity`, labels.parity, parity, entry.parity ?? "all")
+        + inputField(`${token}:weekFrom`, labels.weekFrom, "number", entry.weeks?.[0], 'min="1" max="53"')
+        + inputField(`${token}:weekTo`, labels.weekTo, "number", entry.weeks?.[1], 'min="1" max="53"') : ""}
+      ${inputField(`${token}:location`, labels.location, "text", entry.location, 'maxlength="128"')}
+      ${select(`${token}:interruptibility`, labels.interruptibility, interruptibility,
+        typeof entry.interruptibility === "string" ? normalizeAvailability(entry.interruptibility) : "busy")}
+      ${inputField(`${token}:presence`, labels.presence, "text", entry.presence, 'maxlength="8"')}
+      ${inputField(`${token}:detail`, labels.detail, "text", entry.detail, 'maxlength="512"')}</div>`;
+    };
     const slotFields = Object.entries(schedule.slots ?? {}).map(([name, time], index) =>
       `<fieldset class="state-weekly-entry"><legend>节次 ${index + 1}</legend><div class="state-weekly-fields">
-      ${inputField(`slot:${index}:name`, "节次名称", "text", name, 'maxlength="32"')}
-      ${inputField(`slot:${index}:start`, "节次开始时间", "time", time.start)}
-      ${inputField(`slot:${index}:end`, "节次结束时间", "time", time.end)}</div>
+      ${inputField(`slot:${index}:name`, slotLabels.name, "text", name, 'maxlength="32"')}
+      ${inputField(`slot:${index}:start`, slotLabels.start, "time", time.start)}
+      ${inputField(`slot:${index}:end`, slotLabels.end, "time", time.end)}</div>
       ${button("remove-slot", "删除节次", String(index))}</fieldset>`).join("");
     const overrideFields = Object.entries(schedule.overrides ?? {}).map(([date, override], index) =>
       `<fieldset class="state-weekly-entry"><legend>${escape(date || "临时调整")}</legend><div class="state-weekly-fields">
-      ${inputField(`override:${index}:date`, "调整日期", "date", date)}
-      ${select(`override:${index}:action`, "当天安排", actions, override.action)}
-      ${inputField(`override:${index}:reason`, "调整备注", "text", override.reason, 'maxlength="128"')}</div>
+      ${inputField(`override:${index}:date`, overrideLabels.date, "date", date)}
+      ${select(`override:${index}:action`, overrideLabels.action, actions, override.action)}
+      ${inputField(`override:${index}:reason`, overrideLabels.reason, "text", override.reason, 'maxlength="128"')}</div>
       ${override.action === "replace" ? (override.entries ?? []).map((entry, entryIndex) =>
         `<div class="state-weekly-replacement">${entryFields(entry, `override:${index}:${entryIndex}`, false)}
         ${button("remove-replacement", "删除临时安排", String(index), String(entryIndex))}</div>`).join("")
@@ -196,11 +266,11 @@ window.CompanionWeeklySchedule = (() => {
         ${entryFields(entry, String(index), true)}${button("remove", "删除该安排", String(index))}</fieldset>` : "").join("");
     const counts = weekdays.map((_, index) => schedule.entries.filter(item => item.weekday === index + 1).length);
     return `<div class="state-weekly-fields">
-      ${inputField("term_start", "起始日期（可选）", "date", schedule.term_start)}
-      ${inputField("term_end", "结束日期（可选）", "date", schedule.term_end)}
-      ${inputField("skip_holidays", "法定节假日暂停", "checkbox", schedule.skip_holidays !== false)}
+      ${inputField("term_start", headers.term_start, "date", schedule.term_start)}
+      ${inputField("term_end", headers.term_end, "date", schedule.term_end)}
+      ${inputField("skip_holidays", headers.skip_holidays, "checkbox", schedule.skip_holidays !== false)}
     </div>
-    <p class="state-edit-help">填写起始日期后，可按单双周或周次安排课程和班次。</p>
+    <p class="state-edit-help">填写起始日期后，可按单双周或周次安排课程和班次。开启忙碌回复后，勿扰时段会暂停主动搭话，点名和约好的提醒仍照常处理。</p>
     <div class="state-weekly-grid" role="group" aria-label="选择星期">${weekdays.map((name, index) =>
       `<button type="button" id="state-weekly-day-${index + 1}" class="memory-button" aria-pressed="${day === index + 1}"
         data-weekly-action="day" data-weekly-index="${index + 1}"><span>${name}</span><small>${counts[index] ? counts[index] + " 项" : "空闲"}</small></button>`).join("")}</div>
@@ -392,5 +462,5 @@ window.CompanionWeeklySchedule = (() => {
     return raw.trim();
   }
 
-  return {markup, input, action, problem, importFile, summary, rememberPanels};
+  return {markup, input, action, problem, importFile, summary, rememberPanels, searchFields, searchTarget};
 })();

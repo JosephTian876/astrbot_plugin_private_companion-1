@@ -7,13 +7,14 @@ Enforces unique key (user_id, source, date), monotonic captured_at guard, and 90
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
 import threading
 from typing import Any
 
-from companion_v2.conversation.unified_health import RETENTION_DAYS
+from companion_v2.conversation.unified_health import HealthSnapshotError, RETENTION_DAYS
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS health_daily (
@@ -30,6 +31,10 @@ CREATE TABLE IF NOT EXISTS health_daily (
 );
 CREATE INDEX IF NOT EXISTS idx_health_daily_user_updated
     ON health_daily (user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS health_uploads (
+    owner TEXT NOT NULL, request_id TEXT NOT NULL, signature TEXT NOT NULL,
+    receipt TEXT NOT NULL, received_at REAL NOT NULL, PRIMARY KEY(owner, request_id)
+) WITHOUT ROWID;
 """
 
 
@@ -65,6 +70,7 @@ class UnifiedHealthStore:
             "DELETE FROM health_daily WHERE date < ? OR updated_at < ?",
             (cutoff_date, cutoff_ts),
         )
+        conn.execute("DELETE FROM health_uploads WHERE received_at < ?", (cutoff_ts,))
         self._last_purge_day = today_str
         return max(0, cur.rowcount or 0)
 
@@ -85,6 +91,8 @@ class UnifiedHealthStore:
         device_json = json.dumps(validated.get("device") or {}, ensure_ascii=False, separators=(",", ":"))
         days: list[dict[str, Any]] = list(validated.get("days") or [])
         rejected: list[dict[str, str]] = list(validated.get("rejected") or [])
+        signature = hashlib.sha256(json.dumps(validated, sort_keys=True, ensure_ascii=False,
+                                             separators=(",", ":")).encode()).hexdigest()
 
         days_written = 0
         dedup_hits = 0
@@ -93,21 +101,53 @@ class UnifiedHealthStore:
             conn = self._connect()
             try:
                 with conn:
+                    conn.execute("BEGIN IMMEDIATE")
                     self._purge_expired_locked(conn, now_dt)
+                    if request_id:
+                        prior = conn.execute(
+                            "SELECT signature,receipt FROM health_uploads WHERE owner=? AND request_id=?",
+                            (user_id, request_id)).fetchone()
+                        if prior is not None:
+                            saved = json.loads(prior["receipt"])
+                            if prior["signature"] == signature:
+                                return {**saved, "deduplicated": True}
+                            if not validated.get("patch") and captured_at < saved["captured_at"]:
+                                # A pre-patch client reusing yesterday's ID still gets its per-day stale receipt.
+                                return {"accepted": False, "days_written": 0, "deduplicated": False,
+                                        "received_at": int(now_epoch), "days_rejected": [
+                                            {"date": day["date"], "reason": "stale_captured_at"} for day in days]}
+                            raise HealthSnapshotError("同一编号的健康摘要已变化", status=409)
                     for day in days:
                         day_str = str(day["date"])
                         row = conn.execute(
-                            "SELECT captured_at FROM health_daily WHERE user_id = ? AND source = ? AND date = ?",
+                            "SELECT captured_at,payload_json FROM health_daily WHERE user_id = ? AND source = ? AND date = ?",
                             (user_id, source, day_str),
                         ).fetchone()
+                        merged = {}
                         if row is not None:
                             existing_cap = float(row["captured_at"])
                             if captured_at < existing_cap:
                                 rejected.append({"date": day_str, "reason": "stale_captured_at"})
                                 continue
-                            if captured_at == existing_cap:
+                            merged = json.loads(row["payload_json"])
+                        times = merged.pop("_field_times", {})
+                        if row is not None:
+                            for field in merged:
+                                if field != "date":
+                                    times.setdefault(field, existing_cap)
+                            if captured_at == existing_cap and all(merged.get(k) == v for k, v in day.items()):
                                 dedup_hits += 1
-                        payload_json = json.dumps(day, ensure_ascii=False, separators=(",", ":"))
+                                days_written += 1
+                                continue
+                        for field, value in day.items():
+                            if field == "date" or value is None or value in ([], {}):
+                                continue
+                            if field == "sleep":
+                                value = {**merged.get("sleep", {}), **value}
+                            merged[field] = value
+                            times[field] = captured_at
+                        merged.update(date=day_str, _field_times=times)
+                        payload_json = json.dumps(merged, ensure_ascii=False, separators=(",", ":"))
                         conn.execute(
                             """
                             INSERT INTO health_daily (
@@ -128,16 +168,18 @@ class UnifiedHealthStore:
                             ),
                         )
                         days_written += 1
+                    receipt = {
+                        "accepted": days_written > 0, "days_written": days_written, "days_rejected": rejected,
+                        "deduplicated": days_written > 0 and dedup_hits == days_written,
+                        "received_at": int(now_epoch), "captured_at": captured_at, "request_id": request_id,
+                    }
+                    if request_id:
+                        conn.execute("INSERT INTO health_uploads VALUES(?,?,?,?,?)",
+                                     (user_id, request_id, signature, json.dumps(receipt), now_epoch))
             finally:
                 conn.close()
 
-        return {
-            "accepted": days_written > 0,
-            "days_written": days_written,
-            "days_rejected": rejected,
-            "deduplicated": days_written > 0 and dedup_hits == days_written,
-            "received_at": int(now_epoch),
-        }
+        return receipt
 
     @staticmethod
     def read_dashboard_summary(db_path: Path | None) -> dict[str, Any]:
@@ -237,6 +279,7 @@ class UnifiedHealthStore:
                 payload = json.loads(row["payload_json"])
             except ValueError:
                 continue
+            times = payload.pop("_field_times", {})
             out.append({
                 "user_id": row["user_id"],
                 "source": row["source"],
@@ -245,5 +288,6 @@ class UnifiedHealthStore:
                 "captured_at": float(row["captured_at"]),
                 "updated_at": float(row["updated_at"]),
                 "payload": payload,
+                "field_times": times,
             })
         return out

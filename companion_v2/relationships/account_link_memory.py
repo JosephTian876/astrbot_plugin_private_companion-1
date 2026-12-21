@@ -35,7 +35,7 @@ def apply_policy(group, previous, at):
     group["memory_since"] = stamp(at) if changed else previous.get("memory_since", stamp(at))
 
 
-def read_scope(application, context, purpose):
+def read_scope(application, context, purpose, *, include_linked=True):
     """Re-resolve all routes and permissions on every lease validation."""
     runtime = application.runtime
     links = PrivateAccountLinks(runtime)
@@ -46,7 +46,7 @@ def read_scope(application, context, purpose):
     resolve = getattr(application, "private_account_link_resolve", None)
     if not callable(persona) or not callable(resolve):
         raise TaskError("account_link_memory_scope_unavailable", "current memory persona and routes are required")
-    shared = bool(group and group.get("memory", {}).get("enabled") is True)
+    shared = bool(include_linked and group and group.get("memory", {}).get("enabled") is True)
     window_persona = getattr(application, "private_memory_window_persona", None)
     native_persona = persona(current)
     use_window = not native_persona and not shared and callable(window_persona)
@@ -60,6 +60,8 @@ def read_scope(application, context, purpose):
     scopes = []
     for member in members:
         original = resolve(member)
+        if not include_linked and original.key != context.key:
+            raise TaskError("account_link_memory_scope_changed", "the paired private window has changed")
         resolved_persona = window_persona(member, original) if use_window else persona(member)
         if (member_for(original) != member or resolved_persona != native_persona
                 or (use_window and original.scope.session_id != context.scope.session_id)):

@@ -795,7 +795,7 @@ window.CompanionExperiencePresets = (() => {
     }),
   });
 
-  /* 三层渐进式视图字段归属：由 EXPERIENCE_FIELDS 单行声明自动派生，杜绝漏登记。 */
+  /* 三层渐进式视图字段归属：由 EXPERIENCE_FIELDS 单行声明自动派生，杜绝漏登记（BUG-8）。 */
   const EXTRA_STATIC_FIELD_TIERS = Object.freeze({
     "conversation.presentation": Object.freeze({
       max_segments: "core",

@@ -186,7 +186,7 @@ def resolve_effective_timeout(
 ) -> float:
     """Resolve an effective timeout without clamping an explicit child to a shorter parent.
 
-    Implements the explicit-child-timeout-first rule:
+    Implements the global #198 rule:
     - ``parent=6.0, child=8.0 -> 8.0`` (explicit child expands past shorter parent)
     - ``parent=6.0, child=1.5 -> 1.5`` (shorter explicit/soft timeout honored promptly)
     - ``parent=6.0, child=None -> 6.0`` (inherits parent default)

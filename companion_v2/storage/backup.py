@@ -65,7 +65,6 @@ backup page — never applied without a visible warning.
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -82,6 +81,7 @@ from uuid import uuid4
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.outcome import Outcome
 from .management import cleanup_backups
+from .runtime import summarize_foreign_key_violations
 
 
 BACKUP_FORMAT = "companion-v2.installation-backup.v2"
@@ -459,7 +459,7 @@ def _database_details(path: Path, *, installation_id: str | None = None,
         raise BackupError("backup_snapshot_unreadable", "the snapshot database cannot be opened") from error
     try:
         connection.row_factory = sqlite3.Row
-        if [tuple(row) for row in connection.execute("PRAGMA quick_check")] != [("ok",)]:
+        if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise BackupError("backup_snapshot_corrupt", "a snapshot database failed its integrity check")
         metadata = None
         if installation_id is not None or schema_version is not None:
@@ -470,11 +470,12 @@ def _database_details(path: Path, *, installation_id: str | None = None,
                 raise BackupError("backup_snapshot_schema_mismatch",
                                   "the snapshot schema revision differs from this data root")
         if foreign_keys:
-            violations = Counter(row[0] for row in connection.execute("PRAGMA foreign_key_check"))
-            if violations:
-                detail = ", ".join(f"{table[:80]}={count}" for table, count in violations.most_common(6))
-                raise BackupError("backup_snapshot_broken_references",
-                                  f"the snapshot contains {violations.total()} broken references ({detail})")
+            summary = summarize_foreign_key_violations(connection.execute("PRAGMA foreign_key_check"), separator="=")
+            if summary:
+                raise BackupError(
+                    "backup_snapshot_broken_references",
+                    f"the snapshot contains broken references ({summary})",
+                )
         table_count = connection.execute(
             "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         ).fetchone()["n"]

@@ -147,8 +147,36 @@ class OutboundDelivery:
                 or spec.not_before != request.not_before or spec.deadline_at != request.deadline_at
                 or row["sender_json"] != encode(self.sender.binding) or row["state"] == "cancelled"):
             raise TaskError("delivery_owner_changed", "delivery must retain its original owner, source and sender")
-        self._content(request, at)
+        if row["state"] == "delivered":
+            # The supervisor still authorizes this scope and actor. Once the
+            # sender has committed, prove that exact receipt instead of asking
+            # whether a new send would be allowed under today's preferences.
+            self._verify_delivered(row, request, at)
+        else:
+            self._content(request, at)
         return True
+
+    def _verify_delivered(self, row, request, at):
+        receipt = self.runtime.read_one("""SELECT receipt_json FROM background_delivery_receipts
+            WHERE delivery_id = ? AND receipt_ref = ?""", (request.delivery_id, row["receipt_ref"]))
+        proof = json.loads(receipt[0]) if receipt else {}
+        expected = {
+            "part_id": request.delivery_id, "operation_id": row["operation_id"],
+            "origin_key": request.context.key, "payload_hash": request.payload_hash,
+            "sender": json.loads(row["sender_json"]), "status": "delivered",
+            "receipt_ref": row["receipt_ref"], "platform_ref": row["platform_ref"],
+            "delivered_at": row["delivered_at"],
+        }
+        if (not isinstance(proof, dict) or not row["platform_ref"] or not row["operation_id"]
+                or not row["dispatched_at"] or not row["delivered_at"]
+                or not row["dispatched_at"] <= row["delivered_at"] <= stamp(at)
+                or row["payload_hash"] != request.payload_hash
+                or any(proof.get(key) != value for key, value in expected.items())):
+            raise TaskError("delivery_receipt_mismatch", "original delivery has no matching confirmation")
+        operation = require(self.operations.get(row["operation_id"]))
+        if (operation.state is not OperationState.COMPLETED or operation.parameter_hash != digest([
+                request.context.key, request.payload_hash, request.source_ref, self.sender.binding])):
+            raise TaskError("delivery_receipt_mismatch", "dispatch has no matching completion")
 
     def _content(self, request, at):
         content = require(self.owners[request.owner].read(request, at))

@@ -44,7 +44,7 @@ from .image_material_api import ImageMaterialsWebAPI, PREFIX as IMAGE_MATERIAL_P
 from .qzone_api import QzoneWebAPI, PREFIX as QZONE_PREFIX
 from .host_options_api import HostOptionsWebAPI
 from .storage_api import StorageWebAPI
-from .tuning_api import TuningWebAPI
+from .tuning_api import PREFIX as TUNING_PREFIX, TuningWebAPI
 from .soul_api import SoulWebAPI, PREFIX as SOUL_PREFIX
 from .works_api import WorksWebAPI
 from .delivery_audit_api import DeliveryAuditWebAPI
@@ -445,14 +445,14 @@ class MultiHostWebAPI:
                               for path, handler, methods, description in GrowthWebAPI(view).routes())
                 routes.extend((role["persona_api"] + path.removeprefix(PERSONA_PREFIX), handler, methods, description)
                               for path, handler, methods, description in PersonaWorkshopWebAPI(view).routes())
-                routes.extend((role["soul_api"] + path.removeprefix(SOUL_PREFIX), handler, methods, description)
-                              for path, handler, methods, description in SoulWebAPI(role_view).routes())
-                if role.get("legacy_api") is not None:
-                    routes.extend((role["legacy_api"] + path.removeprefix(LEGACY_PREFIX), handler, methods, description)
-                                  for path, handler, methods, description in LegacyMigrationWebAPI(view).routes())
                 config_view = TargetControllerView(
                     self.controller, target["target_id"], role["role_id"], context_target_id=source_target_id
                 )
+                routes.extend((role["soul_api"] + path.removeprefix(SOUL_PREFIX), handler, methods, description)
+                              for path, handler, methods, description in SoulWebAPI(config_view).routes())
+                if role.get("legacy_api") is not None:
+                    routes.extend((role["legacy_api"] + path.removeprefix(LEGACY_PREFIX), handler, methods, description)
+                                  for path, handler, methods, description in LegacyMigrationWebAPI(view).routes())
                 routes.extend(configuration_routes(role["reply_api"], config_view,
                     allowed_sections=TARGET_CONFIGURATION_SECTIONS))
                 routes.extend((role["image_material_api"] + path.removeprefix(IMAGE_MATERIAL_PREFIX),
@@ -461,7 +461,7 @@ class MultiHostWebAPI:
         # Keep hot literal read routes at the head of registered_web_apis so
         # AstrBot's linear route matcher hits them in <0.1ms without thrashing
         # Python's 512-entry regex cache across hundreds of per-role routes.
-        hot_exact = frozenset((PREFIX + "/page/targets", PREFIX + "/status", PREFIX + "/performance"))
+        hot_exact = frozenset((PREFIX + "/page/targets", PREFIX + "/status", TUNING_PREFIX))
         routes.sort(
             key=lambda entry: (
                 0 if entry[0].endswith("/perception-native/dashboard-summary")

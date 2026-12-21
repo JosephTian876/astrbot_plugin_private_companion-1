@@ -20,11 +20,12 @@ from typing import Any
 
 from companion_v2.decision.contract import CONFIGURABLE_DECISION_FIELDS, deterministic_skip_reason
 from companion_v2.decision.prompt import decision_questions
-from companion_v2.decision.service import _apply_followup_confidence_gate
+from companion_v2.decision.service import LayaDecisionService, _apply_followup_confidence_gate
 from companion_v2.decision.turn_intent_bundle import (
     TurnIntentBundle,
     coerce_turn_intent_bundle,
     compose_turn_intent_questions,
+    fit_turn_questions,
     parse_turn_intent_bundle,
     render_turn_intent_state,
 )
@@ -207,22 +208,9 @@ def _detect_has_recent_sticker(application, context, *, at: datetime) -> bool:
 def _detect_narrow_style_rules_present(application, context, *, at: datetime) -> bool:
     if application is None or context is None:
         return False
-    messages = getattr(application, "messages", None)
-    owner = getattr(messages, "expression_style_context", None)
-    runtime = getattr(application, "runtime", None)
-    if owner is None or runtime is None:
-        return False
-    try:
-        from companion_v2.expression.configuration import read_settings
+    from .core_reply_context import has_narrow_expression_style_candidates
 
-        policy = read_settings(runtime, context)
-        if not policy.get("enabled", True):
-            return False
-        snapshot = owner.capture(context, at, policy=policy)
-        rules = getattr(snapshot, "rules", ()) or ()
-        return len(rules) > 0
-    except Exception:
-        return False
+    return has_narrow_expression_style_candidates(application, context, at)
 
 
 def _detect_memory_provider_active(application, context, *, host_context=None) -> bool:
@@ -309,38 +297,17 @@ def _detect_pending_host_signals(application, context, *, event=None) -> tuple[s
                         break
         except Exception:
             pass
-    # 2. Recent withdrawn/recalled inputs exist in this window -> recall_query signal.
-    has_recalled = False
+    # The same permission and time window as the explicit recall tool apply
+    # before adding even its intent head. Never fetch the recalled message body.
     try:
-        row = runtime.read_one(
-            """SELECT 1
-               FROM conversation_inputs ci
-               JOIN conversation_batches cb ON cb.batch_id = ci.batch_id
-               WHERE cb.origin_key = ? AND ci.withdrawn = 1
-               LIMIT 1""",
-            (context.key,),
-        )
-        has_recalled = row is not None
-    except Exception:
-        pass
-    if not has_recalled:
-        try:
-            row = runtime.read_one(
-                """SELECT 1
-                   FROM conversation_native_observations n
-                   JOIN sources s
-                     ON s.source_id = json_extract(n.source_json, '$.source_id')
-                    AND s.lineage_id = json_extract(n.source_json, '$.version.lineage_id')
-                    AND s.source_revision = json_extract(n.source_json, '$.version.revision')
-                   WHERE n.context_key = ? AND n.kind = 'input' AND s.state = 'revoked'
-                   LIMIT 1""",
-                (context.key,),
-            )
-            has_recalled = row is not None
-        except Exception:
-            pass
-    if has_recalled:
-        signals.append("recall_query")
+        from companion_v2.conversation.recall_settings import RecallSettings
+
+        now = application.now()
+        settings = RecallSettings(application.configuration).read(context, now)
+        if application.messages.recalls.has_recent_recall(context, context.actor, settings, at=now):
+            signals.append("recall_query")
+    except Exception as error:
+        logger.debug("[CompanionV2] 撤回意图未启用 error_type=%s", type(error).__name__)
     return tuple(signals)
 
 
@@ -387,6 +354,9 @@ def _extract_bundled_group_decision(
     elapsed_ms: int,
     mode: str,
 ) -> dict[str, Any] | None:
+    if enabled_fields.get("action") and "action" not in answers:
+        return None
+    enabled_fields = {name: active and name in answers for name, active in enabled_fields.items()}
     try:
         decision = _decision_from_result({"answers": dict(answers)}, enabled_fields)
     except Exception:
@@ -647,6 +617,7 @@ async def prepare_turn_intent_bundle(
         memory_provider_active=effective_memory_active,
         affect_tracking_active=affect_tracking_active,
         active_extension_mode=active_extension_mode,
+        recent_group_image_count=(group_admission or {}).get("recent_bare_image_count", 0),
         has_recent_group_image=bool(
             group_admission and group_admission.get("recent_bare_image_id")
             and group_trigger and group_trigger.get("mentioned")
@@ -671,6 +642,11 @@ async def prepare_turn_intent_bundle(
             enabled_fields = {
                 name: bool(raw_fields.get(name, True)) for name in CONFIGURABLE_DECISION_FIELDS
             }
+            review = admission_map.get("semantic_review")
+            if isinstance(review, Mapping) and review.get("status") == "ok":
+                decision = review.get("decision")
+                if isinstance(decision, Mapping) and decision.get("action"):
+                    enabled_fields["action"] = False
             if any(enabled_fields.values()):
                 group_qs = decision_questions(facts, enabled_fields)
                 for q_name, q_spec in group_qs.items():
@@ -678,6 +654,19 @@ async def prepare_turn_intent_bundle(
                 piggybacked_fields = enabled_fields
                 if isinstance(prepared, dict):
                     prepared["_laya_bundle_included_group_decision"] = True
+
+    limit = (service.turn_question_limit(store_values or {}) if isinstance(service, LayaDecisionService)
+             else getattr(service or client, "max_questions", None))
+    if type(limit) is not int or limit <= 0:
+        limit = None
+    selected = fit_turn_questions(questions, limit, recent_sticker=recent_sticker)
+    plan = {"count": len(selected), "limit": limit, "asked": list(selected),
+            "omitted": [key for key in questions if key not in selected]}
+    questions = selected
+    if isinstance(prepared, dict):
+        prepared["_laya_question_plan"] = plan
+    if piggybacked_fields is not None:
+        piggybacked_fields = {key: active and key in questions for key, active in piggybacked_fields.items()}
 
     bundle_context = {
         "rest_or_busy_active": rest_busy,
@@ -702,12 +691,13 @@ async def prepare_turn_intent_bundle(
                     or getattr(captured, "event_id", None)
                 )
                 trace(event_ref=event_ref, source="turn_intent_bundle")
-            coro = classify(model_state, questions, timeout_seconds=timeout_seconds)
-            response = await (
-                asyncio.wait_for(coro, timeout=timeout_seconds)
-                if timeout_seconds is not None and timeout_seconds > 0
-                else coro
-            )
+            if isinstance(service, LayaDecisionService):
+                # Let the service own its deadline so timeout is recorded exactly once.
+                response = await classify(model_state, questions, timeout_seconds=timeout_seconds, question_plan=plan)
+            else:
+                coro = classify(model_state, questions, timeout_seconds=timeout_seconds)
+                response = await (asyncio.wait_for(coro, timeout=timeout_seconds)
+                                  if timeout_seconds is not None and timeout_seconds > 0 else coro)
             if not isinstance(response, Mapping) or response.get("status") != "ok":
                 reason = str(response.get("reason") or "laya_bundle_failed") if isinstance(response, Mapping) else "laya_response_invalid"
                 _mark_outcome("bundle_failed", reason, elapsed_ms=round((perf_counter() - started) * 1000))
@@ -754,9 +744,28 @@ async def prepare_turn_intent_bundle(
         return None
 
     elapsed_ms = round((perf_counter() - started) * 1000)
+    bundled_decision = None
+    if piggybacked_fields is not None and isinstance(prepared, dict) and isinstance(answers, Mapping):
+        bundled_decision = _extract_bundled_group_decision(
+            answers,
+            facts=facts,
+            store_values=store_values,
+            enabled_fields=piggybacked_fields,
+            elapsed_ms=elapsed_ms,
+            mode=mode,
+        )
+        if bundled_decision is not None:
+            prepared["_laya_bundle_decision"] = bundled_decision
+            if service is not None:
+                prepared["_laya_bundle_service"] = service
+
     bundle = parse_turn_intent_bundle(answers, asked_questions=questions, scope_kind=scope_kind)
     if not bundle.is_laya_bundle:
-        _mark_outcome("bundle_failed", "laya_response_invalid", elapsed_ms=elapsed_ms)
+        # A one-question provider may return only the protected group action.
+        if bundled_decision is not None and bundled_decision["enabled_fields"].get("action"):
+            _mark_outcome("ok", elapsed_ms=elapsed_ms)
+        else:
+            _mark_outcome("bundle_failed", "laya_response_invalid", elapsed_ms=elapsed_ms)
         return None
 
     _mark_outcome("ok", elapsed_ms=elapsed_ms)
@@ -780,20 +789,6 @@ async def prepare_turn_intent_bundle(
     )
     if isinstance(prepared, dict):
         prepared["turn_semantics"] = semantics_payload
-    if piggybacked_fields is not None and isinstance(prepared, dict) and isinstance(answers, Mapping):
-        bundled_decision = _extract_bundled_group_decision(
-            answers,
-            facts=facts,
-            store_values=store_values,
-            enabled_fields=piggybacked_fields,
-            elapsed_ms=elapsed_ms,
-            mode=mode,
-        )
-        if bundled_decision is not None:
-            prepared["_laya_bundle_decision"] = bundled_decision
-            if service is not None:
-                prepared["_laya_bundle_service"] = service
-
     voice_lang_suffix = (
         f" voice_lang={bundle.voice_lang}"
         if bundle.has_head("voice_lang") and bundle.voice_lang not in (None, "auto")

@@ -9,7 +9,7 @@ from datetime import timedelta
 import json
 from zoneinfo import ZoneInfo
 
-from companion_v2.execution.models import TaskError, digest, require
+from companion_v2.execution.models import TaskError, digest, require, stamp
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
@@ -91,6 +91,55 @@ class ConversationRecalls:
     def platform_reference(scope, message_id):
         return "onebot-message:" + digest([scope.platform, scope.account_id])[:24] + ":" + message_id
 
+    def _authorize_transcription(self, context, operator, settings, at):
+        if type(settings) is not dict or not settings.get("transcribe_enabled"):
+            raise TaskError("recall_transcribe_disabled", "withdrawn-message transcription is not enabled here")
+        if not context.scope.is_resolved or context.scope.kind not in (ScopeKind.PRIVATE, ScopeKind.GROUP):
+            raise TaskError("recall_scope_denied", "transcription requires one resolved conversation window")
+        observed_at = at or self.messages.tasks.now()
+        require(ObjectAccessPolicy(self.runtime).scope_access(operator, scope=context.scope,
+            action="memory.manage", observed_at=observed_at, core_only=True))
+        return observed_at
+
+    def has_recent_recall(self, context, operator, settings, *, at=None):
+        """Use route and time metadata only. Revocation alone is not a platform recall."""
+        when = self._authorize_transcription(context, operator, settings, at)
+        since = when - timedelta(minutes=settings["transcribe_window_minutes"])
+        bounds = (context.key, stamp(since), stamp(when))
+        rows = self.runtime.read_all("""
+            SELECT json_extract(i.event_json, '$.event_id') AS id
+              FROM conversation_batches b JOIN conversation_inputs i ON i.batch_id = b.batch_id
+             WHERE b.origin_key = ? AND b.created_at BETWEEN ? AND ? AND i.withdrawn = 1
+             ORDER BY b.created_at DESC, i.position DESC LIMIT 64
+        """, bounds)
+        from .native_observations import observations_available
+
+        if observations_available(self.runtime):
+            native = self.runtime.read_all("""
+                SELECT n.event_id AS id
+                  FROM conversation_native_observations n
+                  JOIN sources s ON s.source_id = json_extract(n.source_json, '$.source_id')
+                   AND s.lineage_id = json_extract(n.source_json, '$.version.lineage_id')
+                   AND s.source_revision = json_extract(n.source_json, '$.version.revision')
+                 WHERE n.context_key = ? AND n.observed_at BETWEEN ? AND ?
+                   AND n.kind = 'input' AND n.content_hash = s.content_hash AND s.state = 'revoked'
+                 ORDER BY n.observed_at DESC, n.rowid DESC LIMIT 64
+            """, bounds)
+            rows = (*rows, *native)
+        sender = context.actor.principal.native_account_id
+        markers = set()
+        for row in rows:
+            if row["id"]:
+                marker = MessageRecall.from_scope(context.scope, row["id"], sender)
+                markers.update((marker.key, marker.legacy_key))
+        if not markers:
+            return False
+        placeholders = ",".join("?" for _ in markers)
+        return self.runtime.read_one(
+            f"SELECT 1 FROM inbox WHERE consumer = ? AND event_id IN ({placeholders}) LIMIT 1",
+            (CONSUMER, *markers),
+        ) is not None
+
     def transcribe(self, context, operator, settings, *, at=None):
         """Read what this window's own withdrawn inputs said, bounded and read-only.
 
@@ -101,13 +150,7 @@ class ConversationRecalls:
         manage this installation's memory can ask, which is V1's "Bot administrator"
         rule expressed with the V2 tier system.
         """
-        if type(settings) is not dict or not settings.get("transcribe_enabled"):
-            raise TaskError("recall_transcribe_disabled", "withdrawn-message transcription is not enabled here")
-        if not context.scope.is_resolved or context.scope.kind not in (ScopeKind.PRIVATE, ScopeKind.GROUP):
-            raise TaskError("recall_scope_denied", "transcription requires one resolved conversation window")
-        observed_at = at or self.messages.tasks.now()
-        require(ObjectAccessPolicy(self.runtime).scope_access(operator, scope=context.scope,
-            action="memory.manage", observed_at=observed_at, core_only=True))
+        observed_at = self._authorize_transcription(context, operator, settings, at)
         zone = ZoneInfo(settings.get("timezone", "Asia/Shanghai"))
         since = observed_at - timedelta(minutes=settings["transcribe_window_minutes"])
         limit = settings["transcribe_max_items"]

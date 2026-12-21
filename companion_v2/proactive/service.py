@@ -7,6 +7,8 @@ current persona; interrupted model work is never silently replayed.
 import asyncio
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import date, datetime, time, timedelta, timezone
 from difflib import SequenceMatcher
@@ -52,7 +54,6 @@ from companion_v2.role_work.soul_profile import (
     extract_soul_profile_heuristic,
     read_soul_profile_enabled,
     should_decoupled_auto_voice,
-    should_decoupled_pre_poke,
     soul_owner_key,
 )
 from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
@@ -487,6 +488,7 @@ class ProactiveContacts:
         self.cadence_assistant = ProactiveCadenceAssistant()
         self.persona_judge = PersonaJudge(self.runtime)
         self._pending, self._plan_results, self._invocations = {}, {}, set()
+        self._admission_history = ContextVar("contact_admission_history", default=None)
         self._pushed_contact_ids = OrderedDict()
         self._closed = False
         self.gateway = self.runner = self.plan_runner = self.generation = self.judge_runner = None
@@ -507,10 +509,11 @@ class ProactiveContacts:
         self.require_running, self.notify = require_running, notify
         self.preferences = ProactivePreferences(self.configuration, self.tasks)
         self.runner = ExactTaskRunner(self.tasks, frozenset({CONTACT_KIND}), self._generate,
-                                      retain_refusals=True)
+                                      retain_refusals=True, offload_supervisor=True)
         self.plan_runner = ExactTaskRunner(self.tasks, frozenset({PLAN_KIND}), self._plan_generate,
-                                           retain_refusals=True)
-        self.judge_runner = ExactTaskRunner(self.tasks, frozenset({JUDGE_KIND}), self._judge_generate)
+                                           retain_refusals=True, offload_supervisor=True)
+        self.judge_runner = ExactTaskRunner(self.tasks, frozenset({JUDGE_KIND}), self._judge_generate,
+                                            offload_supervisor=True)
 
     def attach_semantics(self, semantics):
         if self.semantics is not None or semantics.app.runtime is not self.runtime:
@@ -1331,7 +1334,8 @@ class ProactiveContacts:
         if history is not None:
             if self.history is None:
                 raise TaskError("delivery_history_unavailable", "contact requires its original history owner")
-            self.history.read(history, context, at, action=GROUP)
+            if history is not self._admission_history.get():
+                self.history.read(history, context, at, action=GROUP)
         if last_reply is not None:
             if self.history is None:
                 raise TaskError("delivery_history_unavailable", "contact requires its original reply history")
@@ -1647,6 +1651,39 @@ class ProactiveContacts:
                 return True
         return False
 
+    @contextmanager
+    def _admission_transaction(self, context, *, capture=None, history=None):
+        """Expand receipt ancestry on a reader, never while holding the writer.
+
+        A concurrent commit invalidates the proof. Revalidate the same references
+        on a fresh snapshot outside the lock, without selecting replacement data.
+        Only the synchronous nested submit can reuse this validation.
+        """
+        if capture is None and history is None:
+            with self.runtime.transaction():
+                yield None
+            return
+        for _ in range(3):
+            at = self.tasks.now()
+            version = self.runtime.committed_data_version()
+            with (self.runtime.read_snapshot(), validation_batch(self.runtime, at),
+                  self.history.validation_scope()):
+                if history is None:
+                    history = self.history.capture(context, at, action=GROUP, **capture)
+                self.history.read(history, context, at, action=GROUP)
+            with self.runtime.transaction(require_outermost=True):
+                if (history["references"] and
+                        (version is None or self.runtime.committed_data_version() != version)):
+                    continue
+                self.history.check_current_receipts(history, context, self.tasks.now())
+                token = self._admission_history.set(history)
+                try:
+                    yield history
+                finally:
+                    self._admission_history.reset(token)
+                return
+        raise TaskError("delivery_history_changed", "history changed repeatedly before admission")
+
     async def contact(self, context, opportunity, intents, *, role_instruction, selection_seed,
                       automatic_origin=None, administrator_test=False, diagnostic_source_backed=False,
                       diagnostic_origin=None, diagnostic_image_intent=None, diagnostic_allow_linked_accounts=False,
@@ -1702,29 +1739,30 @@ class ProactiveContacts:
                               + (["diagnostic_allow_linked_accounts"] if diagnostic_allow_linked_accounts else []))
         try:
             self.require_running()
-            if not administrator_test and self.platform_circuit.cooldown_until(
-                    context, at=self.tasks.now()) is not None:
-                raise TaskError("proactive_platform_cooldown",
-                                "proactive contact is paused after repeated platform send refusals")
             if CONTACT_KIND not in self.gateway.router.profiles:
                 raise TaskError("model_task_unregistered", "contact requires its own explicit background model profile")
-            require(self.tasks.authorize_context(context, action=GROUP, observed_at=self.tasks.now()))
-            initial_preferences = require(self.preferences.read(context, observed_at=self.tasks.now()))
-            self._adopt(context, initial_preferences)
             explicit_reminder = reminder_voice_marker(automatic_origin) is not None
-            if not administrator_test and not explicit_reminder and automatic_origin is not None:
-                kill_reason = initial_preferences.kill_switch_reason()
-                if kill_reason:
-                    raise TaskError(kill_reason, "proactive contact is disabled")
-            two_stage = initial_preferences.values["generation_mode"] == "two_stage"
-            plan_task_id = task_id + "-plan" if two_stage else None
-            if two_stage and PLAN_KIND not in self.gateway.router.profiles:
-                raise TaskError("model_task_unregistered", "two-stage contact requires its planning model profile")
             invocation = asyncio.current_task()
             admitted_pending_key = None
+            plan_task_id = None
 
             def _admit_contact_sync():
-                nonlocal admitted_pending_key
+                nonlocal admitted_pending_key, plan_task_id
+                if not administrator_test and self.platform_circuit.cooldown_until(
+                        context, at=self.tasks.now()) is not None:
+                    raise TaskError("proactive_platform_cooldown",
+                                    "proactive contact is paused after repeated platform send refusals")
+                require(self.tasks.authorize_context(context, action=GROUP, observed_at=self.tasks.now()))
+                initial_preferences = require(self.preferences.read(context, observed_at=self.tasks.now()))
+                self._adopt(context, initial_preferences)
+                if not administrator_test and not explicit_reminder and automatic_origin is not None:
+                    kill_reason = initial_preferences.kill_switch_reason()
+                    if kill_reason:
+                        raise TaskError(kill_reason, "proactive contact is disabled")
+                two_stage = initial_preferences.values["generation_mode"] == "two_stage"
+                plan_task_id = task_id + "-plan" if two_stage else None
+                if two_stage and PLAN_KIND not in self.gateway.router.profiles:
+                    raise TaskError("model_task_unregistered", "two-stage contact requires its planning model profile")
                 # Fail fast before preflight reads or proactive.compose LLM calls
                 # if an unanchored external contact requires persona judgement but
                 # has no resolvable bound role on this window.
@@ -1739,39 +1777,26 @@ class ProactiveContacts:
                 # concurrent opportunities cannot reserve the same allowance.
                 pending_key = plan_task_id or task_id
                 pending_registered = False
-                # Capture read-heavy background history outside the exclusive
-                # write transaction so receipt verification and history scans
-                # never hold StorageRuntime._lock across the database.
-                preflight_history = None
-                preflight_history_at = None
-                preflight_write_epoch = None
-                if self.history is not None and not administrator_test:
-                    preflight_at = self.tasks.now()
-                    if (
-                        opportunity.opened_at <= preflight_at < opportunity.expires_at
-                        and (automatic_origin is None or automatic_origin.get("role_hash") == digest(role_instruction))
-                        and self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,)) is None
-                        and (plan_task_id is None or self.runtime.read_one(
-                            "SELECT 1 FROM execution_tasks WHERE task_id = ?", (plan_task_id,)) is None)
-                        and self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,)) is None
-                    ):
-                        epoch_before = getattr(self.runtime, "_write_epoch", None)
-                        try:
-                            with validation_batch(self.runtime, preflight_at):
-                                preflight_history = self.history.capture(
-                                    context, preflight_at, action=GROUP,
-                                    limit=initial_preferences.values["generation_history_limit"],
-                                    max_chars=initial_preferences.values["history_max_chars"],
-                                )
-                        except TaskError:
-                            preflight_history = None
-                        else:
-                            epoch_after = getattr(self.runtime, "_write_epoch", None)
-                            preflight_history_at = preflight_at
-                            if epoch_before is not None and epoch_before == epoch_after:
-                                preflight_write_epoch = epoch_after
+                preflight_at = self.tasks.now()
+                prepare = (
+                    not administrator_test
+                    and opportunity.opened_at <= preflight_at < opportunity.expires_at
+                    and (automatic_origin is None or automatic_origin.get("role_hash") == digest(role_instruction))
+                    and self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,)) is None
+                    and (plan_task_id is None or self.runtime.read_one(
+                        "SELECT 1 FROM execution_tasks WHERE task_id = ?", (plan_task_id,)) is None)
+                    and self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,)) is None
+                )
+                capture = None
+                state_summary = expression_style = None
+                if prepare:
+                    state_summary = self._role_state_summary(context, preflight_at)
+                    expression_style = self._capture_expression(context, preflight_at)
+                    if self.history is not None:
+                        capture = {"limit": initial_preferences.values["generation_history_limit"],
+                                   "max_chars": initial_preferences.values["history_max_chars"]}
                 try:
-                    with self.runtime.transaction():
+                    with self._admission_transaction(context, capture=capture) as history:
                         at = self.tasks.now()
                         with validation_batch(self.runtime, at):
                             require(self.tasks.authorize_context(context, action=GROUP, observed_at=at))
@@ -1837,28 +1862,8 @@ class ProactiveContacts:
                                                 )
                             if automatic_origin is not None and automatic_origin.get("role_hash") != digest(role_instruction):
                                 raise TaskError("contact_persona_changed", "automatic contact must keep its original role instruction")
-                            history_verified_at_epoch = False
-                            if self.history is not None and not administrator_test:
-                                current_epoch = getattr(self.runtime, "_write_epoch", None)
-                                if (
-                                    preflight_history is not None
-                                    and preflight_history_at is not None
-                                    and preflight_history_at <= at
-                                ):
-                                    history = preflight_history
-                                    history_verified_at_epoch = (
-                                        preflight_write_epoch is not None
-                                        and current_epoch == preflight_write_epoch
-                                        and getattr(self.history, "verify_platform_message", None) is None
-                                    )
-                                else:
-                                    history = self.history.capture(
-                                        context, at, action=GROUP,
-                                        limit=preferences.values["generation_history_limit"],
-                                        max_chars=preferences.values["history_max_chars"],
-                                    )
-                            else:
-                                history = None
+                            if not prepare and not administrator_test:
+                                raise TaskError("contact_request_retired", "the original opportunity changed")
                             interaction = (self.history.interaction(context, at, action=GROUP)
                                            if self.history is not None and not administrator_test else None)
                             if diagnostic_origin is not None:
@@ -1867,7 +1872,7 @@ class ProactiveContacts:
                             else:
                                 self._continuity(
                                     context,
-                                    None if history_verified_at_epoch else history,
+                                    history,
                                     interaction,
                                     automatic_origin,
                                     at,
@@ -1922,7 +1927,6 @@ class ProactiveContacts:
                             segmentation_settings = {key: presentation[key]
                                                      for key in _SEGMENTATION_SETTINGS_KEYS if key in presentation}
                             if not administrator_test:
-                                state_summary = self._role_state_summary(context, at)
                                 if state_summary is not None:
                                     if "energy" in state_summary and "role_energy" not in segmentation_settings:
                                         segmentation_settings["role_energy"] = state_summary["energy"]
@@ -1934,14 +1938,14 @@ class ProactiveContacts:
                                           segmentation_settings=segmentation_settings,
                                           deadline_at=deadline)
                             if not administrator_test:
-                                job = replace(job, expression_style=self._capture_expression(context, at))
+                                job = replace(job, expression_style=expression_style)
                             self._pending[pending_key] = job
                             pending_registered = True
                             admitted_pending_key = pending_key
                             require(self.tasks.submit(TaskSpec(pending_key, context,
                                 PLAN_KIND if two_stage else CONTACT_KIND, request_hash, task_id,
                                 opportunity.opened_at, deadline)))
-                            return ("admitted", None, deadline)
+                            return ("admitted", None, deadline, pending_key)
                 except BaseException:
                     if pending_registered:
                         self._pending.pop(pending_key, None)
@@ -1950,8 +1954,8 @@ class ProactiveContacts:
 
             self._invocations.add(invocation)
             try:
-                status, existing_outcome, task_deadline = await self._admit_off_loop(
-                    _admit_contact_sync, plan_task_id or task_id)
+                admitted_result = await self._admit_off_loop(_admit_contact_sync, task_id)
+                status, existing_outcome, task_deadline = admitted_result[:3]
                 if status == "existing":
                     return existing_outcome
                 if plan_task_id is not None:
@@ -1969,7 +1973,7 @@ class ProactiveContacts:
                         plan_call_id=result_data["call_id"], plan_usage_known=result_data["usage_known"])
 
                     def _admit_planned_contact_sync():
-                        with self.runtime.transaction():
+                        with self._admission_transaction(context, history=planned_job.history):
                             now_at = self.tasks.now()
                             with validation_batch(self.runtime, now_at):
                                 self._policy(context, planned_job.intent.purpose, now_at,
@@ -2011,8 +2015,9 @@ class ProactiveContacts:
         async def retire_after_admission():
             result, = await asyncio.gather(worker, return_exceptions=True)
             if isinstance(result, tuple) and result[0] == "admitted":
-                self._pending.pop(task_id, None)
-                await asyncio.to_thread(self.tasks.discard_queued, task_id, reason="owner_unavailable")
+                admitted_key = result[3] if len(result) > 3 and result[3] else task_id
+                self._pending.pop(admitted_key, None)
+                await asyncio.to_thread(self.tasks.discard_queued, admitted_key, reason="owner_unavailable")
 
         try:
             return await asyncio.shield(worker)
@@ -4564,7 +4569,6 @@ class ProactiveContacts:
                               operation_id=operation.operation_id, receipt_ref=operation.operation_id)
         dedup_instruction, dedup_cutoff = (("", None) if data.get("administrator_test") else
             dedup_guidance(preferences, data["purpose"], origin))
-        annual_calendars = self._annual_calendars(context)
         local_fields = local_time_fields(
             at, preferences.values["quiet_timezone"], annual_calendars,
         )

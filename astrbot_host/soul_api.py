@@ -133,16 +133,15 @@ def _resolve_persona_text(controller: Any, session: Any, context: Any) -> str:
     if settings is not None:
         personas = getattr(settings, "personas", ()) or ()
         if role_id and personas:
-            matched = next(
-                (p for p in personas if getattr(p, "role_id", None) == role_id
-                 and (not bot_id or getattr(p, "bot_id", None) == bot_id)),
-                None,
-            )
-            if matched is None:
-                matched = next((p for p in personas if getattr(p, "role_id", None) == role_id), None)
-            if matched is not None:
-                persona_id = str(getattr(matched, "persona_id", "") or "")
-        if not persona_id:
+            candidates = {
+                str(getattr(item, "persona_id", "") or "")
+                for item in personas
+                if getattr(item, "role_id", None) == role_id
+                and (not bot_id or getattr(item, "bot_id", None) == bot_id)
+            }
+            if len(candidates) == 1:
+                persona_id = candidates.pop()
+        elif not personas:
             direct_pid = getattr(settings, "persona_id", "")
             if isinstance(direct_pid, str) and direct_pid.strip():
                 persona_id = direct_pid.strip()
@@ -316,6 +315,9 @@ class SoulWebAPI:
                     "soul_scope_unsupported",
                     "soul profile and presets are only available for private roles",
                 )
+            actual_role = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+            if actual_role and actual_role != route_role:
+                raise TaskError("soul_target_changed", "the role bound to this route has changed")
             return session, application, context
 
         session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
@@ -351,15 +353,17 @@ class SoulWebAPI:
                         "soul_scope_unsupported",
                         "soul profile and presets are only available for private roles",
                     )
+                if matched_target is None or getattr(matched_target, "participant_id", None) == "*":
+                    raise TaskError("soul_context_unavailable", "select a specific private window")
             else:
-                # Only resolve target when an explicit role_id was supplied.
-                for candidate in getattr(settings, "all_targets", ()) or ():
-                    if isinstance(candidate, GroupTarget):
-                        continue
-                    personas = getattr(settings, "personas", ()) or ()
-                    if any(p.bot_id == candidate.bot_id and p.role_id == effective_role for p in personas):
-                        effective_target = candidate.target_id
-                        break
+                # A role name can match several private accounts. Never choose by list order.
+                eligible = [candidate.target_id for candidate in getattr(settings, "all_targets", ())
+                            if not isinstance(candidate, GroupTarget)
+                            and getattr(candidate, "participant_id", None) != "*"
+                            and any(p.bot_id == candidate.bot_id and p.role_id == effective_role
+                                    for p in getattr(settings, "personas", ()))]
+                if len(eligible) == 1:
+                    effective_target = eligible[0]
             if not effective_target:
                 raise TaskError("soul_context_unavailable", "select an active private role first")
             if not effective_role:
@@ -429,7 +433,7 @@ class SoulWebAPI:
                 "soul profile and presets are only available for private roles",
             )
         active_role_id = str(getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or "")
-        active_target_id = str(getattr(context, "target_id", "") or "")
+        active_target_id = str(getattr(context, "target_id", "") or getattr(settings, "profile_id", "") or "")
         if (role_id and active_role_id and role_id != active_role_id) or (
             target_id and active_target_id and target_id != active_target_id
         ):

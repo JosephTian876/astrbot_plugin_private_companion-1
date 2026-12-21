@@ -437,7 +437,8 @@ class GroupParticipation:
                 "mentioned": any(marker in text for text in texts for marker in ADDRESS_MARKERS),
                 "day": day_key(at, self.messages.timezone_name), "act": act, "act_signature": signature}
 
-    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None):
+    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None,
+                      reply_ids=()):
         """Fold one authenticated group message before reply admission.
 
         V1's observation hook ran even when its later reply path chose to stay
@@ -458,7 +459,11 @@ class GroupParticipation:
         reset = boundary(self.runtime, context.scope)
         if reset is not None and stamp(received_at) <= reset["reset_at"]:
             return False
-        self.admission.observe(context, text=text, speaker_id=speaker_id, received_at=received_at, event_id=event_id)
+        from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+        bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+        pending = bool(bundle and bundle.has_head("group_mood") and bundle.group_mood == "help_request")
+        self.admission.observe(context, text=text, speaker_id=speaker_id, received_at=received_at, event_id=event_id,
+                               pending=pending, reply_ids=reply_ids)
         if not text:
             return False  # media-only messages break the burst, without becoming expression evidence
         try:

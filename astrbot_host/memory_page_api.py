@@ -1238,6 +1238,12 @@ class MemoryPageAPI:
         }
         return _seal(payload)
 
+    def local_date(self, *, target_plugin_id: str) -> str:
+        """Resolve today in the same timezone used to select the snapshot's day."""
+        if target_plugin_id != MEMORY_PLUGIN_ID:
+            raise MemoryPageUnavailable("memory_page_snapshot_state_unavailable")
+        return _local_today(self._resolve_timezone(getattr(self.controller, "runtime", None)))
+
     async def export_snapshot(
         self,
         *,

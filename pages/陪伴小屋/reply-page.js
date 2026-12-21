@@ -29,7 +29,7 @@ window.CompanionReplyPage = (() => {
     group_auto_quote_policy: {auto: "自动按场景决定", probabilistic: "概率引用", always: "总是引用", never: "从不自动引用"},
     private_interrupt_mode: {text_only: "仅打断纯文字回复（默认）", all: "允许打断全部回复", off: "关闭回复中打断"},
     group_air_guard_mode: {prompt_hint: "温和提示", hard_debt: "硬节奏防话痨"},
-    reply_quote_policy: {classic: "经典引用", smart_gap: "智能距离引用"},
+    reply_quote_policy: {classic: "经典引用", smart_gap: "智能距离引用", probabilistic: "概率引用"},
     group_debounce_preset: {
       off: "关闭防抖 · 逐条响应",
       standard: "标准合并 · 推荐（默认）",
@@ -122,7 +122,7 @@ window.CompanionReplyPage = (() => {
       match_width_variants: "兼容全角与半角标点", rule_regex: "分段正则表达式",
       strip_trailing_bubble_comma: "气泡断句自动去尾逗号",
       prompt_style_mode: "提示词风格",
-      prompt_minimal_persona_mode: "精简插件提示词",
+      prompt_minimal_persona_mode: "插件规则极简去客服味模式（100% 保留原角色人设）",
       first_person_thinking_monologue_enabled: "思考过程第一人称内心独白引导",
       reply_length_preference: "回复篇幅倾向",
       strip_action_brackets_enabled: "清理括号动作描写",
@@ -274,14 +274,15 @@ window.CompanionReplyPage = (() => {
       voice_language: "语音语言", voice_foreign_text_mode: "外语文字",
       voice_direction_mode: "表演指令 / 风格强化",
       voice_provider_id: "通用 TTS 扩展", voice_zh_provider_id: "中文 TTS 扩展",
+      voice_fallback_provider_ids: "语音备用模型顺序",
+      voice_ja_fallback_provider_ids: "日语语音备用模型顺序",
+      voice_group_ambient_max_stale_seconds: "群聊补发语音迟到提示阈值（秒）",
+      voice_stream_read_idle_timeout_seconds: "语音流读取空闲超时（秒）",
       voice_ja_provider_id: "日语 TTS 扩展", voice_en_provider_id: "英语 TTS 扩展",
       voice_private_zh_provider_id: "私聊 · 中文 TTS", voice_private_ja_provider_id: "私聊 · 日语 TTS",
       voice_private_en_provider_id: "私聊 · 英语 TTS", voice_group_zh_provider_id: "群聊 · 中文 TTS",
       voice_group_ja_provider_id: "群聊 · 日语 TTS", voice_group_en_provider_id: "群聊 · 英语 TTS",
       voice_probability: "触发概率", voice_cooldown_seconds: "冷却时间（秒）",
-      voice_drift_bridge_mode: "群聊语音插楼衔接方式",
-      voice_group_ambient_max_stale_seconds: "群聊自发语音有效期（秒）",
-      voice_stream_read_idle_timeout_seconds: "语音流读取空闲超时（秒）",
       voice_max_speech_chars: "单段朗读上限（字）", voice_timeout_seconds: "合成超时（秒）",
       voice_trigger_keywords: "触发关键词", voice_extra_prompt: "语音表达偏好",
       voice_primary_mention_keywords: "核心用户提及语音词",
@@ -317,7 +318,7 @@ window.CompanionReplyPage = (() => {
       strip_trailing_bubble_comma: "默认开启。拆成多条 QQ 气泡时自动剥离口语气泡末尾孤零零的逗号、顿号或分号（保留问号、感叹号、波浪号与省略号），自动保护代码块、网址、数字列表与未闭合引号，并内置字符零篡改校验，更像真人打字。",
       style_prompt: "补充此对象的日常表达偏好；留空时不增加额外风格要求。",
       prompt_style_mode: "自由不追加通用风格提示；引导给出简短方向；约束使用详细风格提示。当前人格、你填写的表达偏好、任务格式和事实权限边界不受此项削弱。默认自由。",
-      prompt_minimal_persona_mode: "默认开启。精简通用表达规则，合并重复的语音提示，保留角色人设、示例对话和自定义提示词。",
+      prompt_minimal_persona_mode: "默认开启（推荐）。只撕掉插件里冗长的法典式官僚条例、合并语音重复说明，一字不动你在控制台写的角色人设与示例对话；减少客服腔与过度拘谨，你在系统提示词页手动覆盖的自定义条目始终优先保留，且不改变前缀缓存稳定性。",
       first_person_thinking_monologue_enabled: "默认开启。加在陪伴插件静态提示词层、绝不修改你在控制台写的角色人设与示例对话，引导模型在内部思考时以角色本人的第一人称心流感受对话而非第三人称审题列清单，且支持一键关闭、缓存前缀恒定不抖动。",
       reply_length_preference: "给日常回复提供简短、适中或展开的篇幅指引。选「自定义」时可在表达风格提示词里补充要求。",
       strip_action_brackets_enabled: "发送前清理明显的括号或星号动作描写，保留颜文字和普通标注。",
@@ -325,8 +326,8 @@ window.CompanionReplyPage = (() => {
       attention_anchor_policy: "决定发散联想后拉回主话题的力度：紧扣原题优先答完再补一句；自然回扣为默认平衡；自由展开允许顺势延展。",
       group_attention_drift_level: "为群聊单独覆盖话题联想幅度；留空表示跟随上方私聊默认设置。",
       group_attention_anchor_policy: "为群聊单独覆盖话题回扣策略；留空表示跟随上方私聊默认设置。",
-      group_talk_value: "角色级默认与单群可覆盖的自然看群活跃度（0–1；0 表示沿用宿主或关闭自然加权）。",
-      group_natural_view_without_laya_enabled: "未启用 Laya 语义决策时，仍允许按群聊自然看群活跃度参与非点名跟话判断；默认关闭。",
+      group_talk_value: "活跃度为 0–1，可按群覆盖角色默认值。0 关闭自然看群。看群后由 Laya 判断是否接话。AstrBot 主动回复另看全局和当前群的设置。",
+      group_natural_view_without_laya_enabled: "默认关闭。只在未启用 Laya 时允许低频旁听，活跃度上限为 0.15。已启用但本轮判断失败时，仅由自然旁听触发的消息会保持静默。",
       group_auto_quote_policy: "控制群聊自动附加消息引用的策略：自动按场景决定、按概率引用、总是引用或从不自动引用。",
       private_interrupt_mode: "当角色正在思考或分段发送私聊回复时收到你的新消息：默认仅打断纯文字回复并合并新消息；可选允许打断全部回复或关闭打断。",
       enable_humanized_expression: "勾选后，下面的额外表达提示会与所选风格叠加；自由模式下关闭即可移除这段提示。",
@@ -349,7 +350,7 @@ window.CompanionReplyPage = (() => {
       forward_message_adaptation_enabled: "关闭后不展开合并转发中的节点内容、媒体和阅读提示。",
       component_order: "用上下箭头调整顺序；留空时使用平台与回复组件的自然顺序。",
       reply_quote_enabled: "仅引用本轮已固定的触发消息；不会搜索或引用其他会话。",
-      reply_quote_policy: "智能距离引用会优先在消息已被其他发言隔开或回复等待较久时加上引用。",
+      reply_quote_policy: "智能距离引用按间隔决定。概率引用会结合楼层距离与等待时间判断。已撤回的消息不引用。",
       reply_quote_group_enabled: "关闭后只影响群聊，不改变私聊引用设置。",
       reply_quote_first_part_only: "开启后，拆成多段时只在第一段附上引用。",
       reply_quote_skip_chars: "回复去空白后不超过此字数时不附引用；0 表示不跳过。",
@@ -382,6 +383,10 @@ window.CompanionReplyPage = (() => {
       voice_ja_provider_id: "留空时跟随通用扩展。",
       voice_en_provider_id: "留空时跟随通用扩展。",
       voice_private_zh_provider_id: "可选，优先于通用与语种绑定。",
+      voice_fallback_provider_ids: "按尝试顺序填写 TTS 模型 ID。每行一个或使用逗号分隔，最多 5 个。",
+      voice_ja_fallback_provider_ids: "日语优先尝试这里的备用模型，再使用通用备用顺序。每行一个或用逗号分隔，最多 5 个。",
+      voice_group_ambient_max_stale_seconds: "文字发出后超过此时间才补语音，会标记为迟到。0 表示不标记。是否补发仍要核对已有回复与收件人。",
+      voice_stream_read_idle_timeout_seconds: "仅影响支持流式读取的语音服务。0 关闭空闲计时，整体合成时限仍生效。",
       voice_private_ja_provider_id: "可选，优先于通用与语种绑定。",
       voice_private_en_provider_id: "可选，优先于通用与语种绑定。",
       voice_group_zh_provider_id: "可选，优先于通用与语种绑定。",
@@ -607,10 +612,10 @@ window.CompanionReplyPage = (() => {
                 "voice_direction_mode"]},
       {id: "voice_engine", title: "声线与 TTS 引擎", help: "角色级绑定，私聊与群聊共用；语种留空时跟随通用扩展。",
        fields: ["voice_provider_id", "voice_zh_provider_id",
-                "voice_ja_provider_id", "voice_en_provider_id"]},
+                "voice_ja_provider_id", "voice_en_provider_id", "voice_fallback_provider_ids", "voice_ja_fallback_provider_ids"]},
       {id: "voice_limits", title: "长度与超时", help: "",
-       fields: ["voice_max_speech_chars", "voice_timeout_seconds", "voice_stream_read_idle_timeout_seconds",
-                "voice_drift_bridge_mode", "voice_group_ambient_max_stale_seconds"]},
+       fields: ["voice_max_speech_chars", "voice_timeout_seconds", "voice_group_ambient_max_stale_seconds",
+                "voice_stream_read_idle_timeout_seconds"]},
       {id: "voice_primary", title: "核心用户定向语音", help: "仅当原生 @ 经身份库确认属于核心用户、且正文命中关键词时触发；只影响命中的本轮。",
        fields: ["voice_primary_mention_keywords", "voice_primary_mention_probability",
                 "voice_primary_mention_prompt"]},
@@ -745,7 +750,7 @@ window.CompanionReplyPage = (() => {
       group_auto_quote_policy: ["群聊自动引用", "概率引用", "群引用策略", "auto_quote", "group_auto_quote_policy", "runtime.group_auto_quote_policy"],
       private_interrupt_mode: ["私聊打断", "私聊插话打断", "打断回复", "回复中打断", "private_interrupt_mode"],
       group_air_guard_mode: ["读空气", "防话痨", "硬节奏防话痨", "温和提示"],
-      reply_quote_policy: ["智能引用", "智能距离引用", "按距离引用"],
+      reply_quote_policy: ["智能引用", "智能距离引用", "按距离引用", "消息引用触发策略", "群聊消息引用策略", "probabilistic"],
       model_failure_notice: [
         "兜底文案", "模型失败", "失联回复", "故障兜底", "防OOC", "破功", "model_failure_notice",
       ],
@@ -3169,16 +3174,24 @@ window.CompanionReplyPage = (() => {
     const fields = state.status?.fields || {};
     const splitGates = ["voice_gate_engine", "sticker_gate_engine", "visual_gate_engine"]
       .some(field => Object.hasOwn(fields, field));
+    const legacy = {
+      file_understanding_format_groups: ["file_understanding_formats", "可读取文件类型"],
+      private_debounce_semantic_mode: ["private_debounce_semantic_enabled", spec.labels.private_debounce_semantic_enabled],
+      voice_gate_engine: splitGates ? ["multimodal_gate_engine"] : [],
+    };
     return spec.sections.flatMap(section => (section.fields || [])
       .filter(field => !splitGates || field !== "multimodal_gate_engine").map(field => ({
       group: GROUP, groupTitle: "回复与表达", field,
       label: spec.labels[field] || field, help: spec.helps[field] || "",
       section: section.id, sectionTitle: section.title, sectionCount: spec.sections.length,
-      aliases: spec.searchAliases?.[field] || [],
+      paths: (legacy[field] || []).filter(key=>/^[a-z_]+$/.test(key)).map(key=>GROUP+"."+key),
+      primaryAliases: spec.searchAliases?.[field] || [],
+      aliases: [...(spec.searchAliases?.[field] || []), ...(legacy[field] || []),
+        ...Object.keys(choices[field] || {}), ...Object.values(choices[field] || {})],
     })));
   }
 
-  return {mount, unmount, choices, selectSection, setExpressionModule, setPerceptionModule, setDecisionView,
+  return {mount, unmount, choices, fieldLabel:field=>spec.labels[field], selectSection, setExpressionModule, setPerceptionModule, setDecisionView,
     sectionRouteFor, sectionRoutes, moduleSections, sectionOfField, collapsibleGroupIds, openCollapsibleGroup,
     dependencyOf, visibilityRules,
     searchEntries,
@@ -3191,10 +3204,3 @@ window.CompanionReplyPage = (() => {
     get state() { return {instance, example: state.example, imageCount: state.imageCount,
       status: state.status, preview: state.preview, notice: state.notice, bad: state.bad}; }};
 })();
-
-
-
-
-
-
-
