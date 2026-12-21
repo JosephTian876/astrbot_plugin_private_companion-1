@@ -2755,11 +2755,14 @@ def prepare_core_reply_event(
                 observe_core_behavior_delivery(event, part, "returned")
                 observe_generated_image_send(image_delivery, part, "returned")
                 observe_bundled_images(state, part, "returned", message_id=captured_mid)
-                body = sent_core_text(part)
+                from .core_reply_outbound import (
+                    format_sent_text_with_sticker_marker,
+                    record_memory_outgoing_segment,
+                )
+                body = format_sent_text_with_sticker_marker(sent_core_text(part), part)
                 notify_sent(body)
                 returned_body = returned_body or bool(body.strip())
-                if body:
-                    from .core_reply_outbound import record_memory_outgoing_segment
+                if body and not state.get("_memory_segment_handled_by_seg"):
                     await record_memory_outgoing_segment(event, state, body, captured_mid)
                 try:
                     from .core_reply_reaction_delivery import observe_core_reaction_returned

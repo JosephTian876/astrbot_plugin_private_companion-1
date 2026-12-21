@@ -29,6 +29,12 @@ from companion_v2.expression.post_reply_sticker import (
     PostReplyStickerMatcher,
     normalize_post_reply_sticker_placement_mode,
 )
+from companion_v2.expression.sticker_aesthetic_gate import (
+    DEFAULT_POST_REPLY_STICKER_AESTHETIC_GATE_ENABLED,
+    DEFAULT_POST_REPLY_STICKER_AESTHETIC_MIN_ALIGNMENT,
+    filter_aesthetically_aligned_borrowed_stickers,
+)
+from companion_v2.foundation.refs import ScopeKind
 from .core_reply import sent_core_text
 from .core_reply_presentation import CONTROL_TYPES
 
@@ -58,6 +64,7 @@ _STANDALONE_STRUCTURAL_SKIP_TAG_RE = re.compile(
     r"""^\s*<pc_reply\b[^>]*\b(?:action|mode)\s*=\s*["']skip["'][^>]*(?:/>|>\s*</pc_reply>)\s*$""",
     re.IGNORECASE,
 )
+_LEADING_MESSAGE_ALIAS_RE = re.compile(r"^\s*\[(m[1-9]\d{0,2})\](?:\s+|$)")
 
 
 def is_structural_skip_control(text: str | None) -> bool:
@@ -377,7 +384,17 @@ def resolve_multitarget_route(bundle, attrs, *, prepared=None):
                 matched = candidate
     else:
         to_id = str(parsed.get("to") or "").strip()
-        quote_id = alias_id or quote
+        quote_id = str(parsed.get("quote") or "").strip()
+        alias_map = bundle.get("message_alias_map") if isinstance(bundle.get("message_alias_map"), Mapping) else None
+        alias_meta = bundle.get("message_alias_meta") if isinstance(bundle.get("message_alias_meta"), Mapping) else None
+        alias_raw = str(parsed.get("alias") or "").strip()
+        if not alias_raw and quote_id and alias_map:
+            stripped_q = quote_id[1:-1].strip() if quote_id.startswith("[") and quote_id.endswith("]") else quote_id
+            if stripped_q.startswith("m"):
+                alias_raw = stripped_q
+        resolved_alias_id = resolve_short_message_alias(alias_raw, alias_map) if alias_raw else ""
+        if resolved_alias_id:
+            quote_id = resolved_alias_id
         all_candidates = [
             item for item in slots
             if isinstance(item, Mapping)
@@ -394,6 +411,20 @@ def resolve_multitarget_route(bundle, attrs, *, prepared=None):
                 recalled_match = all_candidates[0]
             else:
                 matched = all_candidates[0]
+        elif resolved_alias_id:
+            # Allow whitelisted cross-speaker [mN] aliases from the turn's immutable
+            # transcript even when the target speaker was not in the triggering slots.
+            clean_alias = alias_raw[1:-1].strip() if alias_raw.startswith("[") and alias_raw.endswith("]") else alias_raw
+            meta = alias_meta.get(clean_alias) if isinstance(alias_meta, Mapping) else None
+            alias_sender = str(meta.get("speaker_id") or "").strip() if isinstance(meta, Mapping) else ""
+            if not (isinstance(meta, Mapping) and meta.get("recalled")):
+                return {
+                    "valid": True,
+                    "slot": "",
+                    "sender_id": alias_sender,
+                    "quote_msg_id": resolved_alias_id,
+                    "quote_alias": clean_alias,
+                }
     if recalled_match is not None:
         recalled_slot = str(recalled_match.get("slot") or slot_key)
         logger.info(
@@ -752,12 +783,12 @@ def prepare_core_reply_outbound_message(
             alias_map = prepared.get("message_alias_map")
             candidate = resolve_short_message_alias(requested_alias, alias_map)
             meta = (prepared.get("message_alias_meta") or {}).get(requested_alias.strip("[]"))
-            if (candidate and effective_inputs and isinstance(meta, Mapping)
-                    and str(meta.get("message_id") or "") == candidate
-                    and str(meta.get("speaker_id") or "") == effective_inputs[0][1]
-                    and (not route or candidate == effective_inputs[0][0])):
+            if (candidate and isinstance(meta, Mapping)
+                    and not meta.get("recalled")
+                    and (not meta.get("message_id") or str(meta.get("message_id") or "") == candidate)):
                 alias_resolved_id = candidate
-                effective_inputs = ((candidate, effective_inputs[0][1]),)
+                alias_speaker = str(meta.get("speaker_id") or "").strip() or (effective_inputs[0][1] if effective_inputs else "")
+                effective_inputs = ((candidate, alias_speaker),)
                 if type(meta.get("distance_from_latest")) is int:
                     alias_distance = max(0, meta["distance_from_latest"])
             else:
@@ -847,6 +878,54 @@ def prepare_core_reply_outbound_message(
                 and settings.get("reply_mention_speaker_enabled", False)):
             native_mentions = (inputs[0][1],)
 
+    # Resolve fallback anchor ID for group media auto_send and scroll-distance auto-quoting.
+    # Also support explicit short message aliases (``m1``..``m16``) strictly against
+    # the turn's immutable ``message_alias_map`` so the model never fabricates IDs.
+    alias_map = prepared.get("message_alias_map") if isinstance(prepared.get("message_alias_map"), Mapping) else None
+    alias_meta = prepared.get("message_alias_meta") if isinstance(prepared.get("message_alias_meta"), Mapping) else None
+    explicit_inline_alias = False
+    if not requested_alias and prepared.get("channel") == "group" and alias_map and text:
+        inline_match = _LEADING_MESSAGE_ALIAS_RE.match(text)
+        if inline_match:
+            candidate_alias = inline_match.group(1)
+            stripped_text = _LEADING_MESSAGE_ALIAS_RE.sub("", text, count=1)
+            candidate_meta = alias_meta.get(candidate_alias) if isinstance(alias_meta, Mapping) else None
+            candidate_recalled = isinstance(candidate_meta, Mapping) and bool(candidate_meta.get("recalled"))
+            if (
+                stripped_text.strip()
+                and resolve_short_message_alias(candidate_alias, alias_map)
+            ):
+                if not candidate_recalled:
+                    requested_alias = candidate_alias
+                    explicit_inline_alias = True
+                # Strip the protocol prefix cleanly so raw ``[mN]`` is never delivered to users.
+                new_chain = list(chain)
+                for idx, comp in enumerate(new_chain):
+                    if isinstance(comp, Plain):
+                        raw_plain = getattr(comp, "text", "") or ""
+                        stripped_plain = _LEADING_MESSAGE_ALIAS_RE.sub("", raw_plain, count=1)
+                        if stripped_plain != raw_plain:
+                            new_chain[idx] = Plain(stripped_plain)
+                            break
+                chain = new_chain
+                text = stripped_text
+                message = text if isinstance(message, str) else _derive(message, chain)
+    if requested_alias and not alias_resolved_id:
+        alias_resolved_id = resolve_short_message_alias(requested_alias, alias_map)
+        if alias_resolved_id and isinstance(alias_meta, Mapping):
+            clean_alias = requested_alias[1:-1].strip() if requested_alias.startswith("[") and requested_alias.endswith("]") else requested_alias
+            meta_entry = alias_meta.get(clean_alias)
+            if isinstance(meta_entry, Mapping) and meta_entry.get("recalled"):
+                alias_resolved_id = ""
+            elif isinstance(meta_entry, Mapping) and type(meta_entry.get("distance_from_latest")) is int:
+                alias_distance = max(0, meta_entry["distance_from_latest"])
+    if (
+        explicit_inline_alias
+        and alias_resolved_id
+        and not native_quote
+        and settings.get("reply_quote_group_enabled", True) is not False
+    ):
+        native_quote = alias_resolved_id
     anchor_id = ""
     steering_anchor = (
         str(prepared.get("steering_quote_anchor_id") or "").strip()
@@ -1058,8 +1137,17 @@ def group_sticker_borrow_buffer() -> GroupStickerBorrowBuffer:
 
 
 def _group_borrow_scope_key(event, prepared, *, fallback_key: str = "") -> str:
+    """Resolve group-level borrow scope key so all speakers in one group share the ring buffer."""
     if isinstance(prepared, Mapping):
         ctx = prepared.get("context")
+        scope = getattr(ctx, "scope", None)
+        if getattr(scope, "kind", None) is ScopeKind.GROUP:
+            grp_key = _group_scope_key(ctx)
+            if grp_key:
+                return grp_key
+            scroll_key = str(prepared.get("group_scroll_key") or "").strip()
+            if scroll_key:
+                return scroll_key
         ctx_key = str(getattr(ctx, "key", "") or "").strip()
         if ctx_key:
             return ctx_key
@@ -1228,12 +1316,12 @@ def maybe_select_post_reply_sticker(
     cfg = settings if isinstance(settings, Mapping) else {}
     if not bool(cfg.get("post_reply_sticker_enabled", False)):
         return PostReplyStickerDecision(selected=False, reason="disabled")
-    scope_key = ""
+    scope_key = _group_borrow_scope_key(event, prepared) or ""
     sticker_pref_signal = "neutral"
     turn_posture = "casual"
+    persona_aesthetic_vector = None
     if isinstance(prepared, Mapping):
-        ctx = prepared.get("context")
-        scope_key = str(getattr(ctx, "key", "") or prepared.get("group_scroll_key") or "").strip()
+        persona_aesthetic_vector = prepared.get("persona_aesthetic_vector")
         bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
         if bundle is not None:
             pref = getattr(bundle, "sticker_pref_signal", None)
@@ -1246,8 +1334,8 @@ def maybe_select_post_reply_sticker(
             sticker_pref_signal = prepared["sticker_pref_signal"].strip()
         if isinstance(prepared.get("turn_posture"), str) and prepared["turn_posture"].strip():
             turn_posture = prepared["turn_posture"].strip()
-    if not scope_key and event is not None:
-        scope_key = _group_borrow_scope_key(event, prepared) or "default"
+    if not scope_key:
+        scope_key = "default"
     active_matcher = matcher if matcher is not None else _POST_REPLY_STICKER_MATCHER
     raw_min = cfg.get("post_reply_sticker_min_score", DEFAULT_POST_REPLY_STICKER_MIN_SCORE)
     min_score = float(raw_min) if isinstance(raw_min, (int, float)) and not isinstance(raw_min, bool) else DEFAULT_POST_REPLY_STICKER_MIN_SCORE
@@ -1262,13 +1350,36 @@ def maybe_select_post_reply_sticker(
             DEFAULT_POST_REPLY_STICKER_CONTEXT_BORROW_ENABLED,
         )
     )
+    aesthetic_gate_enabled = bool(
+        cfg.get(
+            "post_reply_sticker_aesthetic_gate_enabled",
+            DEFAULT_POST_REPLY_STICKER_AESTHETIC_GATE_ENABLED,
+        )
+    )
+    raw_align = cfg.get(
+        "post_reply_sticker_aesthetic_min_alignment",
+        DEFAULT_POST_REPLY_STICKER_AESTHETIC_MIN_ALIGNMENT,
+    )
+    min_alignment = (
+        float(raw_align)
+        if isinstance(raw_align, (int, float)) and not isinstance(raw_align, bool)
+        else DEFAULT_POST_REPLY_STICKER_AESTHETIC_MIN_ALIGNMENT
+    )
     borrowed_items = ()
     if context_borrow_enabled:
         if context_borrowed_stickers is not None:
-            borrowed_items = tuple(context_borrowed_stickers)
+            raw_borrowed = tuple(context_borrowed_stickers)
         else:
             active_buf = borrow_buffer if borrow_buffer is not None else _GROUP_STICKER_BORROW_BUFFER
-            borrowed_items = active_buf.recent(scope_key or "default", now=now)
+            raw_borrowed = active_buf.recent(scope_key or "default", now=now)
+        borrowed_items, _aesthetic_decisions = filter_aesthetically_aligned_borrowed_stickers(
+            raw_borrowed,
+            catalog_candidates=candidates or (),
+            persona_aesthetic_vector=persona_aesthetic_vector,
+            query_vector=query_content_vector if query_content_vector is not None else query_emotion_vector,
+            min_alignment=min_alignment,
+            enabled=aesthetic_gate_enabled,
+        )
     return active_matcher.match(
         scope_key=scope_key or "default",
         reply_text=reply_text,
@@ -1358,6 +1469,7 @@ def _load_local_post_reply_sticker_candidates(semantic, context) -> list[dict]:
                 "mime_type": item.get("mime_type") or "",
                 "path": payload.get("path") or payload.get("file_path") or "",
                 "url": payload.get("url") or "",
+                "summary": str(payload.get("summary") or payload.get("description") or payload.get("label") or "").strip(),
             }
             candidates.append(entry)
         return candidates
@@ -1366,9 +1478,14 @@ def _load_local_post_reply_sticker_candidates(semantic, context) -> list[dict]:
 
 
 def _peek_cached_sticker_query_vector(semantic, context, prepared, reply_text: str):
-    """Synchronously read a cached query embedding (0 API calls)."""
+    """Synchronously read a cached query embedding (0 network API calls)."""
     if isinstance(prepared, Mapping):
-        for key in ("post_reply_sticker_query_vector", "style_query_vector"):
+        for key in (
+            "post_reply_sticker_query_vector",
+            "style_query_vector",
+            "laya_query_vector",
+            "reaction_query_vector",
+        ):
             vec = prepared.get(key)
             if vec is not None:
                 return vec
@@ -1389,24 +1506,102 @@ def _peek_cached_sticker_query_vector(semantic, context, prepared, reply_text: s
                 binding = str(port.binding(provider_id, "embedding") or "")
             except Exception:
                 binding = provider_id
-        native_text = ""
+        candidate_texts: list[str] = []
+        if reply_text and reply_text.strip():
+            candidate_texts.append(reply_text.strip())
         if isinstance(prepared, Mapping):
             native_input = prepared.get("native_input")
             native_text = str(getattr(native_input, "text", "") or prepared.get("text") or "").strip()
-        for candidate_text in (reply_text, native_text):
-            if not candidate_text:
-                continue
+            if native_text and native_text not in candidate_texts:
+                candidate_texts.append(native_text)
+            bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+            if bundle is not None:
+                cues = [
+                    str(getattr(bundle, attr, "") or "").strip()
+                    for attr in ("user_affect", "turn_posture", "reply_intent", "reply_style")
+                ]
+                for cue in cues:
+                    if cue and cue not in ("none", "neutral", "normal") and cue not in candidate_texts:
+                        candidate_texts.append(cue)
+                combined_cue = " ".join(c for c in cues if c and c not in ("none", "neutral"))
+                if combined_cue and combined_cue not in candidate_texts:
+                    candidate_texts.append(combined_cue)
+        from companion_v2.execution.models import digest as _embed_digest
+
+        def _cache_lookup(owner_cand, bind_cand, text_val):
+            # Real QueryEmbeddingCache.get expects a single 3-tuple (owner, binding, digest(text)).
+            try:
+                hit_val = cache.get((owner_cand, bind_cand, _embed_digest(text_val)))
+                if hit_val is not None:
+                    return hit_val
+            except TypeError:
+                pass
+            # Backward-compatible 3-arg fallback for custom/stub caches.
+            try:
+                return cache.get(owner_cand, bind_cand, text_val)
+            except TypeError:
+                return None
+
+        for candidate_text in candidate_texts:
             for owner_candidate in (owner, ""):
-                hit = cache.get(owner_candidate, binding, candidate_text)
+                hit = _cache_lookup(owner_candidate, binding, candidate_text)
                 if hit is not None:
                     return hit
                 if binding != provider_id:
-                    hit = cache.get(owner_candidate, provider_id, candidate_text)
+                    hit = _cache_lookup(owner_candidate, provider_id, candidate_text)
                     if hit is not None:
                         return hit
+        # Synchronous local fallback: reuse the freshest unexpired embedding cached
+        # for this owner/binding during the current turn (0 network calls).
+        peek_latest = getattr(cache, "latest_for_owner", None)
+        if callable(peek_latest):
+            latest = (
+                peek_latest(owner, binding)
+                or (peek_latest(owner, provider_id) if binding != provider_id else None)
+                or peek_latest(owner)
+            )
+            if latest is not None:
+                return latest
     except Exception:
         return None
     return None
+
+
+def _build_post_reply_sticker_marker(decision: PostReplyStickerDecision) -> str:
+    """Build a concise, natural Chinese history marker so the bot remembers sending a sticker."""
+    cand = decision.candidate if isinstance(decision.candidate, Mapping) else {}
+    raw_summary = str(
+        cand.get("summary") or cand.get("description") or cand.get("label") or ""
+    ).strip()
+    clean_summary = " ".join(raw_summary.split()).strip()[:48]
+    if clean_summary and clean_summary not in ("[动画表情]", "[表情]", "[图片]"):
+        return f"[表情包: {clean_summary}]"
+    if decision.source == "context_borrow":
+        return "[顺手借用群聊表情包]"
+    return "[发了一张表情包]"
+
+
+def extract_post_reply_sticker_marker(message) -> str:
+    """Return the concise post-reply sticker marker attached to ``message``, if any."""
+    chain = getattr(message, "chain", None)
+    if not isinstance(chain, (list, tuple)):
+        return ""
+    for part in chain:
+        marker = getattr(part, "_companion_v2_post_reply_sticker_marker", "")
+        if isinstance(marker, str) and marker.strip():
+            return marker.strip()
+    return ""
+
+
+def format_sent_text_with_sticker_marker(text: str, message) -> str:
+    """Combine sent plain text with any post-reply sticker marker for history write-back."""
+    clean_text = str(text or "").strip()
+    marker = extract_post_reply_sticker_marker(message)
+    if not marker:
+        return clean_text
+    if marker in clean_text:
+        return clean_text
+    return f"{clean_text} {marker}".strip() if clean_text else marker
 
 
 def _sticker_image_component(decision, semantic=None, context=None):
@@ -1468,6 +1663,8 @@ def attach_post_reply_sticker_to_message(
             "post_reply_sticker_probability",
             "post_reply_sticker_placement_mode",
             "post_reply_sticker_context_borrow_enabled",
+            "post_reply_sticker_aesthetic_gate_enabled",
+            "post_reply_sticker_aesthetic_min_alignment",
         ):
             if key in app_cfg["runtime"]:
                 cfg[key] = app_cfg["runtime"][key]
@@ -1536,6 +1733,18 @@ def attach_post_reply_sticker_to_message(
     sticker_img = _sticker_image_component(decision, semantic=semantic, context=context)
     if sticker_img is None:
         return message
+    sticker_marker = _build_post_reply_sticker_marker(decision)
+    try:
+        object.__setattr__(sticker_img, "_companion_v2_post_reply_sticker_marker", sticker_marker)
+    except Exception:
+        pass
+    if isinstance(core, dict):
+        core["_sent_post_reply_sticker"] = {
+            "source": decision.source,
+            "item_id": decision.item_id,
+            "placement": decision.placement,
+            "marker": sticker_marker,
+        }
     chain = getattr(message, "chain", None)
     if isinstance(chain, list):
         if decision.placement == "standalone":

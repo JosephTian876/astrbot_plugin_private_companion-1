@@ -1577,11 +1577,82 @@
           "群友表情复用"
         ]
       },
+      "post_reply_sticker_aesthetic_gate_enabled": {
+        "description": "群聊借用表情美学门禁",
+        "hint": "默认开启。开启后在群聊顺手借用群友表情包前，自动按当前角色已有表情库的向量美学质心与语境契合度把关，过滤画风违和或未经语义核验的突兀梗图，零硬编码词表、零额外模型调用。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "表情美学门禁",
+          "审美门禁",
+          "防发违和表情",
+          "画风过滤",
+          "aesthetic_gate"
+        ]
+      },
+      "post_reply_sticker_aesthetic_min_alignment": {
+        "description": "借用表情美学契合下限",
+        "hint": "默认 0.32（0.0–1.0）。借用群友表情包与角色自有表情美学质心及当前语境的向量余弦契合度低于该值时自动拦截，避免破坏角色人设画风。",
+        "type": "float",
+        "default": 0.32,
+        "min": 0.0,
+        "max": 1.0
+      },
       "group_tool_discovery_enabled": {
         "description": "启用群聊 KV 缓存安全延迟工具检索",
         "hint": "默认关闭。开启后在群聊仅静态展开高频核心工具与 companion_tool_search，显著压降工具 Schema 体积且保持 tools_hash 跨轮 100% 恒定。",
         "type": "bool",
         "default": false
+      },
+      "group_banter_fast_path_enabled": {
+        "description": "启用群聊轻快纯聊通道",
+        "hint": "默认关闭。开启后由 Laya 自动识别群聊轻松闲聊/玩梗且无需工具、媒体或深记忆检索的轮次，切入极简纯聊提示词与 0 工具轻量通道（保留 100% 原角色人设与 16–20 条群聊时间线），显著降低群聊延迟与 Token 消耗。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "群聊轻快纯聊通道",
+          "群聊快通道",
+          "纯聊通道",
+          "轻快群聊",
+          "fast_path"
+        ]
+      },
+      "group_banter_fast_path_provider_id": {
+        "description": "群聊纯聊通道独立模型（留空沿用主模型）",
+        "hint": "留空（默认）直接复用当前主聊天模型并配合思考强度档位，保持人设原声零割裂；也可填写轻量对话提供商 ID 在纯闲聊时分流提速。",
+        "type": "string",
+        "default": "",
+        "search_aliases": [
+          "纯聊通道模型",
+          "群聊轻快模型",
+          "双脑分流模型"
+        ]
+      },
+      "group_banter_fast_path_thinking_mode": {
+        "description": "群聊纯聊通道思考强度档位",
+        "hint": "控制群聊轻快纯聊通道的推理深度：inherit（沿用模型默认）、low（低思考，兼顾人设细腻与极速响应，推荐配合旗舰主模型）、minimal（极简思考）、off（关闭思考）。",
+        "type": "string",
+        "options": [
+          "inherit",
+          "low",
+          "minimal",
+          "off"
+        ],
+        "default": "inherit",
+        "search_aliases": [
+          "纯聊思考档位",
+          "低思考群聊",
+          "群聊关闭思考",
+          "reasoning_effort"
+        ]
+      },
+      "group_banter_fast_path_max_turns": {
+        "description": "群聊纯聊通道保留对话轮数",
+        "hint": "默认 30（12–60）。进入群聊轻快纯聊通道时，在内存中过滤掉旧工具调用碎片，保留最近指定条数的纯对话消息与较早摘要，不改动持久化历史。",
+        "type": "int",
+        "default": 30,
+        "min": 12,
+        "max": 60
       },
       "pre_first_token_steering_enabled": {
         "description": "首字发出前实时补话打断",
