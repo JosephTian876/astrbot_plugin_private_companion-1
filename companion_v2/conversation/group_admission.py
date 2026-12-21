@@ -72,7 +72,6 @@ class GroupReplyAdmission:
         self._pending_rhythm_wakes = {}
         self.rhythm = GroupRhythmLedger()
 
-<<<<<<< HEAD
     def natural_view_fallback(self, context, event_id, settings) -> bool:
         # Recheck the original deterministic draw at the lower probability.
         # Do not advance turn debt or make a second random selection.
@@ -80,7 +79,7 @@ class GroupReplyAdmission:
         return bool(talk and event_id and deterministic_view_draw(
             self._rhythm_key(context), str(event_id), view_probability(talk),
         ))
-=======
+
     def note_rhythm_wake(self, context, *, reason: str, at, ttl_seconds: float = 120.0) -> bool:
         """Record a bounded silent_view / wait_recheck wake pulse for this group."""
         key = self._rhythm_key(context)
@@ -117,7 +116,6 @@ class GroupReplyAdmission:
         if now_ts > float(entry.get("expires_at") or 0.0):
             return ""
         return str(entry.get("reason") or "")
->>>>>>> 6442bf613d8391abadade82cca5a115ba5c4a91c
 
     def _rhythm_key(self, context) -> str:
         scope = context.scope
