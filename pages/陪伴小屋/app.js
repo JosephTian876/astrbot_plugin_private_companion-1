@@ -559,6 +559,8 @@ function onModelsTabChange(tab){
 function onMaintenanceViewChange(view){
   if(route!=='manage'||manageTab!=='maintenance')return;
   maintenancePane=view==='overview'?'':view;
+  const kvHost=$('#kvCompactionWorkspace');
+  if(kvHost)kvHost.hidden=view!=='cache';
   const href=navHref('manage','maintenance',maintenancePane);
   try{if(location.hash!==href)history.pushState(null,'',href);}catch{}
   $('#shellNav [data-shell-section="maintenance"]')?.setAttribute('aria-pressed','true');
@@ -2205,9 +2207,10 @@ function mountPanelWorkspaces(){
   const pokePolicyHost=$('#pokePolicyWorkspace');
   const forwardIntakeHost=$('#forwardIntakeWorkspace');
   const groupToolBudgetHost=$('#groupToolBudgetWorkspace');
-  guarded('语音默认值、戳一戳、合并转发上限与群聊工具步数上限',()=>voiceDefaultsHost||pokePolicyHost||forwardIntakeHost||groupToolBudgetHost
+  const kvCompactionHost=$('#kvCompactionWorkspace');
+  guarded('语音默认值、戳一戳、合并转发上限、群聊工具步数与热缓存压缩',()=>voiceDefaultsHost||pokePolicyHost||forwardIntakeHost||groupToolBudgetHost||kvCompactionHost
     ?window.CompanionHostOptionsPage?.mount({voiceRoot:voiceDefaultsHost,pokeRoot:pokePolicyHost,
-      forwardRoot:forwardIntakeHost,groupToolBudgetRoot:groupToolBudgetHost,
+      forwardRoot:forwardIntakeHost,groupToolBudgetRoot:groupToolBudgetHost,kvCompactionRoot:kvCompactionHost,
       onStatus:status=>window.CompanionUnderstandingPage?.updateHostOptions?.(status)})
     :window.CompanionHostOptionsPage?.unmount());
   const understandingRoot=$('#understandingPage');
@@ -5873,7 +5876,7 @@ function renderMaintenancePageOriginal(){
   if(maintenancePane==='delivery-audit')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">投递账本</button></nav><section id="deliveryAuditWorkspace" aria-label="投递状态审计账本"></section></div>`;
   if(maintenancePane==='soul-sandbox')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">灵性沙盒</button></nav><section id="soulSandboxWorkspace" aria-label="灵性提示词对比沙盒"></section></div>`;
   if(maintenancePane==='context-editor')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">上下文编辑器</button></nav><section id="contextEditorWorkspace" aria-label="可视化上下文编辑器"></section></div>`;
-  return `<div class="maintenance-page"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section></div>`;
+  return `<div class="maintenance-page"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section><section id="kvCompactionWorkspace" class="maint-kv-compaction-workspace" aria-label="热缓存异步对话压缩设置"${maintenancePane==='cache'?'':' hidden'}></section></div>`;
 }
 function renderExpressionLearning(){
   return `<section id="expressionWorkspace" aria-label="表达学习设置">${consoleLoading('正在读取表达学习设置…')}</section>`;
@@ -8464,6 +8467,8 @@ const configSearchLocations={
   poke:{next:'manage',tab:'expression',subtab:'platform',expressionModule:'expression-platform',root:'#pokePolicyWorkspace'},
   forward_intake:{next:'manage',tab:'understanding',understandingTab:'forwards',root:'#forwardIntakeWorkspace'},
   group_tool_budget:{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
+  group_banter_fast_path:{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
+  kv_history_compaction:{next:'manage',tab:'maintenance',subtab:'cache',root:'#kvCompactionWorkspace'},
   qzone:{next:'manage',tab:'action',root:'#qzoneConfigWorkspace'},
 };
 function contactSearchView(entry){

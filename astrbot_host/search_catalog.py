@@ -257,16 +257,69 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "工具结果折叠上限", "工具折叠最大字符", "tool_result_compaction_max_chars",
     ),
     "runtime.kv_history_compaction_enabled": (
-        "历史阶梯压缩", "已完成历史轮次压缩", "KV缓存安全压缩", "kv_history_compaction_enabled",
+        "历史阶梯压缩", "已完成历史轮次压缩", "KV缓存安全压缩", "热缓存异步对话压缩总开关",
+        "kv_history_compaction_enabled",
+    ),
+    "runtime.kv_history_compaction_private_enabled": (
+        "私聊热缓存异步对话压缩", "私聊热缓存压缩", "私聊对话压缩", "私聊长对话压缩",
+        "kv_history_compaction_private_enabled",
+    ),
+    "runtime.kv_history_compaction_group_enabled": (
+        "群聊热缓存异步对话压缩", "群聊热缓存压缩", "群聊对话压缩", "群聊长对话压缩",
+        "kv_history_compaction_group_enabled",
+    ),
+    "runtime.kv_history_compaction_mode": (
+        "对话压缩摘要方式", "热缓存语义摘要", "快速截断压缩", "warm_llm", "extractive",
+        "kv_history_compaction_mode",
+    ),
+    "runtime.kv_history_compaction_trigger_ratio": (
+        "按模型上限自动触发比例", "热缓存压缩触发比例", "对话压缩触发比例", "75%",
+        "kv_history_compaction_trigger_ratio",
+    ),
+    "runtime.kv_history_compaction_provider_id": (
+        "压缩摘要独立模型", "对话压缩独立模型", "热缓存压缩模型",
+        "kv_history_compaction_provider_id",
+    ),
+    "runtime.kv_history_compaction_timeout_seconds": (
+        "后台异步压缩超时上限", "热缓存压缩超时", "对话压缩超时",
+        "kv_history_compaction_timeout_seconds",
+    ),
+    "runtime.kv_history_compaction_private_max_messages": (
+        "私聊手动消息数上限", "私聊对话压缩消息上限", "kv_history_compaction_private_max_messages",
+    ),
+    "runtime.kv_history_compaction_private_max_chars": (
+        "私聊手动字符数上限", "私聊对话压缩字符上限", "kv_history_compaction_private_max_chars",
+    ),
+    "runtime.kv_history_compaction_group_max_messages": (
+        "群聊手动消息数上限", "群聊对话压缩消息上限", "kv_history_compaction_group_max_messages",
+    ),
+    "runtime.kv_history_compaction_group_max_chars": (
+        "群聊手动字符数上限", "群聊对话压缩字符上限", "kv_history_compaction_group_max_chars",
     ),
     "runtime.kv_history_compaction_max_messages": (
-        "历史压缩消息上限", "阶梯压缩消息数", "kv_history_compaction_max_messages",
+        "历史压缩消息上限", "阶梯压缩消息数", "快速截断兜底最大消息数", "kv_history_compaction_max_messages",
     ),
     "runtime.kv_history_compaction_max_chars": (
-        "历史压缩字符上限", "阶梯压缩字符数", "kv_history_compaction_max_chars",
+        "历史压缩字符上限", "阶梯压缩字符数", "快速截断兜底最大字符数", "kv_history_compaction_max_chars",
     ),
     "runtime.kv_history_compaction_step_ratio": (
-        "历史压缩保留比例", "阶梯压缩保留比例", "kv_history_compaction_step_ratio",
+        "历史压缩保留比例", "阶梯压缩保留比例", "快速截断每步保留比例", "kv_history_compaction_step_ratio",
+    ),
+    "runtime.group_banter_fast_path_enabled": (
+        "群聊轻快纯聊通道", "轻快纯聊", "纯聊通道", "群聊纯聊加速", "零工具闲聊通道",
+        "group_banter_fast_path_enabled",
+    ),
+    "runtime.group_banter_fast_path_provider_id": (
+        "纯聊通道独立快模型", "轻快纯聊模型", "独立快模型 Provider ID",
+        "group_banter_fast_path_provider_id",
+    ),
+    "runtime.group_banter_fast_path_thinking_mode": (
+        "纯聊通道思考强度档位", "纯聊思考档位", "纯聊低思考", "low", "minimal",
+        "group_banter_fast_path_thinking_mode",
+    ),
+    "runtime.group_banter_fast_path_max_turns": (
+        "纯聊通道保留历史轮数", "纯聊保留轮数", "纯聊历史窗口",
+        "group_banter_fast_path_max_turns",
     ),
     "runtime.post_reply_sticker_enabled": (
         "回复后表情", "回复后表情补片", "群聊回复后表情", "零额外轮次表情", "顺手配表情",
@@ -285,6 +338,14 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
     "runtime.post_reply_sticker_context_borrow_enabled": (
         "顺手偷图", "表情包上下文借用", "借用群聊表情包", "偷图",
         "post_reply_sticker_context_borrow_enabled",
+    ),
+    "runtime.post_reply_sticker_aesthetic_gate_enabled": (
+        "借用画风把关", "偷图画风把关", "美学画风把关", "画风质检", "审美门控",
+        "post_reply_sticker_aesthetic_gate_enabled",
+    ),
+    "runtime.post_reply_sticker_aesthetic_min_alignment": (
+        "借用表情画风美学契合下限", "美学契合下限", "画风契合下限", "画风美学阈值",
+        "post_reply_sticker_aesthetic_min_alignment",
     ),
     "trim_historical_reasoning": (
         "思考裁剪", "裁剪历史思考", "历史未签名思考裁剪", "省Token思考裁剪", "trim_historical_reasoning",
@@ -444,12 +505,12 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
     ),
     "runtime.post_reply_sticker_enabled": ConfigSearchMeta(
         canonical_key="runtime.post_reply_sticker_enabled",
-        ui_surface="host_config_only",
+        ui_surface="cottage_control",
         route=RouteSpec(
-            tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
-            selector="#reactionConfigWorkspace",
+            tab="decision", subtab="laya", decision_view="laya", root="#layaControlCenter",
+            target_field="runtime.post_reply_sticker_enabled",
+            selector='[data-search-key="runtime.post_reply_sticker_enabled"], [data-laya-hub-row="runtime.post_reply_sticker_enabled"], #layaControlCenter',
         ),
-        host_hint_override="「群聊回复后零额外轮次表情补片」可在 AstrBot 后台「插件配置 → 运行」中开启；下方可配置表情包向量与触发参数。",
     ),
     "runtime.pre_first_token_steering_enabled": ConfigSearchMeta(
         canonical_key="conversation.runtime.pre_first_token_steering_enabled",
@@ -471,12 +532,23 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
     if path.startswith("runtime.post_reply_sticker_"):
         return ConfigSearchMeta(
             canonical_key=path,
-            ui_surface="host_config_only",
+            ui_surface="cottage_control",
             route=RouteSpec(
-                tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
-                selector="#reactionConfigWorkspace",
+                tab="decision", subtab="laya", decision_view="laya", root="#layaControlCenter",
+                target_field=path,
+                selector=f'[data-search-key="{path}"], [data-laya-adv-field="{path}"], [data-laya-hub-row="runtime.post_reply_sticker_enabled"], #layaControlCenter',
             ),
-            host_hint_override="「群聊回复后表情补片」相关参数请在 AstrBot 后台「插件配置 → 运行」中修改；下方可调整表情包向量匹配参数。",
+        )
+    if path.startswith("runtime.group_banter_fast_path_"):
+        field = path.split(".", 1)[1]
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="cottage_control",
+            route=RouteSpec(
+                tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
+                target_field=field,
+                selector=f'#groupToolBudgetWorkspace [data-wb-field="{field}"], #groupBanterFastPathSection',
+            ),
         )
     if path.startswith("runtime.tool_result_compaction_") or path in {
             "runtime.group_tool_discovery_enabled", "runtime.group_max_tool_steps"}:
@@ -507,14 +579,15 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
             host_hint_override="多图分层清晰度衰减与图文互斥为插件全局多模态预算设置，请在 AstrBot 后台「插件配置 → 多模态｜图片视觉预算与分层清晰度」中修改。",
         )
     if path.startswith("runtime.kv_history_compaction_"):
+        field = path.split(".", 1)[1]
         return ConfigSearchMeta(
             canonical_key=path,
-            ui_surface="host_config_only",
+            ui_surface="cottage_control",
             route=RouteSpec(
-                tab="maintenance", subtab="cache", root="#maintenanceWorkspace",
-                selector="#maintenanceWorkspace",
+                tab="maintenance", subtab="cache", root="#kvCompactionWorkspace",
+                target_field=field,
+                selector=f'[data-search-key="{path}"], #kvCompactionWorkspace [data-wb-field="{field}"], #kvCompactionWorkspace',
             ),
-            host_hint_override="历史轮次与工具结果上下文压缩参数为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
         )
     if path.startswith((
         "voice_reply.voice_drift_",

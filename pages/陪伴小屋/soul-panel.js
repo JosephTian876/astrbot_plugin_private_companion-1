@@ -1421,14 +1421,14 @@ window.CompanionSoulPage = (() => {
         field: "soul_profile.allowance_metaphor",
         label: "额度 / 经费自然称呼",
         help: "用符合世界观的日常用语描述额度变化。",
-        aliases: ["额度自然称呼", "零花钱称呼", ...METAPHOR_SUGGESTIONS],
+        aliases: ["soul_profile.allowance_metaphor", "allowance_metaphor", "额度自然称呼", "零花钱称呼", ...METAPHOR_SUGGESTIONS],
         selector: "[data-soul-metaphor-input]",
       },
       {
         field: "soul_profile.manual_override_lock",
         label: "锁定手动微调",
         help: "更换人设时保留已保存的画像微调。",
-        aliases: ["灵魂锁定", "手动锁定", "manual_override_lock"],
+        aliases: ["soul_profile.manual_override_lock", "手动微调锁定", "灵魂锁定", "手动锁定", "manual_override_lock"],
         selector: "[data-soul-lock]",
       },
     ].map(({selector, ...item}) => ({

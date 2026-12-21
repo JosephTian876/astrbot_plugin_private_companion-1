@@ -696,7 +696,9 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
             "laya_runtime",
             "model_runtime",
         }
-        self.assertEqual(RESETTABLE_HOST_GROUPS, expected_groups)
+        self.assertTrue(expected_groups.issubset(RESETTABLE_HOST_GROUPS))
+        self.assertIn("group_banter_fast_path", RESETTABLE_HOST_GROUPS)
+        self.assertIn("kv_history_compaction", RESETTABLE_HOST_GROUPS)
 
         current = await self.snapshot()
         for group in expected_groups:
@@ -803,6 +805,81 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(qq_react_reset["status"], "ok", qq_react_reset)
         self.assertEqual(qq_react_reset["data"]["qq_emoji_react"]["max_per_message"], 0)
         self.assertNotIn("max_per_message", qq_react_reset["data"]["override_fields"]["qq_emoji_react"])
+
+    async def test_group_banter_fast_path_and_kv_compaction_master_sync_roundtrip(self):
+        # 1) group_banter_fast_path 4-key round-trip + reset (incl. provider_id)
+        snap = await self.snapshot()
+        self.assertIn("group_banter_fast_path", snap)
+        self.assertIn("kv_history_compaction", snap)
+        banter_saved = await self.call("group_banter_fast_path", {
+            "edit_token": snap["edit_tokens"]["group_banter_fast_path"],
+            "changes": {
+                "group_banter_fast_path_enabled": True,
+                "group_banter_fast_path_provider_id": "fast-banter-model",
+                "group_banter_fast_path_thinking_mode": "low",
+                "group_banter_fast_path_max_turns": 24,
+            },
+        })
+        self.assertEqual(banter_saved["status"], "ok", banter_saved)
+        self.assertEqual(banter_saved["data"]["group_banter_fast_path"]["group_banter_fast_path_provider_id"], "fast-banter-model")
+        self.assertEqual(banter_saved["data"]["group_banter_fast_path"]["group_banter_fast_path_max_turns"], 24)
+
+        # 2) Toggling group/private scope via model_runtime (Smart Upgrade) auto-syncs legacy kv_history_compaction_enabled
+        self.assertFalse(banter_saved["data"]["kv_history_compaction"]["kv_history_compaction_enabled"])
+        on_res = await self.call("model_runtime", {
+            "edit_token": banter_saved["data"]["edit_tokens"]["model_runtime"],
+            "changes": {"kv_history_compaction_group_enabled": True},
+        })
+        self.assertEqual(on_res["status"], "ok", on_res)
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_group_enabled"])
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_enabled"])
+
+        # Turning both scope toggles off clears legacy kv_history_compaction_enabled cleanly
+        off_res = await self.call("model_runtime", {
+            "edit_token": on_res["data"]["edit_tokens"]["model_runtime"],
+            "changes": {
+                "kv_history_compaction_group_enabled": False,
+                "kv_history_compaction_private_enabled": False,
+            },
+        })
+        self.assertEqual(off_res["status"], "ok", off_res)
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_enabled"])
+
+        # 3) Direct /kv_history_compaction round-trip across primary + manual-cap + legacy fields
+        save_res = await self.call("kv_history_compaction", {
+            "edit_token": off_res["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {
+                "kv_history_compaction_private_enabled": True,
+                "kv_history_compaction_group_enabled": True,
+                "kv_history_compaction_mode": "warm_llm",
+                "kv_history_compaction_trigger_ratio": 0.72,
+                "kv_history_compaction_provider_id": "fast-summary-model",
+                "kv_history_compaction_timeout_seconds": 60.0,
+                "kv_history_compaction_private_max_messages": 80,
+                "kv_history_compaction_private_max_chars": 64000,
+                "kv_history_compaction_group_max_messages": 60,
+                "kv_history_compaction_group_max_chars": 48000,
+                "kv_history_compaction_max_messages": 50,
+                "kv_history_compaction_max_chars": 30000,
+                "kv_history_compaction_step_ratio": 0.25,
+            },
+        })
+        self.assertEqual(save_res["status"], "ok", save_res)
+        kv = save_res["data"]["kv_history_compaction"]
+        self.assertTrue(kv["kv_history_compaction_enabled"])
+        self.assertEqual(kv["kv_history_compaction_trigger_ratio"], 0.72)
+        self.assertEqual(kv["kv_history_compaction_provider_id"], "fast-summary-model")
+        self.assertEqual(kv["kv_history_compaction_timeout_seconds"], 60.0)
+        self.assertEqual(kv["kv_history_compaction_private_max_messages"], 80)
+
+        reset_res = await self.call("kv_history_compaction", {
+            "edit_token": save_res["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {},
+            "reset": ["kv_history_compaction_provider_id", "kv_history_compaction_group_enabled", "kv_history_compaction_private_enabled"],
+        })
+        self.assertEqual(reset_res["status"], "ok", reset_res)
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_enabled"])
+        self.assertNotIn("kv_history_compaction_provider_id", self.config["runtime"])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ window.CompanionHostOptionsPage = (() => {
     host_options_unavailable: "插件设置暂时不可读取。",
   };
   const state = {voice: null, poke: null, qqPreReplyReaction: null, qqEmojiReact: null, forwardIntake: null, forwardBounds: {},
-    groupToolBudget: null, groupToolBudgetBounds: {max_steps: 256},
+    groupToolBudget: null, groupToolBudgetBounds: {max_steps: 256}, groupBanterFastPath: null, kvCompaction: null,
     editTokens: {}, applyModes: {}, loading: false,
     error: "", notices: {}, roots: [], generation: 0, saving: ""};
   let listeners = [];
@@ -522,6 +522,171 @@ window.CompanionHostOptionsPage = (() => {
     </section>`;
   }
 
+  const BANTER_THINKING_OPTIONS = [
+    ["inherit", "沿用模型默认思考档位"],
+    ["low", "低思考档（推荐，兼顾灵动与延迟）"],
+    ["minimal", "极简思考档"],
+    ["off", "关闭思考（纯直出）"],
+  ];
+
+  function renderGroupBanterFastPath() {
+    const value = state.groupBanterFastPath;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取群聊轻快纯聊通道设置…</p>';
+    if (!value) return "";
+    const enabled = value.group_banter_fast_path_enabled === true;
+    const providerId = String(value.group_banter_fast_path_provider_id || "");
+    const thinkingMode = String(value.group_banter_fast_path_thinking_mode || "inherit");
+    const maxTurns = Number.isInteger(Number(value.group_banter_fast_path_max_turns))
+      ? Number(value.group_banter_fast_path_max_turns) : 30;
+    return `<section id="groupBanterFastPathSection" class="host-options-panel" aria-label="群聊轻快纯聊通道">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">群聊低延迟纯聊</span>
+          <h3>群聊轻快纯聊通道</h3>
+          <p>仅对 Laya 判定为轻松闲聊/玩梗、且不需要工具或深记忆的群聊轮次生效：100% 保留角色人设，跳过冗长工具协议并支持低思考档或独立快模型分流。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="group_banter_fast_path" novalidate>
+        <label class="host-options-row">
+          <span class="host-options-copy">
+            <strong>启用群聊轻快纯聊通道</strong>
+            <small>默认关闭；开启后轻松接梗轮次走 0 工具极简纯聊契约，严肃话题、求助、发图或需要查记忆时自动回退完整通道。</small>
+          </span>
+          <span class="host-options-switch">
+            <input type="checkbox" role="switch" name="group_banter_fast_path_enabled"
+              data-wb-field="group_banter_fast_path_enabled" data-search-key="runtime.group_banter_fast_path_enabled"
+              ${enabled ? "checked" : ""}>
+            <span>${enabled ? "已开启" : "已关闭"}</span>
+          </span>
+        </label>
+        <label class="host-options-row">
+          <span class="host-options-copy">
+            <strong>纯聊通道思考强度档位</strong>
+            <small>控制纯聊轮次的推理思考深度；推荐「低思考档（low）」在主模型上获得更快接梗速度。</small>
+          </span>
+          <select class="host-options-select" name="group_banter_fast_path_thinking_mode"
+            data-wb-field="group_banter_fast_path_thinking_mode" data-search-key="runtime.group_banter_fast_path_thinking_mode">
+            ${BANTER_THINKING_OPTIONS.map(([val, label]) => `<option value="${esc(val)}" ${thinkingMode === val ? "selected" : ""}>${esc(label)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="host-options-row">
+          <span class="host-options-copy">
+            <strong>纯聊通道保留历史轮数</strong>
+            <small>在内存中裁剪为最近 N 轮纯对话上下文（12–60 轮，默认 30），不会改动持久化聊天记录。</small>
+          </span>
+          <span class="host-options-unit-input">
+            <input class="host-options-number" type="number" name="group_banter_fast_path_max_turns" min="12" max="60"
+              step="1" inputmode="numeric" data-wb-field="group_banter_fast_path_max_turns"
+              data-search-key="runtime.group_banter_fast_path_max_turns" value="${maxTurns}">
+            <span class="host-options-unit">轮</span>
+          </span>
+        </label>
+        <label class="host-options-row">
+          <span class="host-options-copy">
+            <strong>独立快模型 Provider ID（可选）</strong>
+            <small>留空沿用当前主模型（推荐）；如需分流到轻量快模型，填写 AstrBot 中已配置的 Provider ID。</small>
+          </span>
+          <input class="host-options-text" type="text" name="group_banter_fast_path_provider_id" maxlength="256"
+            placeholder="留空沿用主模型" data-wb-field="group_banter_fast_path_provider_id"
+            data-search-key="runtime.group_banter_fast_path_provider_id" value="${esc(providerId)}">
+        </label>
+        <footer class="host-options-footer">${messageMarkup("group_banter_fast_path")}
+          <button type="submit" class="button small primary" ${state.saving === "group_banter_fast_path" ? "disabled" : ""}>
+            ${state.saving === "group_banter_fast_path" ? "正在保存…" : "保存纯聊通道设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  const KV_COMPACTION_MODE_OPTIONS = [
+    ["warm_llm", "热缓存语义摘要（推荐，同前缀热读零阻塞）"],
+    ["extractive", "零调用快速截断（纯本地规则）"],
+  ];
+
+  const KV_COMPACTION_PRIMARY_FIELDS = [
+    {field: "kv_history_compaction_group_enabled", label: "群聊热缓存异步对话压缩", kind: "bool",
+      help: "群聊长对话触达触发比例后，在后台利用热缓存异步提炼滚动摘要，下一轮原地无缝切换且绝不改动持久化聊天记录。"},
+    {field: "kv_history_compaction_private_enabled", label: "私聊热缓存异步对话压缩", kind: "bool",
+      help: "私聊独立开关，按需开启；默认关闭以保留完整私聊上下文细节。"},
+    {field: "kv_history_compaction_mode", label: "对话压缩摘要方式", kind: "enum", choices: KV_COMPACTION_MODE_OPTIONS,
+      help: "热缓存语义摘要复用主模型相同静态前缀命中热缓存；快速截断不发起额外模型调用。"},
+    {field: "kv_history_compaction_trigger_ratio", label: "按模型上限自动触发比例", kind: "float", min: 0.3, max: 0.95, step: "any",
+      help: "自动读取当前对话模型的真实上下文上限（0.30–0.95，默认 0.75 即 75% 时后台预热压缩）。"},
+    {field: "kv_history_compaction_provider_id", label: "压缩摘要独立模型 Provider ID（可选）", kind: "str", placeholder: "留空复用主模型（享热缓存，推荐）",
+      help: "留空时复用当前主模型并保持 KV 缓存热读；填写指定 Provider ID 时改由该模型独立生成摘要。"},
+    {field: "kv_history_compaction_timeout_seconds", label: "后台异步压缩超时上限", kind: "float", min: 5, max: 180, step: "any", unit: "秒",
+      help: "单次后台压缩任务最长等待秒数（5–180 秒，默认 45 秒），超时安全回退不阻塞回复。"},
+  ];
+
+  const KV_COMPACTION_ADVANCED_FIELDS = [
+    {field: "kv_history_compaction_private_max_messages", label: "私聊手动消息数上限（可选）", kind: "int", min: 0, max: 2000, unit: "条",
+      help: "默认 0（自动跟随当前模型真实上下文上限，推荐）；填写正整数时作为额外上限。"},
+    {field: "kv_history_compaction_private_max_chars", label: "私聊手动字符数上限（可选）", kind: "int", min: 0, max: 4000000, unit: "字",
+      help: "默认 0（自动跟随当前模型真实上下文上限，推荐）；填写正整数时作为额外上限。"},
+    {field: "kv_history_compaction_group_max_messages", label: "群聊手动消息数上限（可选）", kind: "int", min: 0, max: 2000, unit: "条",
+      help: "默认 0（自动跟随当前模型真实上下文上限，推荐）；填写正整数时作为额外上限。"},
+    {field: "kv_history_compaction_group_max_chars", label: "群聊手动字符数上限（可选）", kind: "int", min: 0, max: 4000000, unit: "字",
+      help: "默认 0（自动跟随当前模型真实上下文上限，推荐）；填写正整数时作为额外上限。"},
+    {field: "kv_history_compaction_enabled", label: "旧版历史阶梯压缩总开关（兼容）", kind: "bool",
+      help: "切换上方私聊/群聊独立开关时会自动同步此项；旧版配置仅开启此项时双渠道同步生效。"},
+    {field: "kv_history_compaction_max_messages", label: "快速截断兜底最大消息数", kind: "int", min: 2, max: 500, unit: "条",
+      help: "extractive 快速截断或未提供模型上限时的消息条数阈值（2–500，默认 40）。"},
+    {field: "kv_history_compaction_max_chars", label: "快速截断兜底最大字符数", kind: "int", min: 500, max: 500000, unit: "字",
+      help: "extractive 快速截断或未提供模型上限时的字符数阈值（500–500000，默认 24000）。"},
+    {field: "kv_history_compaction_step_ratio", label: "快速截断每步保留比例", kind: "float", min: 0.05, max: 0.8, step: "any",
+      help: "每次压缩保留的最近原文占比（0.05–0.80，默认 0.20）。"},
+  ];
+
+  function kvFieldMarkup(spec, value) {
+    const raw = value[spec.field];
+    const attrs = `name="${spec.field}" data-wb-field="${spec.field}" data-search-key="runtime.${spec.field}" aria-label="${esc(spec.label)}"`;
+    let control = "";
+    if (spec.kind === "bool") {
+      const checked = raw === true;
+      control = `<span class="host-options-switch"><input type="checkbox" role="switch" ${attrs} ${checked ? "checked" : ""}><span>${checked ? "已开启" : "已关闭"}</span></span>`;
+    } else if (spec.kind === "enum") {
+      control = `<select class="host-options-select" ${attrs}>${spec.choices.map(([val, text]) => `<option value="${esc(val)}" ${String(raw) === val ? "selected" : ""}>${esc(text)}</option>`).join("")}</select>`;
+    } else if (spec.kind === "str") {
+      control = `<input class="host-options-text" type="text" ${attrs} maxlength="256" placeholder="${esc(spec.placeholder || "")}" value="${esc(raw ?? "")}">`;
+    } else {
+      const step = spec.step ?? "1";
+      const input = `<input class="host-options-number" type="number" ${attrs} min="${spec.min}" max="${spec.max}" step="${step}" inputmode="${spec.kind === "int" ? "numeric" : "decimal"}" value="${esc(raw ?? 0)}">`;
+      control = spec.unit ? `<span class="host-options-unit-input">${input}<span class="host-options-unit">${esc(spec.unit)}</span></span>` : input;
+    }
+    return `<label class="host-options-row"><span class="host-options-copy"><strong>${esc(spec.label)}</strong><small>${esc(spec.help)}</small></span>${control}</label>`;
+  }
+
+  function renderKvCompaction() {
+    const value = state.kvCompaction;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取热缓存异步对话压缩设置…</p>';
+    if (!value) return `<div class="host-options-empty" role="status"><p>${esc(state.error || "热缓存异步对话压缩设置暂时不可用。")}</p>
+      <button type="button" class="button small" data-host-reload>重新读取</button></div>`;
+    return `<section id="kvCompactionSection" class="host-options-panel" aria-label="热缓存异步对话压缩">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">缓存治理 / 长对话保鲜</span>
+          <h3>热缓存异步对话压缩</h3>
+          <p>按当前对话模型真实上下文上限自动触发（默认 75%），在后台利用热缓存异步提炼滚动摘要，不阻塞当轮回复、不破坏前缀缓存、不改动持久化历史。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="kv_history_compaction" novalidate>
+        ${KV_COMPACTION_PRIMARY_FIELDS.map(spec => kvFieldMarkup(spec, value)).join("")}
+        <details class="host-options-advanced" data-collapsible-id="kv-compaction-manual-caps">
+          <summary>高级手动上限与旧版兼容参数（默认 0 自动跟随模型窗口）</summary>
+          <div class="host-options-advanced-body">
+            ${KV_COMPACTION_ADVANCED_FIELDS.map(spec => kvFieldMarkup(spec, value)).join("")}
+          </div>
+        </details>
+        <footer class="host-options-footer">${messageMarkup("kv_history_compaction")}
+          <button type="submit" class="button small primary" ${state.saving === "kv_history_compaction" ? "disabled" : ""}>
+            ${state.saving === "kv_history_compaction" ? "正在保存…" : "保存热缓存压缩设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
   function fieldValues(form, initial = false) {
     const values = new Map();
     for (const field of form.elements || []) {
@@ -567,7 +732,8 @@ window.CompanionHostOptionsPage = (() => {
       if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
       if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction() + renderQqEmojiReact();
       if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
-      if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget();
+      if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget() + renderGroupBanterFastPath();
+      if (root.id === "kvCompactionWorkspace") root.innerHTML = renderKvCompaction();
       for (const [group, fields] of drafts) {
         const form = root.querySelector(`form[data-host-form="${group}"]`);
         if (!form) continue;
@@ -592,6 +758,8 @@ window.CompanionHostOptionsPage = (() => {
     state.forwardBounds = value.forward_bounds || {};
     state.groupToolBudget = value.group_tool_budget || null;
     state.groupToolBudgetBounds = value.group_tool_budget_bounds || {max_steps: 256};
+    state.groupBanterFastPath = value.group_banter_fast_path || null;
+    state.kvCompaction = value.kv_history_compaction || null;
     state.editTokens = value.edit_tokens || {};
     state.applyModes = value.apply_modes || {};
     onStatus?.(state);
@@ -779,6 +947,48 @@ window.CompanionHostOptionsPage = (() => {
             changes[field] = choices ? input.value : input.checked;
           }
         }
+      } else if (group === "group_banter_fast_path") {
+        const mode = String(formElement(form, "group_banter_fast_path_thinking_mode")?.value || "inherit").trim();
+        if (!BANTER_THINKING_OPTIONS.some(([val]) => val === mode))
+          throw new Error("请选择有效的纯聊通道思考档位。");
+        const rawTurns = String(formElement(form, "group_banter_fast_path_max_turns")?.value ?? "").trim();
+        const turns = rawTurns === "" ? NaN : Number(rawTurns);
+        if (!Number.isInteger(turns) || turns < 12 || turns > 60)
+          throw new Error("纯聊通道保留轮数请输入 12 到 60 之间的整数。");
+        const providerId = String(formElement(form, "group_banter_fast_path_provider_id")?.value || "").trim();
+        if (providerId.length > 256)
+          throw new Error("独立快模型 Provider ID 长度不能超过 256 个字符。");
+        changes = {
+          group_banter_fast_path_enabled: !!formElement(form, "group_banter_fast_path_enabled")?.checked,
+          group_banter_fast_path_thinking_mode: mode,
+          group_banter_fast_path_max_turns: turns,
+          group_banter_fast_path_provider_id: providerId,
+        };
+      } else if (group === "kv_history_compaction") {
+        changes = {};
+        for (const spec of [...KV_COMPACTION_PRIMARY_FIELDS, ...KV_COMPACTION_ADVANCED_FIELDS]) {
+          const el = formElement(form, spec.field);
+          if (!el) continue;
+          if (spec.kind === "bool") {
+            changes[spec.field] = !!el.checked;
+          } else if (spec.kind === "enum") {
+            const v = String(el.value || "").trim();
+            if (!spec.choices.some(([opt]) => opt === v)) throw new Error(`请选择有效的${spec.label}。`);
+            changes[spec.field] = v;
+          } else if (spec.kind === "str") {
+            const v = String(el.value || "").trim();
+            if (v.length > 256) throw new Error(`${spec.label}长度不能超过 256 个字符。`);
+            changes[spec.field] = v;
+          } else {
+            const rawVal = String(el.value ?? "").trim();
+            const num = rawVal === "" ? NaN : Number(rawVal);
+            if (!Number.isFinite(num) || num < spec.min || num > spec.max || (spec.kind === "int" && !Number.isInteger(num))) {
+              el.focus?.();
+              throw new Error(`${spec.label}请输入 ${spec.min} 到 ${spec.max} 之间的${spec.kind === "int" ? "整数" : "有效数值"}。`);
+            }
+            changes[spec.field] = num;
+          }
+        }
       } else {
         changes = {};
         const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
@@ -829,7 +1039,9 @@ window.CompanionHostOptionsPage = (() => {
         : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
           : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。"
             : group === "qq_emoji_react" ? "已保存，QQ 主动贴表情设置已立即生效。"
-              : group === "group_tool_budget" ? "已保存，群聊设置从下一条群消息生效，工具结果折叠从下一轮生效。" : "已保存";
+              : group === "group_tool_budget" ? "已保存，群聊设置从下一条群消息生效，工具结果折叠从下一轮生效。"
+                : group === "group_banter_fast_path" ? "已保存，群聊轻快纯聊通道将于下一条群消息生效。"
+                  : group === "kv_history_compaction" ? "已保存，热缓存异步对话压缩设置将于下一轮对话生效。" : "已保存";
       saved = true;
     } catch (error) {
       const code = error.code || error.message;
@@ -853,7 +1065,9 @@ window.CompanionHostOptionsPage = (() => {
         : group === "poke" ? "保存戳一戳设置"
           : group === "qq_pre_reply_reaction" ? "保存贴回应设置"
             : group === "qq_emoji_react" ? "保存主动贴表情设置"
-              : group === "group_tool_budget" ? "保存工具设置" : "保存合并转发设置";}
+              : group === "group_tool_budget" ? "保存工具设置"
+                : group === "group_banter_fast_path" ? "保存纯聊通道设置"
+                  : group === "kv_history_compaction" ? "保存热缓存压缩设置" : "保存合并转发设置";}
     }
   }
 
@@ -902,12 +1116,12 @@ window.CompanionHostOptionsPage = (() => {
     onStatus = null;
   }
 
-  function mount({voiceRoot = null, pokeRoot = null, forwardRoot = null, groupToolBudgetRoot = null, onStatus: statusCallback = null} = {}) {
+  function mount({voiceRoot = null, pokeRoot = null, forwardRoot = null, groupToolBudgetRoot = null, kvCompactionRoot = null, onStatus: statusCallback = null} = {}) {
     unmount();
     onStatus = typeof statusCallback === "function" ? statusCallback : null;
-    state.roots = [voiceRoot, pokeRoot, forwardRoot, groupToolBudgetRoot].filter(Boolean);
+    state.roots = [voiceRoot, pokeRoot, forwardRoot, groupToolBudgetRoot, kvCompactionRoot].filter(Boolean);
     state.voice = state.poke = state.qqPreReplyReaction = state.qqEmojiReact = null;
-    state.forwardIntake = state.groupToolBudget = null;
+    state.forwardIntake = state.groupToolBudget = state.groupBanterFastPath = state.kvCompaction = null;
     state.notices = {};state.editTokens = {};
     for (const root of state.roots) {
       root.dataset.hostOptionsRoot = "";
@@ -964,9 +1178,49 @@ window.CompanionHostOptionsPage = (() => {
       groupToolBudget.push({group: "group_tool_budget", groupTitle: "工具设置", field, label, help,
         aliases: [`runtime.${field}`, ...((choices || []).flat())], section: "tempo", sectionTitle: "工具设置"});
     }
+    const groupBanterFastPath = [
+      ["group_banter_fast_path_enabled", "启用群聊轻快纯聊通道", "群聊低延迟纯聊",
+        ["群聊轻快纯聊通道", "轻快纯聊", "纯聊通道", "群聊纯聊加速", "零工具闲聊通道", "runtime.group_banter_fast_path_enabled"]],
+      ["group_banter_fast_path_thinking_mode", "纯聊通道思考强度档位", "群聊低延迟纯聊",
+        ["群聊轻快纯聊思考档位", "纯聊思考档位", "纯聊低思考", "low", "minimal", "runtime.group_banter_fast_path_thinking_mode"]],
+      ["group_banter_fast_path_max_turns", "纯聊通道保留历史轮数", "群聊低延迟纯聊",
+        ["群聊轻快纯聊保留轮数", "纯聊保留轮数", "纯聊历史窗口", "runtime.group_banter_fast_path_max_turns"]],
+      ["group_banter_fast_path_provider_id", "纯聊通道独立快模型 Provider ID", "群聊低延迟纯聊",
+        ["群聊轻快纯聊独立模型", "纯聊独立快模型", "轻快纯聊模型", "runtime.group_banter_fast_path_provider_id"]],
+    ].map(([field, label, sectionTitle, aliases]) => ({group: "group_banter_fast_path", groupTitle: "群聊轻快纯聊通道",
+      field, label, help: "Laya 判定轻松闲聊时走 0 工具纯聊契约，100% 保留人设并支持低思考档或独立快模型分流。",
+      section: "tempo", sectionTitle, sectionCount: 1, paths: [`runtime.${field}`], aliases}));
+    const kvCompactionAliases = {
+      kv_history_compaction_group_enabled: ["群聊热缓存异步对话压缩", "群聊热缓存压缩", "群聊对话压缩", "群聊长对话压缩"],
+      kv_history_compaction_private_enabled: ["私聊热缓存异步对话压缩", "私聊热缓存压缩", "私聊对话压缩", "私聊长对话压缩"],
+      kv_history_compaction_mode: ["对话压缩摘要方式", "热缓存语义摘要", "快速截断压缩", "warm_llm", "extractive"],
+      kv_history_compaction_trigger_ratio: ["按模型上限自动触发比例", "热缓存压缩触发比例", "对话压缩触发比例", "75%"],
+      kv_history_compaction_provider_id: ["对话压缩摘要独立模型", "热缓存压缩模型", "压缩独立模型ID"],
+      kv_history_compaction_timeout_seconds: ["后台异步压缩超时上限", "热缓存压缩超时"],
+      kv_history_compaction_private_max_messages: ["私聊对话压缩手动消息上限", "私聊手动消息上限"],
+      kv_history_compaction_private_max_chars: ["私聊对话压缩手动字符上限", "私聊手动字符上限"],
+      kv_history_compaction_group_max_messages: ["群聊对话压缩手动消息上限", "群聊手动消息上限"],
+      kv_history_compaction_group_max_chars: ["群聊对话压缩手动字符上限", "群聊手动字符上限"],
+      kv_history_compaction_enabled: ["历史阶梯压缩", "热缓存异步对话压缩总开关", "KV缓存安全压缩"],
+      kv_history_compaction_max_messages: ["历史压缩消息上限", "阶梯压缩消息数"],
+      kv_history_compaction_max_chars: ["历史压缩字符上限", "阶梯压缩字符数"],
+      kv_history_compaction_step_ratio: ["历史压缩保留比例", "阶梯压缩保留比例"],
+    };
+    const kvCompaction = [...KV_COMPACTION_PRIMARY_FIELDS, ...KV_COMPACTION_ADVANCED_FIELDS].map(spec => ({
+      group: "kv_history_compaction",
+      groupTitle: "热缓存异步对话压缩",
+      field: spec.field,
+      label: spec.label,
+      help: spec.help,
+      section: "cache",
+      sectionTitle: "缓存治理",
+      sectionCount: 1,
+      paths: [`runtime.${spec.field}`],
+      aliases: [...(kvCompactionAliases[spec.field] || []), spec.field, `runtime.${spec.field}`],
+    }));
     const bridge = voice.find(item => item.field === "drift_bridge_mode");
     if (bridge) bridge.paths = ["conversation.presentation.voice_drift_bridge_mode"];
-    return [...voice, ...poke, ...forward, ...groupToolBudget];
+    return [...voice, ...poke, ...forward, ...groupToolBudget, ...groupBanterFastPath, ...kvCompaction];
   }
 
   return {mount, unmount, searchEntries, get state() {return state;}};

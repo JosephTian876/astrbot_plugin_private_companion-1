@@ -1150,6 +1150,12 @@
     if (section === "runtime" && field.startsWith("forward_")) {
       return { group: "forward_intake", field: field.slice("forward_".length) };
     }
+    if (section === "runtime" && field.startsWith("group_banter_fast_path_")) {
+      return { group: "group_banter_fast_path", field };
+    }
+    if (section === "runtime" && field.startsWith("kv_history_compaction_")) {
+      return { group: "kv_history_compaction", field };
+    }
     return null;
   }
 
@@ -1397,8 +1403,14 @@
       }
       if (field.startsWith("post_reply_sticker_")) {
         return {
-          next: "manage", tab: "decision", decisionView: "laya", root: "#layaControlCenter", targetField: field,
-          selector: `[data-search-key="runtime.${field}"], [data-laya-hub-row="runtime.${field}"]`,
+          next: "manage", tab: "decision", subtab: "laya", decisionView: "laya", root: "#layaControlCenter", targetField: `runtime.${field}`,
+          selector: `[data-search-key="runtime.${field}"], [data-laya-adv-field="runtime.${field}"], [data-laya-hub-row="runtime.post_reply_sticker_enabled"], #layaControlCenter`,
+        };
+      }
+      if (field.startsWith("group_banter_fast_path_")) {
+        return {
+          next: "manage", tab: "decision", decisionView: "tempo", root: "#groupToolBudgetWorkspace",
+          targetField: field, selector: `#groupToolBudgetWorkspace [data-wb-field="${field}"], #groupBanterFastPathSection`,
         };
       }
       if (field.startsWith("tool_result_compaction_") || field === "group_tool_discovery_enabled") {
@@ -1409,9 +1421,9 @@
       }
       if (field.startsWith("kv_history_compaction_")) {
         return {
-          next: "manage", tab: "maintenance", subtab: "cache", root: "#maintenanceWorkspace",
-          selector: "#maintenanceWorkspace",
-          hostConfigHint: "历史阶梯压缩可在 AstrBot 插件配置的运行设置内调整。",
+          next: "manage", tab: "maintenance", subtab: "cache", root: "#kvCompactionWorkspace",
+          targetField: field,
+          selector: `[data-search-key="runtime.${field}"], #kvCompactionWorkspace [data-wb-field="${field}"], #kvCompactionWorkspace`,
         };
       }
       return {
