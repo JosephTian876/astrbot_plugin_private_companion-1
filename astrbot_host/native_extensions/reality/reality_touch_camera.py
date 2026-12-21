@@ -94,6 +94,8 @@ class RealityTouchCameraMixin:
         return consent if isinstance(consent, dict) else {}
 
     def _reality_touch_camera_consented(self, user: dict[str, Any]) -> bool:
+        # Eligibility is checked separately. Otherwise an administrator's
+        # explicit revocation would still leave a valid camera grant.
         consent = self._reality_touch_camera_consent(user)
         if consent.get("confirmed") is False:
             return False

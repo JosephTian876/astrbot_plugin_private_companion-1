@@ -261,7 +261,7 @@ def read_background_research_config(
 ) -> BackgroundResearchConfig:
     """Resolve effective ``BackgroundResearchConfig`` from prepared/config/application.
 
-    Strict child-over-parent timeout hierarchy rule:
+    Strict #198 timeout hierarchy rule:
     - ``async_subagent_timeout_seconds`` (default 180s, 15..600s) is the true
       background research work budget (completely separate from the <4s
       main-session non-blocking handoff).

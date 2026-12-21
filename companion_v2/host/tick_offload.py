@@ -50,7 +50,7 @@ from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error, 
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.memory.checkpoints import MemoryCheckpointRecovery
 from companion_v2.memory.reflection_jobs import MemoryReflectionJobs
-from companion_v2.memory.scheduling import MemorySchedule, next_due as memory_next_due
+from companion_v2.memory.scheduling import MemorySchedule
 from companion_v2.model_gateway.failures import is_permanent_model_config_error
 from companion_v2.references.daily_outfit import DailyOutfitPhotos
 from companion_v2.role_work.growth.progress import (
@@ -580,16 +580,9 @@ def stage_memory_schedule(ms: MemorySchedule) -> StagedOffload | None:
                 key = row["schedule_id"]
                 if key in active_schedule_keys:
                     continue
-                settings = json.loads(row["settings_json"])
-                with ms.runtime.transaction() as connection:
-                    changed = connection.execute(
-                        "UPDATE memory_schedules SET next_at = ? "
-                        "WHERE schedule_id = ? AND next_at = ? AND enabled = 1",
-                        (stamp(memory_next_due(now, settings["zone"], settings["local_time"])), key, row["next_at"]),
-                    )
-                    if not changed.rowcount:
-                        continue
-                daily_launch.append((key, dict(row), now))
+                worker_row = ms._admit(row, now)
+                if worker_row is not None:
+                    daily_launch.append((key, worker_row, now))
         return False, cont_launch, daily_launch if not ran_recovery else daily_launch
 
     def apply_ms(scanned):
@@ -614,7 +607,7 @@ def stage_memory_schedule(ms: MemorySchedule) -> StagedOffload | None:
         for key, row_dict, now in daily_launch:
             if key in ms.workers:
                 continue
-            worker = asyncio.create_task(ms._run(row_dict, now), name="companion:memory-daily:" + key)
+            worker = asyncio.create_task(ms._run_admitted(row_dict, now), name="companion:memory-daily:" + key)
             ms.workers[key] = worker
             worker.add_done_callback(lambda done: ms.notify())
 
@@ -705,16 +698,9 @@ async def advance_memory_schedule_async(ms: MemorySchedule) -> None:
                 key = row["schedule_id"]
                 if key in active_schedule_keys:
                     continue
-                settings = json.loads(row["settings_json"])
-                with ms.runtime.transaction() as connection:
-                    changed = connection.execute(
-                        "UPDATE memory_schedules SET next_at = ? "
-                        "WHERE schedule_id = ? AND next_at = ? AND enabled = 1",
-                        (stamp(memory_next_due(now, settings["zone"], settings["local_time"])), key, row["next_at"]),
-                    )
-                    if not changed.rowcount:
-                        continue
-                daily_launch.append((key, dict(row), now))
+                worker_row = ms._admit(row, now)
+                if worker_row is not None:
+                    daily_launch.append((key, worker_row, now))
         return cont_launch, daily_launch
 
     cont_launch, daily_launch = await asyncio.to_thread(scan_schedules)
@@ -736,7 +722,7 @@ async def advance_memory_schedule_async(ms: MemorySchedule) -> None:
     for key, row_dict, now in daily_launch:
         if key in ms.workers:
             continue
-        worker = asyncio.create_task(ms._run(row_dict, now), name="companion:memory-daily:" + key)
+        worker = asyncio.create_task(ms._run_admitted(row_dict, now), name="companion:memory-daily:" + key)
         ms.workers[key] = worker
         worker.add_done_callback(lambda done: ms.notify())
 
@@ -1324,22 +1310,7 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                     else None
                 )
                 if idle_reason is not None:
-                    skipped = {"state": "skipped", "reason": idle_reason, "checked_at": stamp(now)}
-                    next_due = sm._next_periodic_due(context, settings["maintenance_minutes"], now)
-                    with sm.runtime.transaction() as connection:
-                        connection.execute(
-                            """UPDATE role_state_schedules
-                            SET next_at = ?, result_json = ?
-                            WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
-                            (
-                                stamp(next_due),
-                                encode(skipped),
-                                row["context_key"],
-                                row["next_at"],
-                                row["revision"],
-                            ),
-                        )
-                    sm.results[context.key] = skipped
+                    sm._settle_idle(context, row, settings, idle_reason, now)
                     continue
                 stage = "budget"
                 deferred = sm.gateway.ledger.background_deferral(context, STATE_KIND, at=now)

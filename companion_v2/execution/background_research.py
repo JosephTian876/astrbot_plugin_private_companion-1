@@ -62,7 +62,7 @@ from .service import TaskSupervisor, outcome
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Canonical configuration contract (runtime background research settings & global search)
+# Canonical configuration contract (Wave 4 Smart Upgrade L2 & Global Search)
 # ---------------------------------------------------------------------------
 
 CONFIG_GROUP = "conversation.runtime"
@@ -1670,23 +1670,14 @@ class BackgroundResearchCoordinator:
         if lifecycle is not None:
             child.bind_worker_lifecycle(lifecycle)
         require(child.attach(expected_generation=generation))
-        try:
-            runner = ExactTaskRunner(
-                child,
-                frozenset({BACKGROUND_RESEARCH_TASK_KIND}),
-                self._handle_supervised_run,
-                check_interval=0.05,
-                stop_grace=0.2,
-                offload_supervisor=False,
-            )
-        except TypeError:
-            runner = ExactTaskRunner(
-                child,
-                frozenset({BACKGROUND_RESEARCH_TASK_KIND}),
-                self._handle_supervised_run,
-                check_interval=0.05,
-                stop_grace=0.2,
-            )
+        runner = ExactTaskRunner(
+            child,
+            frozenset({BACKGROUND_RESEARCH_TASK_KIND}),
+            self._handle_supervised_run,
+            check_interval=0.05,
+            stop_grace=0.2,
+            offload_supervisor=False,
+        )
         self._child_supervisor = child
         self._exact_runner = runner
         if old_runner is not None and old_runner is not runner:
@@ -1936,7 +1927,7 @@ class BackgroundResearchCoordinator:
 
             if runner is not None and self._child_supervisor is not None and job.task_context is not None:
                 now = self._child_supervisor.now()
-                # Child-over-parent rule: deadline reflects explicit child timeout (never clipped by a shorter parent timeout).
+                # Strict #198 rule: deadline reflects explicit child timeout (never clipped by a shorter parent timeout).
                 deadline = now + timedelta(seconds=child_timeout)
                 spec = TaskSpec(
                     task_id=job.task_id,

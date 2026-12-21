@@ -233,8 +233,10 @@ def has_legacy_protocol_defaults(endpoint) -> bool:
 def _default_operation_routes(value):
     selected = value.get("backend", "auto")
     endpoints = value.get("endpoints", [])
-    if not isinstance(selected, str) or selected not in BACKENDS:
+    if not isinstance(selected, str) or not selected:
         selected = "auto"
+    elif selected not in BACKENDS:
+        return {operation: [] for operation in IMAGE_OPERATIONS}
     if not isinstance(endpoints, list):
         endpoints = []
     online = ["online:" + item["id"] for item in endpoints
@@ -337,6 +339,28 @@ def settings(plugin):
                 endpoint.setdefault("max_reference_images", MAX_REFERENCE_IMAGES)
                 endpoint.setdefault("size_label", f"{endpoint.get('width', 1024)}x{endpoint.get('height', 1024)}")
         result["operation_routes"] = _stored_operation_routes(result)
+        raw_backend = saved.get("backend") if isinstance(saved.get("backend"), str) else ""
+        unsupported_backend = raw_backend if (raw_backend and raw_backend not in BACKENDS) else ""
+        unsupported_routes = []
+        raw_routes = saved.get("operation_routes")
+        if isinstance(raw_routes, dict):
+            endpoint_ids = {
+                item["id"] for item in (saved.get("endpoints") or ())
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+            for op in IMAGE_OPERATIONS:
+                op_list = raw_routes.get(op)
+                if isinstance(op_list, list):
+                    for route in op_list:
+                        if (isinstance(route, str) and route
+                                and route not in LOCAL_ROUTES
+                                and not (route.startswith("online:") and route[7:] in endpoint_ids)
+                                and route not in unsupported_routes):
+                            unsupported_routes.append(route)
+        if (unsupported_backend or unsupported_routes) and not any(result["operation_routes"].values()):
+            current_legacy = str(result.get("legacy_backend") or "").strip()
+            if not current_legacy or current_legacy == "auto":
+                result["legacy_backend"] = unsupported_backend or unsupported_routes[0]
         return result
     connection = copy.deepcopy(native.get("connection", {}))
     result = {"enabled": native.get("enabled") is True,

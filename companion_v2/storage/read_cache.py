@@ -110,6 +110,50 @@ class RevisionReadCache:
         """Sample the lock-free effective data version before a reader opens its snapshot."""
         return self._effective_data_version()
 
+    @staticmethod
+    def _table_sum(
+        epochs: dict[str, int],
+        mut_epochs: dict[str, int] | None,
+        tables: frozenset[str],
+    ) -> int:
+        total = 0
+        for table in tables:
+            if table.endswith(_MUTATE_SUFFIX):
+                base = table[:-len(_MUTATE_SUFFIX)]
+                total += (
+                    mut_epochs.get(base, 0)
+                    if mut_epochs is not None
+                    else epochs.get(base, 0)
+                )
+            else:
+                total += epochs.get(table, 0)
+        return total
+
+    def _snapshot_matches(
+        self,
+        snapshot: dict[str, object] | None,
+        state,
+        effective_dv: tuple[int, int],
+        tables: frozenset[str],
+        table_sum: int,
+        schema_epoch: int,
+        rollback_epoch: int,
+    ) -> bool:
+        if snapshot is None:
+            return True
+        if snapshot["snapshot_data_version"] != effective_dv:
+            return False
+        if snapshot["snapshot_epoch"] == state.write_epoch:
+            return True
+        snap_state = snapshot.get("published_state")
+        if snap_state is None:
+            return False
+        return (
+            snap_state.schema_mutation_epoch == schema_epoch
+            and snap_state.rollback_epoch == rollback_epoch
+            and self._table_sum(snap_state.table_write_epochs, snap_state.table_mutation_epochs, tables) == table_sum
+        )
+
     def epoch_token(self, tables: frozenset[str]) -> tuple[int, ...] | None:
         """Return an O(1) lock-free consistency token for *tables*, or ``None`` if uncacheable now.
 
@@ -134,27 +178,16 @@ class RevisionReadCache:
             return None
         probe_delta = 0 if probe_dv == state.expected_probe_dv else probe_dv
         effective_dv = (state.external_version, probe_delta)
-        snapshot = runtime.current_read_snapshot()
-        if snapshot is not None and (
-            snapshot["snapshot_epoch"] != state.write_epoch
-            or snapshot["snapshot_data_version"] != effective_dv
-        ):
-            return None
         epochs = runtime._table_write_epochs
         mut_epochs = getattr(runtime, "_table_mutation_epochs", None)
-        table_sum = 0
-        for table in tables:
-            if table.endswith(_MUTATE_SUFFIX):
-                base = table[:-len(_MUTATE_SUFFIX)]
-                table_sum += (
-                    mut_epochs.get(base, 0)
-                    if mut_epochs is not None
-                    else epochs.get(base, 0)
-                )
-            else:
-                table_sum += epochs.get(table, 0)
+        table_sum = self._table_sum(epochs, mut_epochs, tables)
         schema_epoch = runtime._schema_mutation_epoch
         rollback_epoch = runtime._transaction_rollback_epoch
+        snapshot = runtime.current_read_snapshot()
+        if not self._snapshot_matches(
+            snapshot, state, effective_dv, tables, table_sum, schema_epoch, rollback_epoch
+        ):
+            return None
         if (
             getattr(runtime, "_epoch_seq", 0) != seq1
             or runtime._write_depth > 0
@@ -182,6 +215,79 @@ class RevisionReadCache:
                 return True, cached[1], token
             self._misses += 1
         return False, None, token
+
+    def peek_for_writer(self, key: object, tables: frozenset[str]):
+        """Read-only cache lookup when a write transaction is active on this or another thread.
+
+        - If the current thread owns the write transaction: verifies that none of
+          *tables* (nor schema/rollback/external version) were modified since the
+          last committed ``_published_epoch_state``.
+        - If another thread owns an uncommitted write transaction: in SQLite WAL
+          mode readers still observe the last committed ``_published_epoch_state``
+          whenever ``PRAGMA data_version`` matches ``state.expected_probe_dv``.
+
+        Never returns a store token so uncommitted writes can never enter the cache.
+        """
+        runtime = self._runtime
+        if runtime._connection is None:
+            return False, None
+        state = getattr(runtime, "_published_epoch_state", None)
+        probe_fn = getattr(runtime, "_probe_data_version", None)
+        if state is None or not callable(probe_fn):
+            return False, None
+        probe_dv = probe_fn()
+        if probe_dv is None:
+            return False, None
+        is_writer = runtime._write_owner_thread_id == get_ident()
+        if is_writer:
+            if runtime._write_depth <= 0 or not getattr(runtime._connection, "_tracking_enabled", False):
+                return False, None
+            probe_delta = 0 if probe_dv == state.expected_probe_dv else probe_dv
+            table_sum = self._table_sum(
+                runtime._table_write_epochs,
+                getattr(runtime, "_table_mutation_epochs", None),
+                tables,
+            )
+            token = (
+                state.external_version,
+                probe_delta,
+                table_sum,
+                runtime._schema_mutation_epoch,
+                runtime._transaction_rollback_epoch,
+            )
+        else:
+            # Another thread is mid-transaction. Only allow a read-only peek while
+            # PRAGMA data_version proves no commit has occurred since ``state``.
+            if probe_dv != state.expected_probe_dv:
+                return False, None
+            effective_dv = (state.external_version, 0)
+            table_sum = self._table_sum(state.table_write_epochs, state.table_mutation_epochs, tables)
+            snapshot = runtime.current_read_snapshot()
+            if snapshot is not None:
+                snap_state = snapshot.get("published_state")
+                if (
+                    snap_state is None
+                    or snap_state.external_version != state.external_version
+                    or snap_state.schema_mutation_epoch != state.schema_mutation_epoch
+                    or snap_state.rollback_epoch != state.rollback_epoch
+                    or self._table_sum(snap_state.table_write_epochs, snap_state.table_mutation_epochs, tables) != table_sum
+                ):
+                    return False, None
+            token = (
+                effective_dv[0],
+                effective_dv[1],
+                table_sum,
+                state.schema_mutation_epoch,
+                state.rollback_epoch,
+            )
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None and cached[0] == token:
+                self._entries.move_to_end(key)
+                self._hits += 1
+                return True, cached[1]
+            self._misses += 1
+        return False, None
 
     def store(self, key: object, tables: frozenset[str], token: tuple[int, ...] | None, value: object) -> None:
         """Store *value* only when the table epoch remained unchanged during loading."""

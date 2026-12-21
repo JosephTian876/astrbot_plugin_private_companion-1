@@ -30,10 +30,11 @@ class PrivateDomainAccess:
             raise TaskError("private_domain_audience", "select one current private participant")
         # A manager remains bound to this participant, but reply revocation must
         # not hide the role's state or calendar from the core administrator.
-        if operator is not None:
+        if operator is not None and action in ("role.state.read", "calendar.read"):
             require(self.tasks.check_context_binding(context, observed_at=at))
         else:
-            require(self.tasks.check_context_access(context, action=action, observed_at=at))
+            participant_action = "conversation.reply" if operator is not None else action
+            require(self.tasks.check_context_access(context, action=participant_action, observed_at=at))
         if operator is None:
             require(self.tasks.identity.authorize(context.actor, scope=context.scope, capability=action, observed_at=at))
         if operator is not None:

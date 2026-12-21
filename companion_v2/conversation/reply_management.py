@@ -16,7 +16,8 @@ from companion_v2.model_gateway.response_diagnostics import checked_response_dia
 
 from .media.models import MAX_INPUT_IMAGES
 from .media.understanding import SCOPE_PERMISSION_FIELDS
-from .reply_settings import (DIAGNOSTIC_DEFAULTS, GROUP, OWNER, ROLE_SHARED_FIELDS,
+from .group_debounce_settings import PRESET_CONFIGS as GROUP_DEBOUNCE_PRESETS
+from .reply_settings import (DIAGNOSTIC_DEFAULTS, GROUP, OWNER, ROLE_SHARED_FIELDS, ReplyConfigurationOwner,
     GROUP_WAKEUP_GROUP_FIELDS, group_wakeup_settings, target_for, validate, voice_policy)
 from .outbound_plan import component_order
 from .segmentation import minimum_part_gap_seconds, part_gap_seconds
@@ -151,7 +152,9 @@ class ReplyManagement:
             recent.extend(native_recent(self.app.runtime, self.scope, self.target.role, limit=recent_limit))
             recent.sort(key=lambda item: (item["created_at"], item["batch_id"]), reverse=True)
             recent = recent[:recent_limit]
-            fields = contract_of(self.app.configuration.registry, GROUP)
+            # The registry contract is cached. Layer hints belong to this
+            # request only, even when two editors open at the same time.
+            fields = {name: dict(spec) for name, spec in contract_of(self.app.configuration.registry, GROUP).items()}
             for name in fields:
                 if name in ROLE_SHARED_FIELDS:
                     fields[name]["editable_layers"] = ["role", "window"]
@@ -172,7 +175,17 @@ class ReplyManagement:
                        if eff.source is not None and eff.source.layer is ConfigLayer.WINDOW)
                 if self.target.layer is ConfigLayer.WINDOW else []
             )
+            shared_fields = []
+            if self.target.layer is ConfigLayer.WINDOW and self.scope.kind is ScopeKind.PRIVATE:
+                from companion_v2.relationships.account_link_settings import group_for_target
+                linked = group_for_target(self.app.runtime, self.target)
+                if linked:
+                    shared_fields = [key.removeprefix(GROUP + ".") for key in linked["sharing"].get("reply", [])]
             return {"settings": settings, "edit_token": snapshot.edit_token, "revision": snapshot.revision,
+                "shared_private_fields": shared_fields,
+                "group_debounce_presets": GROUP_DEBOUNCE_PRESETS,
+                "debounce_overrides": ReplyConfigurationOwner(self.app.runtime).debounce_overrides(
+                    self.target, self.app.configuration.registry.group(GROUP)),
                 "configuration_token": snapshot.resolution_token, "apply_mode": "next_sealed_reply",
                 "host_state": self.app.state, "recent": recent, "recent_limit": recent_limit, "marker": LLM_SEGMENT_MARKER,
                 "default_prompt": DEFAULT_PROMPT,
@@ -331,7 +344,9 @@ class ReplyManagement:
                 expected_edit_token=token, changes={GROUP + "." + name: value for name, value in changes.items()},
                 reset_to_inherit=tuple(GROUP + "." + name for name in resets),
                 observed_at=self.app.now()))
-            return {"replayed": receipt.replayed, "operation_id": op_id, "status": require(self.status(operator))}
+            return {"replayed": receipt.replayed, "operation_id": op_id,
+                    "changed_fields": [field_id.removeprefix(GROUP + ".") for field_id in receipt.changed_fields],
+                    "status": require(self.status(operator))}
 
     @outcome
     def reset_window_overrides(self, operator, data):

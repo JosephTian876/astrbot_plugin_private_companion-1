@@ -1696,6 +1696,12 @@ class OutputRoutingBackend:
             if not fallback_characters and isinstance(arguments, dict) and "characters" in arguments:
                 fallback_characters = normalize_characters(arguments["characters"])
         for backend in self._routes(invocation.operation, selected_route=selected_route):
+            requested_model = invocation.envelope.get("extension_model")
+            if requested_model:
+                configured = (backend.status().get("default_model") if isinstance(backend, NAIImageBackend)
+                              else getattr(backend, "config", {}).get("model"))
+                if configured != requested_model:
+                    continue
             routed = True
             operations = backend.operations
             if invocation.operation not in operations:
@@ -1733,6 +1739,9 @@ class OutputRoutingBackend:
                 # Every ``Rejected`` is definitive: the provider's own answer or a
                 # local check proves this attempt was not billed.
                 diagnostic = dict(failure.diagnostics[0])
+                if (invocation.envelope.get("extension_request") and dispatched
+                        and not (diagnostic.get("submitted") is False and diagnostic.get("may_be_billed") is False)):
+                    raise NativeImageError(failure.code, diagnostics=failure.diagnostics) from None
                 if effective_invocation is not invocation:
                     diagnostic["detail"] = _redact(
                         diagnostic.get("detail", ""), tuple(item["prompt"] for item in fallback_characters),

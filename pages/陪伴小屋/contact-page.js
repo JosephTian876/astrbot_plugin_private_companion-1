@@ -617,6 +617,7 @@ window.CompanionContactPage = (() => {
         throw problem("invalid_response");
       data.configToken = section.edit_token;
       data.settings = {...section.settings};
+      data.fieldSpecs = section.fields || {};
       data.configurationLoaded = true;
       data.configScope = typeof section.scope === "string" ? section.scope : "";
       data.ready = true; data.scanning = true;
@@ -776,6 +777,26 @@ window.CompanionContactPage = (() => {
   async function save() {
     if (!data.configPath || data.busy || (!data.pendingWrite && !data.touched.size)) return;
     if (!settingsAvailable()) { notice("还没有读到当前设置，不能保存。", true); render(); return; }
+    if (data.touched.has("important_dates") && !data.pendingWrite) {
+      const dates = importantDates();
+      const seen = new Set();
+      const invalid = dates?.findIndex(item => {
+        const leap = item.leap_month === true;
+        const calendar = item.calendar || "gregorian";
+        const id = JSON.stringify([calendar, item.month, item.day, leap, item.label.trim()]);
+        const last = calendar === "lunar" ? 30 : new Date(2000, item.month, 0).getDate();
+        if (!item.label.trim() || !Number.isInteger(item.month) || item.month < 1 || item.month > 12
+            || !Number.isInteger(item.day) || item.day < 1 || item.day > last || seen.has(id)) return true;
+        seen.add(id);
+        return false;
+      });
+      if (!dates || invalid >= 0) {
+        notice("请核对重要日期的名称、月日和重复条目。", true);
+        render();
+        focusField("important_dates", "date");
+        return;
+      }
+    }
     if (!data.configToken && !data.pendingWrite) { notice("缺少配置令牌，请重新读取后再保存。", true); render(); return; }
     const ticket = version;
     data.busy = true;
@@ -2011,7 +2032,7 @@ window.CompanionContactPage = (() => {
     const rawGuidanceMode = value(name + ".guidance_mode");
     const guidanceMode = ["default", "custom", "off"].includes(rawGuidanceMode) ? rawGuidanceMode : "default";
     const guidancePrompt = typeof value(name + ".guidance_prompt") === "string" ? value(name + ".guidance_prompt") : "";
-    const guidanceDirty = dirty(name + ".guidance_mode") || dirty(name + ".guidance_prompt");
+    const guidanceDirty = dirty(name + ".guidance_mode") || dirty(name + ".guidance_prompt") || dirty(name + ".pause_until");
     return `<article class="ct-purpose${enabled ? " is-on" : ""}"
       data-purpose="${e(name)}">
       <label class="ct-check">
@@ -2040,6 +2061,12 @@ window.CompanionContactPage = (() => {
         </summary>
         <div class="ct-purpose-guidance-body">
           <label class="ct-purpose-guidance-control">
+            <span>暂缓此类联系至</span>
+            <input type="datetime-local" data-field="${e(name)}.pause_until"
+              value="${e(datetimeLocal(value(name + ".pause_until")))}" aria-label="${e(label)} 暂缓至">
+          </label>
+          <p class="ct-purpose-guidance-hint">使用本地时间。留空不额外暂缓，其他范围内更晚的期限仍有效。</p>
+          <label class="ct-purpose-guidance-control">
             <span>指导模式</span>
             <select data-field="${e(name)}.guidance_mode" aria-label="${e(label)} 本轮指导模式">
               ${PURPOSE_GUIDANCE_MODES.map(([modeKey, modeLabel]) =>
@@ -2048,11 +2075,11 @@ window.CompanionContactPage = (() => {
             </select>
           </label>
           <p class="ct-purpose-guidance-hint">仅控制「${e(label)}」在 round_guidance 中的内置表达、提问与换话题引导；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。</p>
-          ${guidanceMode === "custom" || guidancePrompt ? `<label class="ct-purpose-guidance-prompt">
+          <label class="ct-purpose-guidance-prompt">
             <span>自定义本轮指导<small>最多 2000 字${guidanceMode !== "custom" ? " · 切换为「自定义本轮指导」后生效" : ""}</small></span>
             <textarea data-field="${e(name)}.guidance_prompt" rows="2" maxlength="2000"
               placeholder="例如：自然分享一个具体念头即可，不必主动提问或举例。">${e(guidancePrompt)}</textarea>
-          </label>` : ""}
+          </label>
         </div>
       </details>
     </article>`;
@@ -2243,6 +2270,37 @@ window.CompanionContactPage = (() => {
   /* 外部触发源：每组一张通栏结构化卡片，组内按独立功能拆成清晰子块与 2 列对齐表单网格，
      彻底消除窄卡挤压、相邻卡片高低错位空洞、以及文本输入被截断的问题；
      主开关关闭时，其从属子配置项视觉柔和降权（仍可查看与预先填写）。 */
+  function importantDates() {
+    try {
+      const items = JSON.parse(value("important_dates") || "[]");
+      if (Array.isArray(items) && items.every(item => typeof item?.label === "string")) return items;
+    } catch {}
+    return null;
+  }
+
+  function dateControls() {
+    if (!Object.hasOwn(data.settings, "important_dates")) return "";
+    const items = importantDates();
+    if (!items) return '<p role="status">自定义重要日期暂不可读，请重新读取设置。</p>';
+    return `<details class="ct-important-dates"${dirty("important_dates") ? " open" : ""}>
+      <summary>自定义重要日期 · ${items.length}/32</summary>
+      <p>仅补充没有自动读取的日期。列表由所有会话共用。</p>
+      ${items.map((item, i) => {
+        const lunar = item.calendar === "lunar";
+        const calendar = lunar && item.leap_month ? "leap" : item.calendar || "gregorian";
+        const attrs = key => `data-date-index="${i}" data-date-part="${key}" data-search-key="proactive.contact.important_dates[${i}].${key}"`;
+        return `<div class="ct-date-item">
+          <label>名称<input ${attrs("label")} maxlength="64" type="text" value="${e(item.label)}"></label>
+          <label>历法<select ${attrs("calendar")}>${[["gregorian", "公历"], ["lunar", "农历"], ["leap", "农历闰月"]]
+            .map(([key, label]) => `<option value="${key}" ${key === calendar ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+          <label>月<input ${attrs("month")} value="${e(item.month)}" type="number" min="1" max="12"></label>
+          <label>日<input ${attrs("day")} value="${e(item.day)}" type="number" min="1" max="${lunar ? 30 : 31}"></label>
+          <button type="button" class="button small" data-ct-remove-date="${i}">移除</button></div>`;
+      }).join("")}
+      <button type="button" class="button small" data-ct-add-date ${items.length >= 32 ? "disabled" : ""}>添加重要日期</button>
+    </details>`;
+  }
+
   function sourcesView() {
     const weatherCheckinOn = value("weather_checkin_enabled") === true;
     const weatherChangeOn = value("weather_change_enabled") === true;
@@ -2310,6 +2368,7 @@ window.CompanionContactPage = (() => {
           active:dateOn, cols:1, fields:[
             srcText("date_checkin_time", "问候时刻", "09:00", "", {compact:true}),
             srcNumber("date_event_window_minutes", "问候有效窗口", "分钟", 5, 240, "到达问候时刻后这段时间内可发出节日或纪念日问候，默认 45 分钟。"),
+            dateControls(),
             srcNumber("important_date_lookahead_days", "提前几天开始留意", "天", 0, 30, "0 表示只在当天问候；角色生日、对方资料日期和每日反思记下的重要互动纪念日会自动读取，无需再填日期清单；可在聊天中用「陪伴 日期列表」查看或删除。"),
           ]},
       ]},
@@ -2702,6 +2761,47 @@ window.CompanionContactPage = (() => {
     return {"dial":dialView, "morning":morningView, "purposes":purposesView, "gates":gatesView,
       "budgets":budgetsView, "sources":sourcesView}[data.view]();
   }
+  // The purpose-built controls above cover the rhythm dial, lists and main
+  // switches. Render remaining editable fields from the same section contract.
+  function appendFurtherSettings(container) {
+    const spec = window.CompanionConfigEditors?.spec?.[GROUP];
+    if (!spec || !data.ready || !data.fieldSpecs || !container?.querySelectorAll) return;
+    const target = container.querySelector(".ct-view");
+    if (!target) return;
+    const bound = new Set([...target.querySelectorAll("[data-field]")].map(node => node.dataset.field));
+    if (target.querySelector("[data-tier]")) bound.add("proactive_intensity_preset");
+    const controls = [];
+    for (const section of spec.sections) {
+      for (const name of section.fields) {
+        if (bound.has(name) || viewForField(name, section.id) !== data.view) continue;
+        const meta = data.fieldSpecs[name];
+        if (!meta || !Object.hasOwn(data.settings, name)) continue;
+        if (meta.editable_layers && !meta.editable_layers.includes(data.configScope)) continue;
+        bound.add(name);
+        const label = spec.labels[name] || name, help = spec.helps[name] || "";
+        if (meta.kind === "boolean") controls.push(toggle(name, label, help));
+        else if (["integer", "weight", "probability"].includes(meta.kind)) {
+          controls.push(decimalRow(name, label, meta.minimum ?? 0, meta.maximum ?? 1,
+            meta.kind === "integer" ? 1 : "any", help));
+        } else {
+          const choices = spec.choices?.[name], current = value(name) || "";
+          const attr = `data-field="${e(name)}"`;
+          const input = choices
+            ? `<select ${attr}>${Object.entries(choices).map(([id, title]) =>
+              `<option value="${e(id)}"${current === id ? " selected" : ""}>${e(title)}</option>`).join("")}</select>`
+            : spec.inputs?.[name] === "time"
+              ? `<input type="time" ${attr} value="${e(current)}">`
+              : `<textarea ${attr} rows="3">${e(current)}</textarea>`;
+          controls.push(`<label class="ct-field${dirty(name) ? " is-dirty" : ""}"><span class="ct-field-label">${e(label)}</span>
+            ${input}<small class="ct-field-help">${e(help)}</small></label>`);
+        }
+      }
+    }
+    if (controls.length) {
+      target.insertAdjacentHTML("beforeend", `<details class="ct-block ct-further-settings"${data.furtherOpen ? " open" : ""}>
+        <summary>更多设置 · ${controls.length} 项</summary><div>${controls.join("")}</div></details>`);
+    }
+  }
   /* 换页。方向按轨道上的先后：往后（往下）点，新的一屏从右边进来；
      往回点从左边进来。整块 DOM 会被重写，旧的一屏没有「离场」这一步——
      所以只有入场动画可写，方向就是唯一能说清「我是往哪边走的」的信息，
@@ -2803,7 +2903,11 @@ window.CompanionContactPage = (() => {
     const liveDom = ensureContactSlots();
     const appMarkup = `<div class="ct-app">${railMarkup()}<div class="ct-main">`
       + `<div class="ct-view${enter}">${headMarkup()}${noticeMarkup()}${body()}</div></div></div>`;
-    if (liveDom) ctMainSlot.innerHTML = appMarkup;
+    if (liveDom) {
+      data.furtherOpen = !!ctMainSlot.querySelector(".ct-further-settings")?.open;
+      ctMainSlot.innerHTML = appMarkup;
+      appendFurtherSettings(ctMainSlot);
+    }
     else root.innerHTML = appMarkup;
     if (data.pendingWrite) for (const field of root.querySelectorAll("[data-field]")) field.disabled = true;
     const gateSettingsArea = document.getElementById("contact-gate-settings-area");
@@ -2868,6 +2972,7 @@ window.CompanionContactPage = (() => {
     return true;
   }
   const FIELD_VIEW_OVERRIDES = {
+    important_dates: "sources",
     note: "gates",
     pause_until: "gates",
     max_contacts_24h: "budgets",
@@ -2948,6 +3053,10 @@ window.CompanionContactPage = (() => {
     timer?.unref?.();
   }
   function findContactTarget(field, section, view) {
+    if (field === "important_dates") {
+      const control=root.querySelector('[data-date-part="label"], [data-ct-add-date]');
+      if(control)return control;
+    }
     if (!root) return null;
     const safe = field ? (globalThis.CSS?.escape?.(field) || String(field).replace(/["\\]/g, "\\$&")) : "";
     if (safe) {
@@ -2955,7 +3064,7 @@ window.CompanionContactPage = (() => {
       if (direct) return direct;
     }
     if (field === "proactive_intensity_preset") {
-      const tiers = root.querySelector(".ct-tiers, [data-tier]");
+      const tiers = root.querySelector('[data-tier][aria-checked="true"], [data-tier]') || root.querySelector(".ct-tiers");
       if (tiers) return tiers;
     }
     const purposeMatch = /^([a-z0-9_]+)\.(enabled|weight|pause_until|guidance_mode|guidance_prompt)$/.exec(field || "");
@@ -3013,7 +3122,8 @@ window.CompanionContactPage = (() => {
           || ["low", "off"].includes(document.documentElement?.dataset?.motion)
           || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
         if (typeof window.CompanionSearchScrollSettle === "function") {
-          window.CompanionSearchScrollSettle(target, {reduced, hadDetailsExpanded});
+          window.CompanionSearchScrollSettle(target, {reduced, hadDetailsExpanded, highlight:true,
+            resolveElement: () => findContactTarget(field, section, targetView)});
         } else {
           target.scrollIntoView?.({behavior: reduced ? "instant" : "smooth", block: "center"});
         }
@@ -3057,6 +3167,20 @@ window.CompanionContactPage = (() => {
     return focusGateSettings();
   }
   function clicked(event) {
+    const add = event.target.closest("[data-ct-add-date]");
+    const remove = event.target.closest("[data-ct-remove-date]");
+    if (add || remove) {
+      const items = importantDates();
+      if (!items || data.pendingWrite) return;
+      if (add && items.length < 32) items.push({month:1, day:1, label:""});
+      else if (remove) items.splice(Number(remove.dataset.ctRemoveDate), 1);
+      else return;
+      set("important_dates", JSON.stringify(items));
+      render();
+      const fields=root.querySelectorAll('[data-date-part="label"]');
+      (fields[fields.length-1] || root.querySelector("[data-ct-add-date]"))?.focus();
+      return;
+    }
     if (event.target.closest("[data-native-wake-retry]")) {
       data.nativeWake = {...data.nativeWake, state:"idle", notice:""};
       render(); return;
@@ -3197,6 +3321,21 @@ window.CompanionContactPage = (() => {
     }
   }
   function changed(event) {
+    const datePart=event.target.dataset?.datePart;
+    if (datePart) {
+      const items=importantDates(), item=items?.[Number(event.target.dataset.dateIndex)];
+      if(!item || data.pendingWrite)return;
+      const next=event.target.value;
+      if(datePart==="calendar"){
+        item.calendar=next==="leap"?"lunar":next;
+        if(next==="leap")item.leap_month=true;
+        else delete item.leap_month;
+      }else if(["day","month"].includes(datePart))item[datePart]=next===""?"":Number(next);
+      else if(datePart==="label")item.label=next;
+      set("important_dates", JSON.stringify(items));
+      render();
+      return;
+    }
     const wakeToggle = event.target.closest("[data-native-wake-toggle]");
     if (wakeToggle) { void toggleNativeWake(wakeToggle.checked === true); return; }
     const wakeField = event.target.closest("[data-native-wake-field]");
@@ -3276,8 +3415,13 @@ window.CompanionContactPage = (() => {
     }
     else if (field.type === "range") readField(name, Number(field.value));
     else if (field.type === "number") {
-      const n = Number(field.value);
-      readField(name, Number.isFinite(n) ? n : 0);
+      const n = String(field.value).trim() ? Number(field.value) : NaN;
+      if (!Number.isFinite(n) || field.validity?.valid === false) {
+        field.setCustomValidity?.("请填写范围内的数字。");
+        field.reportValidity?.();
+        return;
+      }
+      readField(name, n);
     } else if (field.type === "datetime-local") readField(name, toIso(field.value));
     else readField(name, field.value);
     /* 权重与额度的滑块：只重画那一条的填充，不整页重画——
@@ -3314,6 +3458,7 @@ window.CompanionContactPage = (() => {
   }
   function readField(name, value_) { set(name, value_); }
   function input(event) {
+    if(event.target?.type==="number")event.target.setCustomValidity?.("");
     const materialSearch = event.target.closest("[data-material-search]");
     if (materialSearch) {
       data.materialQuery = materialSearch.value;
@@ -3589,4 +3734,3 @@ window.CompanionContactPage = (() => {
     get state() { return {data}; },
     _internals:{minutes, hm, angle, point, curveOf, curveText, tierOf, arc, quietSpan}};
 })();
-

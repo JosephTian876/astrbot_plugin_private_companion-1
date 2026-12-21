@@ -9,6 +9,7 @@ storage writes; the caller decides whether a message is eligible.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import logging
@@ -238,6 +239,12 @@ def _extract_event_scope_key(event: Any) -> tuple[str, str, str] | None:
     return (str(platform_id).strip(), str(account_id).strip(), str(peer_id).strip())
 
 
+def _image_window(event, context):
+    """The resolved actor, audience, session and role revision, plus native route."""
+    return (getattr(context, "key", None), _extract_event_scope_key(event),
+            str(getattr(event, "unified_msg_origin", "") or ""))
+
+
 _STEERED_EVENT_EXTRA_KEYS = (
     "_steer_captured",
     "_follow_up_captured",
@@ -436,6 +443,7 @@ class HeldImageSlot:
     created: float = 0.0
     updated: float = 0.0
     scope_key: tuple[str, str, str] | None = None
+    window: tuple | None = None
     ttl_seconds: float | None = float(DEFAULT_IMAGE_HOLD_TTL_MINUTES * 60)
 
     @property
@@ -487,6 +495,7 @@ class Pending:
     entry_is_sticker: list[bool] = field(default_factory=list)
     text_started: float | None = None
     configured: bool = False
+    settle_deadline: float | None = None
 
     @property
     def latest_text(self):
@@ -1238,6 +1247,7 @@ class PrivateDebounce:
                 created=now,
                 updated=now,
                 scope_key=_extract_event_scope_key(owner_event),
+                window=_image_window(owner_event, pending.context),
                 ttl_seconds=ttl_seconds,
             )
             self._held_images[pending.key] = slot
@@ -1310,6 +1320,7 @@ class PrivateDebounce:
             created=slot.created,
             updated=slot.updated,
             scope_key=slot.scope_key,
+            window=slot.window,
             ttl_seconds=slot.ttl_seconds,
         )
         held_images = live_slot.image_count
@@ -1398,6 +1409,7 @@ class PrivateDebounce:
                     created=now,
                     updated=now,
                     scope_key=live_slot.scope_key or _extract_event_scope_key(owner_event),
+                    window=live_slot.window,
                     ttl_seconds=live_slot.ttl_seconds,
                 )
             return held_images, remainder
@@ -1438,12 +1450,42 @@ class PrivateDebounce:
             pending.entry_is_sticker = [*carried_stickers, *pending.entry_is_sticker]
         return carried_count, None
 
+    def _discard_other_window(self, key, event, context):
+        current = _image_window(event, context)
+        held = self._held_images.get(key)
+        if held is not None and held.window != current:
+            self.clear_held_images(key)
+        return current
+
+    def _bind_window(self, pending, event, context):
+        current = self._discard_other_window(pending.key, event, context)
+        source = pending.entries[0][0]
+        original = _image_window(source, pending.context if pending.configured else context)
+        if len(pending.entries) > 1 and original != current:
+            # The current message owns this reservation. Keep its attachments
+            # and let the native event release any transferred temporary files.
+            self._cancel_prewarm(pending)
+            pending.entries[:] = pending.entries[-1:]
+            pending.tickets[:] = pending.tickets[-1:]
+            pending.entry_attachments[:] = pending.entry_attachments[-1:]
+            pending.entry_is_sticker[:] = pending.entry_is_sticker[-1:]
+            pending.attachments[:] = pending.entry_attachments[-1] if pending.entry_attachments else ()
+            pending.prewarm_bundle = None
+            pending.recent_dialogue = ()
+            pending.deferral_cue_active = pending.deferral_satisfied = False
+            pending.created = pending.latest_received
+            pending.text_started = None if pending.is_pure_image_burst else pending.latest_received
+            pending.rollback_count = 0
+            pending.settle_override_seconds = None
+        pending.context = context
+
     async def drain_images_for_non_text_event(
         self,
         key: str,
         event: Any,
         *,
         ttl_seconds: Any = _UNSET,
+        context=None,
     ) -> tuple[tuple[tuple[Any, str, Any], ...], tuple[Any, ...]]:
         """Drain unexpired held images and any active pure-image burst onto a non-text follow-up (e.g. Record)."""
         if self._closed or not isinstance(key, str) or not key or event is None:
@@ -1455,6 +1497,7 @@ class PrivateDebounce:
             drained_entries: list[tuple[Any, str, Any]] = []
             drained_attachments: list[Any] = []
 
+            current = self._discard_other_window(key, event, context)
             slot = self._prune_expired_held_slot(key, ttl_seconds=ttl_seconds)
             if slot is not None:
                 self._held_images.pop(key, None)
@@ -1486,6 +1529,8 @@ class PrivateDebounce:
                 self._detach(pending)
                 pending.state = "superseded"
                 pending.wake.set()
+                if _image_window(pending.owner, pending.context) != current:
+                    return tuple(drained_entries), tuple(drained_attachments)
                 entry_atts = (
                     pending.entry_attachments
                     if len(pending.entry_attachments) == len(pending.entries)
@@ -1584,8 +1629,8 @@ class PrivateDebounce:
                 return "held"
             if pending.owner_ticket != reservation.ticket or pending.owner is not event:
                 return "configuring" if pending.state == "collecting" else "superseded"
-            if context is not None:
-                pending.context = context
+            if pending.state in {"collecting", "active"} and self._is_live(pending):
+                self._bind_window(pending, event, context)
             if event_ref is not None:
                 pending.event_ref = event_ref
             if recent_dialogue is not None:
@@ -2020,6 +2065,8 @@ class PrivateDebounce:
                         total_deadline = pending.created + image_total
                     else:
                         total_deadline = pending.created + policy.total_seconds
+                    if pending.settle_deadline is not None:
+                        total_deadline = min(total_deadline, pending.settle_deadline)
                     if judged_version == version:
                         quiet_deadline = max(quiet_deadline, extended_until)
                     now = self._clock()
@@ -2440,23 +2487,16 @@ class PrivateDeliveryDedup:
         self.ttl_seconds = float(ttl_seconds)
         self.limit = limit
         self._clock = clock
-        self._seen: dict[tuple[str, str], float] = {}
+        self._seen: OrderedDict[tuple[str, ...], float] = OrderedDict()
 
-    def duplicate(self, key: tuple[str, str]) -> bool:
+    def duplicate(self, key: tuple[str, ...]) -> bool:
         """Record one delivery and report whether it is already in the window."""
         now = self._clock()
         previous = self._seen.get(key)
         if previous is not None and now - previous < self.ttl_seconds:
             return True
-        if len(self._seen) >= self.limit:
-            self._prune(now)
-            if len(self._seen) >= self.limit:
-                oldest = min(self._seen, key=self._seen.get)
-                self._seen.pop(oldest, None)
         self._seen[key] = now
+        self._seen.move_to_end(key)
+        if len(self._seen) > self.limit:
+            self._seen.popitem(last=False)
         return False
-
-    def _prune(self, now: float) -> None:
-        expired = [key for key, at in self._seen.items() if now - at >= self.ttl_seconds]
-        for key in expired:
-            del self._seen[key]

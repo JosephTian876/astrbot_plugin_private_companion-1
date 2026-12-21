@@ -45,7 +45,7 @@ from .settings import (DELIVERY_AUTHORIZATION_TTL, INSTALLATION_PREFIX, PROFILE_
 from .binding import describe_pin, event_identity, is_private_message, message_text, parse_bind_command
 from .calendar_command import receive_calendar_command
 from .binding_store import PendingBinding, binding_path, clear_binding, read_binding, write_binding
-from .news import configured_news_port, configured_search_port
+from .news import ChatSearchPortFactory, configured_news_port
 from .service_balance import configured_balance_port
 from .weather_settings import configured_weather_ports
 from .files.parsing import parser_availability
@@ -78,7 +78,7 @@ class AstrBotMultiController:
         # (not only main.py) lands in an isolated V2 data root.
         self.context, self.data_root = context, resolve_data_root(Path(data_root).resolve())
         self.integration = IntegrationRegistry(context)
-        self.native_types = native_types or installed_native_types()
+        self.native_types = native_types or installed_native_types(context)
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.runtime = self.authority = self.session = self.last_session = None
         # The dashboard can report whether a staged restore was applied at open.
@@ -323,12 +323,13 @@ class AstrBotMultiController:
         )
 
     def _qzone_transport_ready(self):
-        """Whether a QQ Zone transport can now be built from loaded adapters or cookie."""
+        """A configured adapter can create a lazy transport before it connects."""
         try:
-            return build_qzone_transport(
+            transport = build_qzone_transport(
                 self.context,
                 data_root=getattr(self, "data_root", None),
-            ) is not None
+            )
+            return transport is not None and transport.is_transport_ready()
         except Exception:
             return False
 
@@ -1255,6 +1256,13 @@ class AstrBotMultiController:
         personas = tuple(HostPersona(item["bot_id"], item["persona_id"],
             SubjectRef(item["role"]["installation_id"], SubjectKind.BOT, item["role"]["subject_id"]), item["instruction_hash"])
             for item in manifest["personas"])
+        # load_existing can rebuild an initialized but unstarted session.
+        # Its semantic readers and subscriptions belong to that session.
+        if self.session is not None and self.session.application.state == "new":
+            report = await self.session.close()
+            if report.state != "stopped":
+                raise TaskError("host_must_stop", "the previous session is still closing")
+            self.session = None
         if self.native_extensions is not None:
             await self.native_extensions.aclose()
         bundled_extensions, bundled_issues = create_bundled_extensions(self.runtime.data_root, now=self.now, context=self.context, controller=self)
@@ -1265,11 +1273,7 @@ class AstrBotMultiController:
             managed_extensions=MANAGED_EXTENSIONS)
         search_settings = SearchSettingsStore(self.data_root)
         search_provider_resolver = search_settings.selected_provider_id
-        def search_port_factory(context, query, result_count):
-            return configured_search_port(self.context, query=query, result_count=result_count,
-                task_context=context, topic="general",
-                deepseek_provider_resolver=search_provider_resolver,
-                source_priority=search_settings.source_priority())
+        search_port_factory = ChatSearchPortFactory(self.context, search_settings)
         connections = self._connections_for()
         connections.refresh()
         self.session = MultiHostSession(self.runtime, self.context, settings=self.settings, personas=personas,

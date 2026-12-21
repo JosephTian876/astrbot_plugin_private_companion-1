@@ -357,7 +357,7 @@ class LocalModelGateway:
         chain (one contract fallback, one raised ceiling), never by calling
         ``generate`` again for the same run.
         """
-        session = self.open_session(run, request)
+        session = await asyncio.to_thread(self.open_session, run, request)
         # open_session may replace the captured persona with the task role
         # reference. Continue with the exact request frozen into the plan so
         # ModelSession's first-round context check compares like with like.
@@ -400,7 +400,7 @@ class LocalModelGateway:
                 f"max_validation_retries must be between 0 and {MAX_BACKGROUND_VALIDATION_RETRIES}"
             )
 
-        session = self.open_session(run, request)
+        session = await asyncio.to_thread(self.open_session, run, request)
         base_request = session.plan.envelope.original
         completion = await session.generate(
             base_request,
@@ -467,7 +467,7 @@ class LocalModelGateway:
                 raise
 
         try:
-            remaining = (run.validate().spec.deadline_at - self.tasks.now()).total_seconds()
+            remaining = ((await asyncio.to_thread(run.validate)).spec.deadline_at - self.tasks.now()).total_seconds()
         except BaseException:
             await asyncio.to_thread(self.ledger.discard, completion.call_id)
             raise
@@ -644,7 +644,7 @@ class LocalModelGateway:
                 type(independent_providers) is not tuple or not 1 <= len(independent_providers) <= 2
                 or any(type(value) is not str for value in independent_providers) or tools):
             raise ValueError("independent checks require one or two captured providers and no tools")
-        with self.runtime.transaction() as connection:
+        with self.runtime.transaction() as connection, validation_batch(self.runtime, self.tasks.now()):
             run.validate()
             if connection.execute("SELECT 1 FROM model_requests WHERE task_id = ?", (run.task.task_id,)).fetchone():
                 raise TaskError("model_request_already_started", "inspect the original model calls instead of regenerating")
@@ -1449,7 +1449,7 @@ class LocalModelGateway:
         together with any reservation instead of leaving a dispatched
         ``model_calls`` row that nothing would ever settle or discard.
         """
-        with self.runtime.transaction() as connection:
+        with self.runtime.transaction() as connection, validation_batch(self.runtime, self.tasks.now()):
             run.validate()
             self.router.validate_plan(plan)
             connection.execute("""INSERT INTO model_rounds
@@ -1620,12 +1620,15 @@ class ModelSession:
         try:
             envelope = replace(self.plan.envelope, original=request, tools=self.tools if self.round_no < 8 else (),
                                tool_history=history)
-            with self.gateway.runtime.transaction() as connection:
-                self.run.validate()
-                self.gateway.router.validate_plan(self.plan)
-                connection.execute("""INSERT INTO model_rounds
-                    (task_id, round_no, attempt_id, request_hash, state) VALUES (?, ?, ?, ?, 'started')""",
-                    (self.run.task.task_id, self.round_no, self.run.claim.attempt_id, digest(envelope)))
+            def _start_round():
+                with self.gateway.runtime.transaction() as connection:
+                    self.run.validate()
+                    self.gateway.router.validate_plan(self.plan)
+                    connection.execute("""INSERT INTO model_rounds
+                        (task_id, round_no, attempt_id, request_hash, state) VALUES (?, ?, ?, ?, 'started')""",
+                        (self.run.task.task_id, self.round_no, self.run.claim.attempt_id, digest(envelope)))
+
+            await asyncio.to_thread(_start_round)
             completion = await self.gateway._generate(self.run, self.plan, envelope, self.round_no,
                                                       on_reply_prefix, reply_prefix_ready,
                                                       allow_ceiling_retry=(not self.independent_plans)

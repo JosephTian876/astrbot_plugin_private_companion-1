@@ -3447,22 +3447,18 @@ window.CompanionQuotaWorkbench = (() => {
       q.loaded = true;
       q.loading = false;
       bindUnitSyncListener(ctx);
-      syncAwarenessDraft(q);
+      if (!awarenessDirty(q)) syncAwarenessDraft(q);
       const pending = q.pendingFocus;
-      let pendingAwarenessField = "";
-      if (pending === "awareness" || (pending && typeof pending === "object" && pending.section === "awareness")) {
-        q.awarenessOpen = true;
-        pendingAwarenessField = typeof pending === "object" ? String(pending.field || "") : "";
-        q.pendingFocus = "";
-      }
+      q.pendingFocus = null;
       scheduleAutoRefresh(ctx);
       if (data?.background_refresh_scheduled) scheduleBgSync(ctx);
       syncMainDom(ctx, { includeAwareness: true });
-      if (pending) focusAwarenessTarget(ctx, pendingAwarenessField);
+      if (pending) focusSetting(ctx, pending);
       void hydrateLogos(ctx);
     } catch (err) {
       if (!ctx.isCurrent(ticket)) return;
       q.loading = false;
+      q.pendingFocus = null;
       q.notice = ctx.fail(err, "读取多站点额度看板失败，请刷新重试。");
       q.noticeTone = "error";
       syncMainDom(ctx, { includeAwareness: false });
@@ -3519,6 +3515,7 @@ window.CompanionQuotaWorkbench = (() => {
       target_currency: aw.target_currency || "",
       participating_station_ids: participating,
     };
+    q.awarenessInitial = JSON.stringify(q.awarenessDraft);
   }
 
   async function saveAwareness(ctx) {
@@ -3556,50 +3553,101 @@ window.CompanionQuotaWorkbench = (() => {
     }
   }
 
-  function focusAwarenessTarget(ctx, focusField = "") {
+  function focusControl(ctx, control, hint = "") {
+    if (hint) {
+      if (typeof window.CompanionToast === "function") window.CompanionToast(hint);
+      else {
+        ctx.q.notice = hint;
+        ctx.q.noticeTone = "";
+        syncMainDom(ctx, {includeAwareness: false});
+      }
+    }
+    if (!control) return;
+    for (let el = control.parentElement; el; el = el.parentElement) {
+      if (el.tagName === "DETAILS") el.open = true;
+    }
+    control.focus?.({preventScroll: true});
+    control.scrollIntoView?.({behavior: isReducedMotion() ? "auto" : "smooth", block: "center"});
+    window.CompanionSearchHighlight?.(control.closest?.(".qw-field, .qw-check-row, .qw-chip-check") || control);
+  }
+
+  function openAwareness(ctx, field = "") {
+    focusSetting(ctx, {section: "awareness", field});
+  }
+
+  function focusAwareness(ctx, field, current) {
     const q = ctx.q;
+    if (!q.awarenessOpen || !q.awarenessDraft) syncAwarenessDraft(q);
+    q.awarenessOpen = true;
+    patchAwarenessDom(ctx);
     const run = () => {
+      if (!current() || !q.awarenessOpen || q.wizard) return;
       const container = getLiveDom(ctx)?.heroSlot || ctx.root();
-      const draftMode = q.awarenessDraft?.mode || "primary";
-      const wantsPrimary = focusField === "primary_station_id";
-      let target = null;
-      if (focusField) {
-        const safe = globalThis.CSS?.escape?.(focusField) || String(focusField).replace(/["\\]/g, "\\$&");
-        target = container?.querySelector?.(`[data-qw-aw-field="${safe}"]`) || null;
-      }
-      if (!target && wantsPrimary && draftMode !== "primary") {
-        target = container?.querySelector?.('[data-qw-aw-field="mode"]') || container?.querySelector?.(".qw-awareness-panel");
-        const modeLabel = draftMode === "aggregate_sum" ? "按汇率折算汇总" : draftMode === "any_low" ? "任一站点偏低提醒" : draftMode;
-        const hint = `当前余额感知模式为「${modeLabel}」；请先切换为「指定单个主站点」后即可选择指定主站。`;
-        if (typeof window.CompanionToast === "function") window.CompanionToast(hint);
-        else {
-          q.notice = hint;
-          q.noticeTone = "";
-          patchNoticeDom(ctx);
-        }
-      }
-      if (!target) {
-        target = container?.querySelector?.('[data-qw-aw-field="primary_station_id"]') || container?.querySelector?.(".qw-awareness-panel");
-      }
-      if (!target) return;
-      target.scrollIntoView?.({ behavior: isReducedMotion() ? "auto" : "smooth", block: "center" });
-      if (typeof target.focus === "function") target.focus({ preventScroll: true });
-      window.CompanionSearchHighlight?.(target.closest?.(".qw-field, .qw-awareness-panel") || target);
+      const target = container?.querySelector?.(`[data-qw-aw-field="${field || "primary_station_id"}"]`);
+      const hint = field === "target_currency"
+        ? "请先选择多站点汇总或任一偏低提醒，再设置汇总折算币种。"
+        : "请先切换为「指定单个主站点」后即可选择指定主站。";
+      focusControl(ctx, target || container?.querySelector?.('[data-qw-aw-field="mode"]'), target || !field ? "" : hint);
     };
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
     else run();
   }
 
-  function openAwareness(ctx, focusField = "") {
+  function focusSetting(ctx, request) {
+    const {section, field, index, current = () => true} = request;
+    if (!current() || !/^[a-z_]*$/.test(field)) return;
     const q = ctx.q;
     if (!q.data) {
-      q.pendingFocus = focusField ? { section: "awareness", field: focusField } : "awareness";
+      q.pendingFocus = request;
       return;
     }
-    q.awarenessOpen = true;
-    syncAwarenessDraft(q);
-    patchAwarenessDom(ctx);
-    focusAwarenessTarget(ctx, focusField);
+    q.stationJump = null;
+    const stations = q.data.stations || [];
+    const station = Number.isInteger(index) ? stations[index]
+      : q.wizard ? stations.find(item => item.id === q.wizard.draft.id)
+      : stations.length === 1 ? stations[0] : null;
+    const useWizard = section === "station" && field !== "display_unit_mode";
+    if (q.wizard && (!useWizard || (Number.isInteger(index) && station?.id !== q.wizard.draft.id))) {
+      if (wizardDirty(q) || isBusy(q)) {
+        focusControl(ctx, getLiveDom(ctx)?.modal?.modalEl?.querySelector?.("[data-qw-close-wizard]"),
+          "正在编辑其他站点，请先保存或退出，再定位这项设置。");
+        return;
+      }
+      closeModalDom(ctx);
+    }
+    if (section === "awareness") {
+      focusAwareness(ctx, field, current);
+      return;
+    }
+    const root = ctx.root();
+    if (!q.wizard && !station) {
+      if (!stations.length || Number.isInteger(index)) {
+        focusControl(ctx, root?.querySelector?.("[data-qw-open-wizard]"),
+          stations.length ? "该序号的站点不存在，请核对站点列表。" : "请先添加一个额度站点。");
+      } else {
+        q.stationJump = request;
+        focusControl(ctx, root?.querySelector?.("[data-qw-edit]"), "有多个额度站点。请在目标站点选择「编辑」，再查看这项设置。");
+      }
+      return;
+    }
+    if (!useWizard) {
+      const units = Array.from(root?.querySelectorAll?.("[data-qw-set-unit]") || [])
+        .filter(btn => btn.dataset.qwSetUnit === station.id);
+      const editor = Array.from(root?.querySelectorAll?.("[data-qw-edit]") || [])
+        .find(btn => btn.dataset.qwEdit === station.id);
+      focusControl(ctx, units.find(btn => btn.getAttribute("aria-checked") === "true") || units[0] || editor,
+        units.length ? "" : "此站点暂未取得可切换的显示单位，请先核对余额与换算规则。");
+      return;
+    }
+    const step = ["adapter_id", "source_mode", "astrbot_provider_id"].includes(field) ? 1 : 2;
+    if (!q.wizard) {
+      openWizard(ctx, {mode: "edit", station, step});
+    } else if (q.wizard.step !== step) {
+      q.wizard.step = step;
+      patchModalStep(ctx);
+    }
+    q.wizard.focusField = field;
+    applyWizardFocus(ctx, current);
   }
 
   async function setPrimaryStation(ctx, stationId) {
@@ -3893,19 +3941,38 @@ window.CompanionQuotaWorkbench = (() => {
       loginBad: false,
     };
     initConversionInputsFromDraft(ctx, draft);
+    q.wizard.initial = JSON.stringify(draft);
     syncModalDom(ctx);
     applyWizardFocus(ctx);
   }
 
-  function applyWizardFocus(ctx) {
+  function applyWizardFocus(ctx, current = () => true) {
     const w = ctx.q.wizard;
     if (!w?.focusField) return;
-    const fieldName = w.focusField;
+    const field = w.focusField;
     w.focusField = "";
     const run = () => {
+      if (!current() || w !== ctx.q.wizard) return;
       const container = getLiveDom(ctx)?.modal?.modalEl || ctx.root();
-      const el = container?.querySelector?.(`[data-qw-field="${fieldName}"]`);
-      if (el && typeof el.focus === "function") el.focus();
+      const selectors = {
+        source_mode: '[data-qw-source-mode][aria-selected="true"]',
+        adapter_id: "[data-qw-pick-adapter].is-active",
+        astrbot_provider_id: "[data-qw-pick-provider].is-selected",
+        fiat_currency: '[data-qw-fiat-cur][aria-checked="true"]',
+        fiat_per_base_unit: '[data-qw-conv-input="conv_units_per_fiat"]',
+      };
+      const selector = selectors[field] || `[data-qw-field="${field}"], [data-qw-check="${field}"]`;
+      const target = container?.querySelector?.(selector) ||
+        (field === "astrbot_provider_id" && container?.querySelector?.("[data-qw-pick-provider]"));
+      if (target) {
+        focusControl(ctx, target);
+        return;
+      }
+      const parent = container?.querySelector?.('[data-qw-source-mode="astrbot_provider"], [data-qw-step="1"]');
+      const hint = field === "astrbot_provider_id" ? "请先复用已配置的 AstrBot 供应商。"
+        : field === "low_percent" ? "钱包余额没有剩余比例，请在有额度上限的站点设置比例阈值。"
+        : "当前协议或来源不提供这项设置。请先核对站点类型和来源。";
+      focusControl(ctx, parent, hint);
     };
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
     else run();
@@ -4150,7 +4217,7 @@ window.CompanionQuotaWorkbench = (() => {
       if (!ctx.isCurrent(ticket) || ctx.q.wizard?.openId !== openId) return;
       q.data = data;
       q.loaded = true;
-      syncAwarenessDraft(q);
+      if (!awarenessDirty(q)) syncAwarenessDraft(q);
       q.notice = "站点已保存并完成实时刷新。";
       q.noticeTone = "ok";
       scheduleAutoRefresh(ctx);
@@ -4386,7 +4453,11 @@ window.CompanionQuotaWorkbench = (() => {
     const editBtn = t.closest("[data-qw-edit]");
     if (editBtn) {
       const st = (q.data?.stations || []).find(s => s.id === editBtn.dataset.qwEdit);
-      if (st) openWizard(ctx, { mode: "edit", station: st, step: 2 });
+      const request = q.stationJump;
+      q.stationJump = null;
+      if (st && request && (!request.current || request.current())) {
+        focusSetting(ctx, {...request, index: q.data.stations.indexOf(st)});
+      } else if (st) openWizard(ctx, { mode: "edit", station: st, step: 2 });
       return;
     }
     const repairBtn = t.closest("[data-qw-repair]");
@@ -4586,100 +4657,19 @@ window.CompanionQuotaWorkbench = (() => {
     detachDom(q);
   }
 
-  const isDirty = q => Boolean(q?.wizard && (q.wizard.draft.name || q.wizard.draft.base_url || q.wizard.draft.auth_token));
+  const wizardDirty = q => Boolean(q?.wizard && JSON.stringify(q.wizard.draft) !== q.wizard.initial);
+  const awarenessDirty = q => Boolean(q?.awarenessOpen && q.awarenessDraft && JSON.stringify(q.awarenessDraft) !== q.awarenessInitial);
+  const isDirty = q => wizardDirty(q) || awarenessDirty(q);
   const isBusy = q => Boolean(q && (q.loading || q.busy || q.refreshingAll || q.refreshingId || q.awarenessSaving || q.wizard?.saving || q.wizard?.testing || q.wizard?.detecting));
-  const changedFields = q => (isDirty(q) ? ["额度看板 · 未保存站点草稿"] : []);
+  const changedFields = q => [
+    ...(wizardDirty(q) ? ["额度看板 · 未保存站点草稿"] : []),
+    ...(awarenessDirty(q) ? ["额度看板 · 余额感知策略"] : []),
+  ];
+  async function save(ctx) {
+    if (wizardDirty(ctx.q)) await saveWizardStation(ctx);
+    if (!wizardDirty(ctx.q) && awarenessDirty(ctx.q)) await saveAwareness(ctx);
+  }
 
-  window.CompanionSearchRegistry?.register?.("module.quotaWorkbench", () => [
-    {
-      group: "quota.workbench",
-      groupTitle: "模型与连接 · 额度看板",
-      section: "awareness",
-      sectionTitle: "余额感知联动",
-      field: "target_currency",
-      label: "余额感知目标货币（USD / CNY 等）",
-      help: "指定多站点余额汇总与陪伴余额感知联动使用的结算显示币种。",
-      aliases: ["余额目标货币", "额度币种", "target_currency", "quota.target_currency"],
-      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-aw-field="target_currency"], #modelWorkspace' },
-    },
-    {
-      group: "quota.workbench",
-      groupTitle: "模型与连接 · 额度看板",
-      section: "station",
-      sectionTitle: "站点告警阈值",
-      field: "low_threshold",
-      label: "站点余额偏低告警阈值",
-      help: "中转站或服务商剩余额度低于此数值时标黄提醒。",
-      aliases: ["偏低告警阈值", "余额偏低阈值", "low_threshold", "quota.low_threshold"],
-      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="low_threshold"], #modelWorkspace' },
-    },
-    {
-      group: "quota.workbench",
-      groupTitle: "模型与连接 · 额度看板",
-      section: "station",
-      sectionTitle: "站点告警阈值",
-      field: "critical_threshold",
-      label: "站点余额告急标红阈值",
-      help: "中转站或服务商剩余额度低于此数值时标红告急提醒。",
-      aliases: ["告急阈值", "余额标红阈值", "critical_threshold", "quota.critical_threshold"],
-      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="critical_threshold"], #modelWorkspace' },
-    },
-    {
-      group: "quota.workbench",
-      groupTitle: "模型与连接 · 额度看板",
-      section: "station",
-      sectionTitle: "站点告警阈值",
-      field: "low_percent",
-      label: "站点剩余比例告警阈值（%）",
-      help: "按剩余额度百分比触发偏低提醒（0–100%）。",
-      aliases: ["比例告警阈值", "剩余百分比阈值", "low_percent", "quota.low_percent"],
-      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="low_percent"], #modelWorkspace' },
-    },
-    {
-      group: "quota.workbench",
-      groupTitle: "模型与连接 · 额度看板",
-      section: "station",
-      sectionTitle: "站点轮询与网络",
-      field: "interval_sec",
-      label: "站点余额刷新轮询间隔（秒）",
-      help: "自动拉取各站点余额与订阅窗口状态的时间间隔（60–86400 秒）。",
-      aliases: ["余额轮询间隔", "额度刷新间隔", "interval_sec", "quota.interval_sec"],
-      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="interval_sec"], #modelWorkspace' },
-    },
-    {
-      group: "quota.workbench",
-      groupTitle: "模型与连接 · 额度看板",
-      section: "station",
-      sectionTitle: "站点轮询与网络",
-      field: "proxy_url",
-      label: "站点余额查询代理地址",
-      help: "查询海外中转站或服务商余额接口时使用的独立 HTTP / SOCKS 代理。",
-      aliases: ["额度代理", "余额查询代理", "proxy_url", "quota.proxy_url"],
-      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="proxy_url"], #modelWorkspace' },
-    },
-    {
-      group: "quota.workbench",
-      groupTitle: "模型与连接 · 额度看板",
-      section: "station",
-      sectionTitle: "站点额度换算",
-      field: "quota_per_unit",
-      label: "站点单单位额度换算率（quota_per_unit）",
-      help: "NewAPI / OneAPI 等站点将内部 Quota 数值换算为美元或元时的比率（如 500000）。",
-      aliases: ["额度换算率", "Quota换算", "quota_per_unit", "quota.quota_per_unit"],
-      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="quota_per_unit"], #modelWorkspace' },
-    },
-    {
-      group: "quota.workbench",
-      groupTitle: "模型与连接 · 额度看板",
-      section: "station",
-      sectionTitle: "站点额度换算",
-      field: "display_type",
-      label: "站点额度显示类型（法币 / 积分）",
-      help: "选择站点额度卡片的显示单位样式（法币金额或原始积分）。",
-      aliases: ["额度显示类型", "显示单位样式", "display_type", "quota.display_type"],
-      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="display_type"], #modelWorkspace' },
-    },
-  ]);
 
   return {
     ERRORS,
@@ -4697,7 +4687,8 @@ window.CompanionQuotaWorkbench = (() => {
     isDirty,
     isBusy,
     changedFields,
-    save: saveWizardStation,
+    save,
+    focusSetting,
     openWizard,
     openAwareness,
   };

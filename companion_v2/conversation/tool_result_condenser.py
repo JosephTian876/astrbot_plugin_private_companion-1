@@ -965,12 +965,9 @@ class ToolResultCondenser:
         """Deterministically condense ``payload`` synchronously when enabled and oversized."""
         text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         orig_len = len(text)
-        if (
-            not self.config.enabled
-            or orig_len <= self.config.threshold_chars
-            or orig_len > min(self.config.max_payload_chars, self.store.max_payload_chars)
-            or text.startswith("[condensed")
-        ):
+        if (not self.config.enabled or orig_len <= self.config.threshold_chars
+                or orig_len > min(self.config.max_payload_chars, self.store.max_payload_chars)
+                or text.startswith("[condensed")):
             return CondensedToolResult(
                 condensed=False,
                 text=text,
@@ -1024,12 +1021,9 @@ class ToolResultCondenser:
             )
         text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         orig_len = len(text)
-        if (
-            not self.config.enabled
-            or orig_len <= self.config.threshold_chars
-            or orig_len > min(self.config.max_payload_chars, self.store.max_payload_chars)
-            or text.startswith("[condensed")
-        ):
+        if (not self.config.enabled or orig_len <= self.config.threshold_chars
+                or orig_len > min(self.config.max_payload_chars, self.store.max_payload_chars)
+                or text.startswith("[condensed")):
             return CondensedToolResult(
                 condensed=False,
                 text=text,

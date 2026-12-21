@@ -80,6 +80,10 @@ class GroupConversationContext:
             raise TaskError("group_context_invalid", "group history references must be unique")
 
     def read_input(self, ref, context, role_instruction, at, before, *, evidence=None):
+        item, source, _ = self.input_with_position(ref, context, role_instruction, at, before, evidence=evidence)
+        return item, source
+
+    def input_with_position(self, ref, context, role_instruction, at, before, *, evidence=None):
         from .messages import event_from_document
         self.reference_key(ref)
         row = self.runtime.read_one("SELECT rowid AS input_sequence, * FROM conversation_inputs WHERE event_key = ?", (ref["event_key"],))
@@ -108,9 +112,13 @@ class GroupConversationContext:
         name = acquaintance.speaker_name(original) if acquaintance is not None else None
         if name:
             item["speaker_name"] = name
-        return item, record.reference
+        return item, record.reference, row["input_sequence"]
 
-    def read(self, snapshot, context, batch_id, at, *, historical=False):
+    def read(self, snapshot, context, batch_id, at, *, historical=False, evidence=None):
+        with self.replies.reading():
+            return self._read(snapshot, context, batch_id, at, historical, evidence)
+
+    def _read(self, snapshot, context, batch_id, at, historical, evidence):
         if not historical:
             require_current_batch(self.runtime, batch_id, context.scope)
         self.authorize(context, at)
@@ -119,7 +127,7 @@ class GroupConversationContext:
         if row["origin_key"] != context.key:
             raise TaskError("group_context_invalid", "history must belong to the original consuming batch")
         before = self.cutoff(batch_id)
-        items = tuple(self.replies.read(ref, context, row["role_instruction"], at, before)
+        items = tuple(self.replies.read(ref, context, row["role_instruction"], at, before, evidence=evidence)
                       for ref in snapshot["references"])
         if sum(len(encode(item).encode("utf-8")) for item, _ in items) > MAX_BYTES:
             raise TaskError("group_context_budget", "the original group history exceeds its bounded context budget")
@@ -160,10 +168,16 @@ class GroupConversationContext:
         candidates = [(json.loads(row["event_json"])["received_at"], row["input_sequence"], 0, 0, self.input_ref(row)) for row in inputs]
         candidates.extend((row["delivered_at"], row["input_sequence"], 1, row["sequence"], self.reply_ref(row)) for row in replies)
         candidates.sort(key=lambda item: item[:4], reverse=True)
+        with self.replies.reading():
+            self._select(candidates, context, current["role_instruction"], at, before, snapshot)
+        snapshot["references"].reverse()
+        return snapshot
+
+    def _select(self, candidates, context, role_instruction, at, before, snapshot):
         used = 0
         for *_, ref in candidates:
             try:
-                item, _ = self.replies.read(ref, context, current["role_instruction"], at, before)
+                item, _ = self.replies.read(ref, context, role_instruction, at, before)
             except TaskError:
                 continue  # Unavailable optional history is skipped only before sealing.
             size = len(encode(item).encode("utf-8"))
@@ -173,8 +187,6 @@ class GroupConversationContext:
             used += size
             if len(snapshot["references"]) == MAX_ITEMS:
                 break
-        snapshot["references"].reverse()
-        return snapshot
 
     def contributions(self, snapshot, context, batch_id, at, *, historical=False):
         return tuple(ContextContribution("group-history:" + str(index), "conversation.group_context",

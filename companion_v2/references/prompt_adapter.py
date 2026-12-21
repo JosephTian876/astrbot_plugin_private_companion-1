@@ -13,6 +13,8 @@ import math
 import re
 from typing import Any, Mapping
 
+from .image_geometry import aspect_ratio_dimensions
+
 MODEL_FAMILIES: tuple[str, ...] = (
     "auto",
     "sd15",
@@ -551,8 +553,6 @@ class PromptAdapter:
                 result["distilled_cfg_scale"] = preset.distilled_cfg_scale or 3.5
 
         if aspect_ratio and "width" not in result and "height" not in result:
-            from astrbot_host.native_extensions.image_native.types import aspect_ratio_dimensions
-
             w, h = aspect_ratio_dimensions(
                 aspect_ratio,
                 base_width=preset.base_width,

@@ -109,7 +109,9 @@ def _recent(row):
         result["held_tokens"] = 0 if released or row["actual_tokens"] is not None else row["reserved_tokens"]
         result["usage_state"] = usage_state
     for name in ("execution_path", "usage_scope", "token_availability", "cost_availability", "cost_basis",
-                 "estimated_cost_microusd", "cache_availability", "signature_scope"):
+                 "estimated_cost_microusd", "cache_availability", "signature_scope", "usage_source",
+                 "reported_input", "reported_output", "reported_total", "estimated_output", "provider_model",
+                 "request_id", "attempt_id", "candidate_tools", "sent_tools"):
         if name in row.keys():
             result[name] = row[name]
     if "cost_basis" not in result:

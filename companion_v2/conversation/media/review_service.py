@@ -27,7 +27,7 @@ from companion_v2.model_gateway.models import ModelTaskProfile
 from companion_v2.storage.image_payloads import load_image
 
 from .models import CapturedImage, ImageDescriptor, PromptImage
-from .review import (DEFAULTS, MODES, SENSITIVITIES, GroupImageReview, check_verdict, decide, merge_answers,
+from .review import (DEFAULTS, MODES, SENSITIVITIES, check_verdict, decide, merge_answers,
                      parse_answer, review_prompt, sanitize_review_provider, verdict_document)
 
 logger = logging.getLogger(__name__)
@@ -314,7 +314,9 @@ class GroupImageReviewService:
             if mode == "dual" and not secondary:
                 reason = "没有配置第二审核模型，不能取得双模型结论"
             request = self._request(run, job, prompt)
-            session = self.gateway.open_session(run, request, independent_providers=wanted)
+            session = await asyncio.to_thread(
+                self.gateway.open_session, run, request, independent_providers=wanted
+            )
             for _ in wanted:
                 answer = await asyncio.wait_for(self._one(session, session.plan.envelope.original, context),
                     timeout=settings["group_nsfw_image_review_timeout_seconds"])

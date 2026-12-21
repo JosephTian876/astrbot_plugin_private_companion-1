@@ -203,4 +203,5 @@ def native_participation_turn(participation, context, native_input, settings, *,
             "compact_facts": compact,
             "message_alias_map": dict(transcript.alias_to_message_id),
             "message_alias_meta": dict(transcript.alias_to_meta),
+            "prev_group_message_was_self": bool(transcript.entries and transcript.entries[-1].get("is_self")),
             "act": act, "signature": ""}

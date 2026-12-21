@@ -100,7 +100,8 @@ class StreamingReply:
         # A stream cannot know its eventual total length; the threshold stops
         # new rule boundaries once crossed, keeping committed parts immutable.
         if (len(self.source) if total_chars is None else total_chars) <= self.policy.threshold:
-            candidates.extend((end, False) for end in self.policy.rule_boundaries(text)
+            self.policy, rule_ends = self.policy.stream_rule_boundaries(text)
+            candidates.extend((end, False) for end in rule_ends
                               if sum(not c.isspace() for c in text[:end]) >= self.policy.min_segment_chars)
         for end, explicit in sorted(set(candidates)):
             # One following character disambiguates decimal dots, repeated

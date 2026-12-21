@@ -2,7 +2,7 @@
 
 import json
 
-from companion_v2.execution.models import TaskContext, TaskError, require
+from companion_v2.execution.models import TaskContext, TaskError, require, stamp
 
 from . import reflection_recovery as recovery
 
@@ -109,6 +109,20 @@ class MemoryCheckpointRecovery:
 
     def _schedule(self, row):
         if row["pending_batch"] is None:
+            marker = json.loads(row["settings_json"]).get("last_attempt") or {}
+            if (row["enabled"] and marker.get("state") in ("started", "interrupted")
+                    and marker.get("revision") == row["revision"]
+                    and marker.get("covered_until") == row["covered_until"]):
+                # Admission committed before shutdown, but there is no batch yet.
+                # The regular scheduler rechecks delegation and authority before prepare.
+                with self.runtime.transaction() as connection:
+                    changed = connection.execute("""UPDATE memory_schedules
+                        SET next_at = MIN(next_at, ?)
+                        WHERE schedule_id = ? AND revision = ? AND pending_batch IS NULL
+                        AND enabled = 1 AND settings_json = ?""",
+                        (stamp(self.reflection.tasks.now()), row["schedule_id"], row["revision"],
+                         row["settings_json"]))
+                    return bool(changed.rowcount)
             return False
         context = TaskContext.restore(json.loads(row["context_json"]))
         batch = self.reflection._row(context, row["pending_batch"])

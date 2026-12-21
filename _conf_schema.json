@@ -16,6 +16,7 @@
           "compat"
         ],
         "default": "auto",
+        "config_view": "陪伴小屋",
         "invisible": true
       },
       "overrides": {
@@ -23,6 +24,7 @@
         "hint": "仅保存手动微调过的参数覆盖值，由陪伴小屋「资料与维护 → 性能调优」管理。",
         "type": "dict",
         "default": {},
+        "config_view": "陪伴小屋",
         "invisible": true
       }
     }
@@ -146,7 +148,8 @@
   },
   "trim_signed_historical_reasoning": {
     "description": "同时裁剪历史纯聊天中的签名思考",
-    "hint": "需开启历史思考裁剪。仅清理已结束、带可见正文且没有工具调用的历史助手消息。当前轮次及工具链保留签名。",
+    "hint": "需先开启未签名思考裁剪。只有当前模型适配器明确支持时，才从发给模型的副本中省略已完成纯文字对话的签名思考。历史原文、工具链、附件和当前轮次保留。",
+    "search_aliases": ["带签名的思考", "签名推理", "历史思考", "signed reasoning"],
     "type": "bool",
     "default": false
   },
@@ -237,6 +240,7 @@
   "storage": {
     "description": "资料存储与清理",
     "hint": "存储位置变更会在重启插件时迁移 V2 资料；清理策略只管理已完成的备份快照。",
+    "config_view": "陪伴小屋",
     "invisible": true,
     "type": "object",
     "items": {
@@ -278,6 +282,7 @@
   "staging": {
     "description": "兼容设置（高级）",
     "hint": "旧版单目标配置，仅用于升级时迁移；V2 运行状态由「陪伴小屋 → 账号与会话」统一管理。",
+    "config_view": "陪伴小屋",
     "invisible": true,
     "type": "object",
     "items": {
@@ -309,6 +314,7 @@
     "description": "旧版绑定（高级）",
     "hint": "新安装不必填这里：在私聊里发送 companion_bind 即可绑定会话对象，身份由 Bot 登录号与所选人格自动派生。这一段只为兼容已填过的安装保留——填了就按填的走，留空则由引导派生。",
     "type": "object",
+    "config_view": "陪伴小屋",
     "invisible": true,
     "items": {
       "platform_id": {
@@ -351,6 +357,7 @@
     "description": "账号与会话（由小屋管理）",
     "hint": "账号、原生人格、私聊／群聊窗口及其绑定关系请在「陪伴小屋 → 账号与会话」管理。此处配置自动隐藏但仍由插件读取。",
     "type": "object",
+    "config_view": "陪伴小屋",
     "invisible": true,
     "items": {
       "enabled": {
@@ -611,6 +618,22 @@
         "type": "bool",
         "default": true
       },
+      "reasoning_policies": {
+        "description": "按任务覆盖后台思考强度",
+        "hint": "在陪伴小屋的模型与连接中逐项设置。没有覆盖的任务沿用全局策略。",
+        "type": "dict",
+        "default": {},
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "streaming_policies": {
+        "description": "按任务覆盖后台流式传输",
+        "hint": "仅适用于后台任务。恢复跟随后回到全局策略，选择跟随提供商可单独保留提供商设置。",
+        "type": "dict",
+        "default": {},
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
       "background_streaming_policy": {
         "description": "后台任务流式传输策略",
         "hint": "控制后台结构化任务是否使用流式传输（主对话不受影响）。inherit（默认，推荐）：跟随当前 Provider 与主配置流式传输策略，保持原生流式与前缀缓存命中；on：后台任务显式启用流式保活，适用于长生成易被代理 524 断开的兼容中转站；off：后台结构化 JSON 任务显式切换非流式请求（仅按需手动开启）。",
@@ -752,12 +775,14 @@
         "description": "启用语音回复",
         "type": "bool",
         "default": false,
+        "config_view": "陪伴小屋",
         "invisible": true
       },
       "singsing_enabled": {
         "description": "普通回复自主唱歌",
         "type": "bool",
         "default": false,
+        "config_view": "陪伴小屋",
         "invisible": true,
         "hint": "保持 AstrBot 与本会话的 TTS 开启，将当前配置预设的自动转语音概率设为 0，以避免通常的自动 TTS。要让正文不转为图片，请关闭 T2I。唱歌仅支持已选的 Fish Audio Drama 3；不影响主动联系。"
       },
@@ -853,6 +878,7 @@
         "description": "基础触发概率",
         "type": "float",
         "default": 1.0,
+        "config_view": "陪伴小屋",
         "invisible": true
       },
       "private_probability": {
@@ -860,6 +886,7 @@
         "type": "float",
         "default": -1.0,
         "hint": "-1 继承基础概率，范围 0–1。",
+        "config_view": "陪伴小屋",
         "invisible": true
       },
       "group_probability": {
@@ -867,6 +894,7 @@
         "type": "float",
         "default": -1.0,
         "hint": "-1 继承基础概率，范围 0–1。",
+        "config_view": "陪伴小屋",
         "invisible": true
       },
       "cooldown_seconds": {
@@ -1074,23 +1102,25 @@
         "hint": "off 关闭；night_quiet 叠加极轻 -52 dBFS 夜室微风底噪，避免气声停顿处显得像被突然静音。"
       },
       "drift_bridge_mode": {
-        "description": "群聊语音插楼衔接方式",
+        "description": "群聊语音衔接（兼容旧设置）",
         "type": "string",
         "options": [
           "persona_llm",
           "minimal",
           "off"
         ],
-        "default": "persona_llm",
-        "hint": "群聊语音合成较慢、期间已有新消息刷过时，先借一条超短引用文字锚定原话再发语音气泡。persona_llm（贴合人设短引子，推荐）由轻量模型按角色语气随手写 3–12 字短引子，超时自动回退为极简短句；minimal（极简通用短句，零模型开销）；off（不发文字引子，直接发语音）。"
+        "config_view": "陪伴小屋",
+        "invisible": true,
+        "default": "off",
+        "hint": "直接补发语音，无额外附言或模型调用。旧配置值继续兼容。"
       },
       "group_ambient_max_stale_seconds": {
-        "description": "群聊自发语音超时放弃秒数",
+        "description": "群聊自发语音延迟提示阈值（秒）",
         "type": "int",
         "default": 55,
         "min": 0,
         "max": 600,
-        "hint": "仅针对群友未主动要求、由角色自发附带的群聊语音：若文字早已发出且等待合成超过此秒数（期间群内已聊开新话题），则安静放弃补发过时语音，避免隔太久突兀插楼。设为 0 表示永不放弃；群友明确要求的语音、ASMR 与私聊语音不受此限制。"
+        "hint": "超过此时长在诊断中标记为迟到，设为 0 关闭标记。只有后来已经回复了新一轮，才跳过重复旧正文的自发朗读。明确要求的语音和仅语音内容仍保留。"
       },
       "stream_read_idle_timeout_seconds": {
         "description": "流式语音单块读取空闲超时秒数",
@@ -1153,6 +1183,7 @@
   "poke": {
     "description": "互动｜戳一戳",
     "hint": "默认关闭。仅响应已配置目标对当前 Bot 的 OneBot 戳一戳；发送沿用该目标已认证的 OneBot 通道及关系权限。通知按账号、目标、发送者和秒级时间去重；同一秒内重复戳会合并。未知发送结果不会自动重试。",
+    "config_view": "陪伴小屋",
     "invisible": true,
     "type": "object",
     "items": {
@@ -1383,13 +1414,13 @@
       },
       "group_natural_view_without_laya_enabled": {
         "description": "未开 Laya 时也保留低频自然看群",
-        "hint": "默认关闭。当全局 Laya 关闭或暂不可用时，开启后仍允许按克制的低频率（talk_value 上限 0.15）触发自然看群；关闭则仅在 Laya 在线把关时启用自然看群。",
+        "hint": "默认关闭。未启用 Laya 接话判断时，打开此项可按群聊自然活跃度低频看群，活跃度最高按 0.15 计算。已启用但本轮判断失败时，单靠自然看群不会发言。",
         "type": "bool",
         "default": false
       },
       "group_talk_value": {
         "description": "群聊自然活跃度（talk_value）",
-        "hint": "默认 0.0（关闭自然概率看群，保持原有触发策略不变）。设为 0.0–1.0（常用档位：0.15 安静 / 0.35 适中 / 0.60 活跃）后，按 talk_value² 概率触发自然查看并配合轮数还债与静默预测接话。",
+        "hint": "控制无人点名时主动看群的频率。设为 0 可关闭自然看群。查看概率为活跃度的平方，例如 0.1 约为 1%，看过后仍可保持安静。点名、续话和 AstrBot 主动回复各自独立。",
         "type": "float",
         "default": 0.0,
         "min": 0.0,
@@ -1486,7 +1517,7 @@
       },
       "tool_result_compaction_preset": {
         "description": "工具结果折叠预设档位",
-        "hint": "默认 off（保持原有独立开关行为）；选择 conservative_lossless 时自动采用 3500 字高阈值与 800 字无损可回查折叠，并配合 companion_v2_read_tool_result 随时按句柄回读原文。",
+        "hint": "保守档仅为未配置的项目提供默认值（开启、3500 字阈值、800 字上限）。已保存的独立开关与字数设置优先。请在陪伴小屋核对实际值。",
         "type": "string",
         "options": [
           "off",
@@ -1644,6 +1675,7 @@
         "default": 32,
         "min": 1,
         "max": 300,
+        "config_view": "陪伴小屋",
         "invisible": true
       },
       "forward_max_depth": {
@@ -1651,6 +1683,7 @@
         "hint": "结构上限为 4，只能收紧不能放宽。已落库的转发事件不受影响，仍可正常读取。",
         "type": "int",
         "default": 4,
+        "config_view": "陪伴小屋",
         "invisible": true
       },
       "forward_max_forwards": {
@@ -1658,6 +1691,7 @@
         "hint": "结构上限为 4，只能收紧不能放宽。已落库的转发事件不受影响，仍可正常读取。",
         "type": "int",
         "default": 4,
+        "config_view": "陪伴小屋",
         "invisible": true
       },
       "forward_parse_nested": {
@@ -1665,6 +1699,7 @@
         "hint": "关闭后保留嵌套转发占位，不读取其内部节点。",
         "type": "bool",
         "default": true,
+        "config_view": "陪伴小屋",
         "invisible": true
       }
     }
@@ -1680,6 +1715,10 @@
         "type": "bool",
         "default": true,
         "search_aliases": [
+          "多图压缩",
+          "图片压缩",
+          "多图清晰度",
+          "视觉压缩",
           "多图分层衰减",
           "多图清晰度衰减",
           "视觉预算",
@@ -1713,6 +1752,7 @@
     "description": "天气数据源（由陪伴小屋管理）",
     "hint": "在陪伴小屋的天气感知区管理数据源、专属 API Host 和 JWT/API Key，或填写 Ed25519 私钥与凭据/项目 ID 自动签发；凭据不进入角色配置导出。",
     "type": "object",
+    "config_view": "陪伴小屋",
     "invisible": true,
     "items": {
       "provider": {
@@ -1774,6 +1814,7 @@
     "description": "服务余额（由陪伴小屋管理）",
     "hint": "仅保存由管理员在「陪伴小屋 → 此刻，对话能读到什么 → 余额感知」配置的 NewAPI 或高级脚本来源。敏感令牌不会由页面回显。",
     "type": "object",
+    "config_view": "陪伴小屋",
     "invisible": true,
     "items": {
       "url": {
@@ -1972,6 +2013,7 @@
   "native_v2": {
     "description": "原生扩展配置（由陪伴小屋管理）",
     "hint": "由「陪伴小屋 → 模型与连接 → 生图模型」及「产出 → 本地与工具后端」统一维护。",
+    "config_view": "陪伴小屋",
     "invisible": true,
     "type": "object",
     "items": {
@@ -2033,12 +2075,14 @@
   },
   "mobile": {
     "description": "移动端位置隐私选项",
-    "hint": "控制私聊中手机位置信息的展示精度。默认仅传入脱敏地点与行政区，不暴露精确经纬度；群聊始终强制屏蔽。",
+    "hint": "旧版位置隐私设置保留原值。当前权限由陪伴小屋的手机端连接管理。",
+    "config_view": "陪伴小屋",
+    "invisible": true,
     "type": "object",
     "items": {
       "allow_prompt_coordinates": {
         "description": "私聊允许传入精确坐标与轨迹",
-        "hint": "仅对私聊主人本人窗口生效（群聊始终强制关闭）。默认关闭；开启后在用户主动开启精确位置上报时，允许在私聊提示词中附带经纬度、精度、速度/航向与最近轨迹摘要。",
+        "hint": "旧键不再控制运行权限。请在手机端连接核对当前设置。默认关闭，群聊始终屏蔽。",
         "type": "bool",
         "default": false
       }

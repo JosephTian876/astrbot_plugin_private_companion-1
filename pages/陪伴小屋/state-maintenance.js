@@ -8,7 +8,7 @@ window.CompanionStateMaintenance = (() => {
   const scheduleModes={continuous:"连续日程（HDSI）",orchestrated:"日程编排"};
   const timezoneSuggestions=["Asia/Shanghai","Asia/Tokyo","Asia/Hong_Kong","Asia/Singapore","Europe/London","America/New_York","America/Los_Angeles","UTC"];
   const stateInjectionModes={full:"完整状态（含数值与时间线 · 默认）",feeling_only:"仅带当前感受（省略数值与数值说明）"};
-  const stateProjectionStyles={structured:"结构化状态（默认）",embodied_prose:"自然体感描写"};
+  const stateProjectionStyles={structured:"结构化状态（默认）",embodied_prose:"第一人称体感短语"};
   const replyCycleHintModes={default:"保留默认（角色阶段偏好 + 内置阶段建议）",phase_preference:"仅用角色阶段偏好（省略内置阶段建议）",off:"关闭额外阶段建议（仅保留当前感受）"};
   const planningDensities={sparse:"简约留白（1–3 项）",balanced:"均衡日常（4–6 项）",full_day:"充实全天（6–10 项）"};
   const backgroundGateEngines={auto_jev:"自动优先 Laya JEV",llm:"轻量 LLM 辅助",rules_only:"仅本地规则"};
@@ -39,7 +39,7 @@ window.CompanionStateMaintenance = (() => {
       help:"后台状态刷新带入的对话总字数上限；安全上限 20000 字，0 表示跳过对话背景。"},
     reply_state_injection_mode:{label:"普通私聊状态注入模式",type:"select",choices:stateInjectionModes,
       help:"控制普通私聊读取角色状态的方式：完整状态含数值与时间线；仅带当前感受只注入清醒/休息状态、主观心情、体感与有效症状，自动省略情绪与睡眠数值及说明，不影响阅读记录与日记。"},
-    state_projection_style:{label:"普通私聊状态表达方式",type:"select",choices:stateProjectionStyles,
+    state_projection_style:{label:"状态融入对话的方式",type:"select",choices:stateProjectionStyles,
       help:"结构化状态保留各项状态数据；自然体感描写会将可表达状态压缩成角色自己的简短身体感受与心绪，不公开原始数值。"},
     proactive_state_injection_mode:{label:"主动联系状态注入模式",type:"select",choices:stateInjectionModes,
       help:"控制主动联系读取角色状态的方式：仅带当前感受自动省略精力、四轴情绪数值与睡眠压力数值，后台状态维护仍使用完整数值。"},
@@ -865,7 +865,7 @@ window.CompanionStateMaintenance = (() => {
     planning_density:["每日日程密度","每天安排几项","日程条数","均衡日常","简约留白","充实全天"],
     planning_weekly_schedule:["课表","课程表","固定排班","节次模板","单双周","逐日覆盖","临时停课","换班"],
     reply_state_injection_mode:["私聊状态注入","仅带当前感受","feeling_only","状态仅感受","省略情绪数值"],
-    state_projection_style:["状态表达方式","体感状态描写","自然体感","状态融入","第一人称体感短语","embodied_prose"],
+    state_projection_style:["普通私聊状态表达方式","自然体感描写","状态表达方式","体感状态描写","自然体感","状态融入","第一人称体感短语","结构化字段（经典）","状态投影","embodied_prose"],
     proactive_state_injection_mode:["主动状态注入","主动联系仅带当前感受","主动仅带当前感受","proactive feeling_only"],
     reply_cycle_hint_mode:["普通聊天阶段表达建议","聊天阶段建议","周期阶段建议","仅用角色阶段偏好","关闭额外阶段建议","phase_preference"],
     background_gate_engine:["后台预筛","智能预筛","状态预筛","后台状态维护预筛","预筛引擎","Laya","JEV","Laya JEV","决策模型","寒暄过滤","治理与维护"],
@@ -881,6 +881,43 @@ window.CompanionStateMaintenance = (() => {
   const SEARCH_CANONICAL_SECTION_OVERRIDES={
     background_gate_engine:"home",
   };
+  function planningSearchFields() {
+    const annual = "planning_annual_calendars[]";
+    const rows = [
+      ...(window.CompanionWeeklySchedule?.searchFields?.() || []),
+      {pattern: annual + ".year", label:"年份", sectionTitle:"年度日历"},
+      ...ANNUAL_SECTIONS.flatMap(section => section.fields.map(({name, label}) => ({
+        pattern: `${annual}.${section.key}[].${name}`, sectionTitle:section.title, label:section.title + label,
+      }))),
+    ];
+    return rows.map(({pattern, sectionTitle, label, aliases=[]}) => {
+      const field=pattern.replaceAll("[]", "");
+      return {
+        group:"role.state", groupTitle:"角色状态", section:"planning", sectionTitle,
+        field, path:"role.state."+field, indexedPath:pattern, label,
+        help:`${sectionTitle} · ${label}。按条目位置查看，缺少条目时可自行添加。`,
+        aliases:[field, field.split(".").pop(), ...aliases],
+      };
+    });
+  }
+  function planningSearchTarget(settings, key) {
+    if (!key) return null;
+    if (key.startsWith("planning_weekly_schedule."))
+      return window.CompanionWeeklySchedule?.searchTarget?.(settings?.planning_weekly_schedule, key);
+    const annual = /^planning_annual_calendars\[(\d*)\]\.(?:(\w+)\[(\d*)\]\.)?(\w+)$/.exec(key);
+    if (!annual) return null;
+    const [,index,group,row,name]=annual;
+    const model=annualCalendars(settings?.planning_annual_calendars);
+    if(!model)return {selector:'[data-state-field="planning_annual_calendars"]',hint:"请先核对年度日历的原始数据。"};
+    const i=index||"0", r=row||"0", year=model.calendars[i];
+    if(!year)return {selector:'[data-state-annual-action="add-year"]',hint:"未找到这个年份，请先核对年份列表。"};
+    if(group&&!year[group]?.[r])return {
+      selector:`[data-state-annual-action="add-row"][data-state-annual-index="${i}"][data-state-annual-group="${group}"]`,
+      hint:"这个年份尚无对应条目，请先添加。",
+    };
+    const path=group?`${i}.${group}.${r}.${name}`:`${i}.year`;
+    return {selector:`[data-state-annual="${path}"]`};
+  }
   function searchEntries() {
     const kinds=CANONICAL_SEARCH_KINDS.filter(kind=>titles[kind]&&groups[kind]);
     const seen=new Set();
@@ -898,10 +935,11 @@ window.CompanionStateMaintenance = (() => {
         });
       }
     }
-    return entries.concat(presentationFields.map(([field,label,help])=>({
+    return entries.concat(planningSearchFields(),presentationFields.map(([field,label,help])=>({
       group:"role.state",groupTitle:"角色状态",field,label,help,
       section:"settings",sectionTitle:titles.settings,sectionCount:kinds.length+1,
     })));
   }
-  return {fields,label,validField,normalized,weatherLocationParts,weatherLocationValue,toggleChecklist,applyAnnualInput,annualAction,snapshot,canAlign,alignment,form,summary,planningSummary,titles,homeFeatures,pendingText,phases,actionSummary,syncDurationPreview,selectPhase,selectCycleView,resetPhase,searchEntries};
+  const fieldChoices=name=>definitions[name]?.choices;
+  return {fields,label,fieldChoices,validField,normalized,weatherLocationParts,weatherLocationValue,toggleChecklist,applyAnnualInput,annualAction,snapshot,canAlign,alignment,form,summary,planningSummary,titles,homeFeatures,pendingText,phases,actionSummary,syncDurationPreview,selectPhase,selectCycleView,resetPhase,searchEntries,planningSearchTarget};
 })();

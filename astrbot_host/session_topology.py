@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import asyncio
 import inspect
 import json
@@ -82,6 +84,8 @@ class SessionTopology:
         self._closed = False
         self._write_lock = asyncio.Lock()
         self._persona_role_snapshot = {}
+        self._selection_revision = 0
+        self._window_revisions = {}
 
     def route(self, umo):
         if not isinstance(umo, str) or len(parts := umo.split(":")) != 3:
@@ -359,11 +363,16 @@ class SessionTopology:
         return names
 
     async def services(self, umo):
-        return await load_session_settings(umo)
+        return await load_session_settings(umo, context=getattr(self.controller, "context", None))
 
     def persona_selection_snapshot(self, umo, account_id):
         """Return the last installed window-to-persona/role mapping."""
-        snapshot = self._persona_role_snapshot.get((umo, account_id))
+        key = (umo, account_id)
+        snapshot = self._persona_role_snapshot.get(key)
+        if key in self._window_revisions:
+            # An explicit reset invalidates both the old window snapshot and
+            # any wildcard fallback until a current selection is verified.
+            return {**(snapshot or {}), "selection_revision": self._window_revisions[key]}
         if snapshot is not None:
             return snapshot
         route = self.route(umo)
@@ -372,6 +381,19 @@ class SessionTopology:
         platform, kind, _peer = route
         native_kind = "FriendMessage" if kind == "private" else "GroupMessage"
         return self._persona_role_snapshot.get((f"{platform}:{native_kind}:*", account_id))
+
+    def invalidate_persona_selection(self, row):
+        key = row["unified_msg_origin"], row["account_id"]
+        self._selection_revision += 1
+        self._window_revisions[key] = self._selection_revision
+        self._persona_role_snapshot.pop(key, None)
+
+    def session_edit_token(self, row):
+        fields = ("session_key", "target_id", "conversation_id", "bot_id", "persona_id",
+                  "persona_override", "llm_enabled", "tts_enabled", "session_enabled")
+        revision = self._window_revisions.get((row["unified_msg_origin"], row["account_id"]), 0)
+        return digest(["session.v1", revision, *(row.get(key) for key in fields),
+                       [item["role_id"] for item in row.get("roles", ())]])
 
     def update_persona_selection_snapshot(self, umo, account_id, bot_id, persona_id, role_id, conversation_id,
                                           *, override=False):
@@ -457,6 +479,7 @@ class SessionTopology:
             key = (umo, target.account_id)
             if key in self._persona_role_snapshot:
                 continue
+            revision = self._window_revisions.get(key)
             candidates = [item for item in mappings if item.bot_id == target.bot_id]
             override_lookup = getattr(self.controller.native_types, "session_persona_override_lookup", None)
             try:
@@ -468,6 +491,8 @@ class SessionTopology:
                     # A single registered mapping is not a native persona choice.
                     selected = await self._selected_native_persona(umo, None)
             except TaskError:
+                continue
+            if revision != self._window_revisions.get(key) or key in self._persona_role_snapshot:
                 continue
             mapping = find_persona_mapping(candidates, target.bot_id, selected)
             if mapping is None:
@@ -694,6 +719,7 @@ class SessionTopology:
     async def inventory_report(self, *, settings=None, scope_kind=None, include_unmanaged=False):
         # Discovery needs unbound windows even when normalized runtime settings
         # supply the account and persona mappings. Startup still limits its inventory.
+        revision = self._selection_revision
         managed_only = settings is not None and not include_unmanaged
         accounts, configured = self.accounts(settings), self.configured(settings)
         if scope_kind is not None:
@@ -706,7 +732,7 @@ class SessionTopology:
         if len(native) > 32:
             # One bulk settings read replaces up to one database query per
             # window when a large directory is scanned.
-            await warm_session_settings()
+            await warm_session_settings(getattr(self.controller, "context", None))
         telegram_instances = {row["platform_id"] for row in accounts if row.get("platform_name") == "telegram"}
         observed = {}
         observed_only = set()
@@ -764,10 +790,14 @@ class SessionTopology:
                                    for row in mappings if row.get("bot_id") == binding["bot_id"]]})
         targets = sorted(result, key=lambda row: (not row["managed"], row["platform_id"], row["account_id"], row["session_key"]))
         complete = not issues
+        if revision != self._selection_revision:
+            raise TaskError("account_session_changed", "a window changed during directory refresh")
         self._publish_persona_role_snapshot(targets, complete=complete, scope_kind=scope_kind)
         snapshot_settings = settings if settings is not None else (
             self.controller.settings if self.controller._multi_host else None)
         await self._seed_configured_persona_snapshot(snapshot_settings, scope_kind=scope_kind)
+        if revision != self._selection_revision:
+            raise TaskError("account_session_changed", "a window changed during directory refresh")
         return {"targets": targets, "complete": complete, "issues": self._unique_issues(issues)}
 
     def local_report(self, *, settings=None, scope_kind=None):
@@ -958,10 +988,20 @@ class SessionTopology:
                 "persona_id": selected, "persona_override": services.get("persona_id") or "",
                 "persona_source": persona_source,
                 "llm_enabled": services.get("llm_enabled", True),
+                "tts_enabled": services.get("tts_enabled", True),
                 "session_enabled": services.get("session_enabled", True),
                 "persona_pinned": bool(binding and not self.controller._multi_host),
                 "roles": roles})
+            result[-1]["edit_token"] = self.session_edit_token(result[-1])
         return result
 
     async def select(self, session_key):
-        return next((row for row in await self.inventory() if row["session_key"] == session_key), None)
+        rows = await self.inventory()
+        selected = next((row for row in rows if row["session_key"] == session_key), None)
+        if selected and selected.get("native"):
+            origin = selected.get("unified_msg_origin")
+            if not origin or not selected.get("account_id") or selected.get("details_available") is False:
+                raise TaskError("account_session_unavailable", "native session details are unavailable")
+            if any(row is not selected and row.get("unified_msg_origin") == origin for row in rows):
+                raise TaskError("account_session_ambiguous", "this origin is shared by multiple accounts")
+        return selected

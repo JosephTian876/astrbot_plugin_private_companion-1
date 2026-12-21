@@ -500,6 +500,7 @@ window.CompanionDecisionPage = (() => {
       if (view === "laya") continue;
       if (filterSet && !filterSet.has(view)) continue;
       const panel = root.querySelector?.(`[data-decision-panel="${view}"]`);
+      if (view === "guard" && !filterSet && panel?.firstElementChild) continue;
       if (panel) panel.innerHTML = panelMarkup(view);
     }
     const current = root.querySelector?.("[data-decision-current]");
@@ -523,6 +524,7 @@ window.CompanionDecisionPage = (() => {
 
   function setView(view) {
     if (!views.some(([id]) => id === view) || !root) return false;
+    const enteringGuard = view === "guard" && activeView !== view;
     activeView = view;
     root.dataset.activeView = view;
     for (const button of root.querySelectorAll?.("[data-decision-tab]") || []) {
@@ -560,11 +562,11 @@ window.CompanionDecisionPage = (() => {
         });
       }
     }
-    if (view === "guard" && harassmentApplies()) void loadHarassment();
+    if (enteringGuard && harassmentApplies()) void loadHarassment();
     window.CompanionReplyPage?.setDecisionView?.(view);
     const groupEditor = root.querySelector?.("#groupParticipationConfigWorkspace")?.companionConfigEditor;
     const groupSections = view === "safety" ? ["joke_guard"]
-      : view === "group" ? ["topics", "atmosphere", "repeat", "history"] : [];
+      : view === "group" ? ["direct_address", "topics", "atmosphere", "repeat", "history"] : [];
     groupEditor?.setVisibleGroups?.(groupSections, groupSections[0] || "");
     renderPanels();
     return true;
@@ -572,8 +574,8 @@ window.CompanionDecisionPage = (() => {
 
   function requestViewSwitch(view) {
     if (!view) return;
-    if (activeView === "laya" && view !== "laya"
-      && window.CompanionLayaControlCenter?.isDirty?.()
+    if (activeView !== view && ((activeView === "laya" && window.CompanionLayaControlCenter?.isDirty?.())
+      || (activeView === "guard" && isDirty()))
       && typeof window.navigate === "function") {
       void window.navigate("manage", "decision", view);
       return;
@@ -707,18 +709,87 @@ window.CompanionDecisionPage = (() => {
       max: "split_max", unit: "条", seconds: true},
   ];
   const guardTabs = [["detect", "拦截判断"], ["action", "拦截处置"], ["list", "黑名单管理"]];
-  const guardField = (key, label, type, draft, extra = "") => {
-    const value = draft[key];
-    if (type === "bool") return `<label class="guard-check"><input type="checkbox" data-guard-field="${key}" ${value ? "checked" : ""} ${extra}>${label}</label>`;
-    if (type === "number") return `<label>${label}<input type="number" data-guard-field="${key}" value="${guardEscape(value)}" ${extra}></label>`;
-    if (type === "select") {
-      return `<label>${label}<select data-guard-field="${key}" ${extra}>${["silent", "text"].map(item =>
-        `<option value="${item}" ${value === item ? "selected" : ""}>${item === "silent" ? "静默不回复" : "回一句固定话"}</option>`).join("")}</select></label>`;
-    }
-    if (type === "textarea") return `<label class="guard-wide">${label}<textarea rows="3" data-guard-field="${key}" ${extra}>${guardEscape(value)}</textarea></label>`;
-    return `<label class="guard-wide">${label}<input type="text" data-guard-field="${key}" value="${guardEscape(value)}" ${extra}></label>`;
+  const guardInputs = {
+    detect: [
+      ["keywords_strong", "强词（命中直接拉黑）", "textarea", ["强关键词"]],
+      ["keywords_weak", "弱词（命中先冷却）", "textarea", ["弱关键词", "关键词", "keywords"]],
+      ["keyword_regex", "正则（可选）", "text", ["关键词正则", "正则表达式"]],
+      ["judge_enabled", "语义判断模型（Laya / JEV 四类边界分诊，可选）", "bool"],
+      ["judge_threshold", "语义分诊判定灵敏度（0.05–0.99，默认 0.70）", "number"],
+      ["model_tag_enabled", "采用回复模型的边界标签", "bool", ["模型输出标签", "模型边界标签", "pc_boundary_flag"],
+        "开启防骚扰后，允许模型在私聊回复中标记越界情况。试运行时只记录。"],
+    ],
+    action: [
+      ["dry_run", "试运行（只记录，不真正拦截）", "bool", ["试运行", "仅记录"]],
+      ["cooldown_seconds", "冷却时长（秒）", "number", ["冷却时间"]],
+      ["auto_block_hours", "自动拉黑（小时，0=永久）", "number", ["自动拦截时长"]],
+      ["strike_block_at", "第几次命中升级为拉黑", "number", ["拉黑次数"]],
+      ["strike_permanent_at", "第几次命中升级为永久", "number", ["永久拉黑次数"]],
+      ["strike_decay_hours", "命中次数重置（小时）", "number", ["命中次数衰减"]],
+      ["notice_mode", "被拦时", "select", ["拦截提示方式", "静默不回复", "回一句固定话"]],
+      ["notice_text", "固定话术", "textarea", ["拦截提示语", "notice"], "选择「回一句固定话」后生效。"],
+      ["notice_cooldown_hours", "拦截提示最短间隔（小时）", "number", ["通知冷却", "提示冷却"],
+        "选择「回一句固定话」后生效。0 表示不限制提示间隔。"],
+      ["exempt_admins", "豁免指定用户", "bool", ["防骚扰豁免"]],
+      ["exempt_ids", "豁免用户 ID（逗号或换行）", "textarea", ["豁免用户列表"], "启用「豁免指定用户」后生效。"],
+      ["audit_retention_days", "拦截记录保留天数", "number", ["审计保留天数", "防骚扰记录保留时间"],
+        "1–365 天，最多保留最近 300 条。到期后不再展示或导出，下次记录时清理。"],
+    ],
   };
+  const guardLimits = {
+    audit_retention_days: [1, 365], judge_threshold: [0.05, 0.99], cooldown_seconds: [30, 86400], auto_block_hours: [0, 8760],
+    strike_block_at: [1, 10], strike_permanent_at: [1, 12], strike_decay_hours: [1, 720], notice_cooldown_hours: [0, 168],
+    rate_window_seconds: [10, 86400], burst_window_seconds: [2, 120], rate_max_messages: [2, 500], link_max: [1, 50],
+  };
+  const guardFields = new Map([["enabled", {label: "启用防骚扰", section: "detect", type: "bool"}]]);
+  for (const [section, inputs] of Object.entries(guardInputs)) {
+    for (const [field, label, type, aliases, help] of inputs) guardFields.set(field, {label, section, type, aliases, help});
+  }
+  for (const item of guardDetectors) {
+    const spec = {section: "detect", help: item.hint};
+    guardFields.set(item.key, {...spec, label: item.label, type: "bool"});
+    guardFields.set(item.window, {...spec, label: item.label + " · 窗口（秒）", type: "number",
+      aliases: item.window === "rate_window_seconds" ? ["window_seconds", "刷屏时间窗口"] : []});
+    guardFields.set(item.max, {...spec, label: item.label + " · 上限（" + item.unit + "）", type: "number",
+      aliases: item.max === "rate_max_messages" ? ["max_messages", "刷屏消息上限"] : []});
+    guardLimits[item.window] ??= [10, 3600];
+    guardLimits[item.max] ??= [2, 100];
+  }
+  function guardSearchEntries() {
+    const shared = window.CompanionLayaControlCenter?.guardSearchEntries?.() || [];
+    return [...guardFields].map(([field, spec]) => {
+      const laya = shared.find(item => item.group === "decision.harassment" && item.field === field);
+      const aliases = [field, spec.label, ...(laya?.aliases || []), ...(spec.aliases || [])];
+      return {
+        group: "decision.harassment", groupTitle: "决策 · 防骚扰（所有私聊）", section: spec.section,
+        sectionTitle: guardTabs.find(([key]) => key === spec.section)[1], field,
+        label: laya?.label || spec.label, help: spec.help || laya?.help || "本次安装的所有私聊共用这项设置。",
+        aliases: [...new Set([...aliases, ...[field, ...(spec.aliases || [])].filter(name => /^[a-z_]+$/.test(name))
+          .flatMap(name => ["harassment." + name, "decision.harassment." + name])])],
+        location: {next: "manage", tab: "decision", subtab: "guard", decisionView: "guard", root: "#decisionWorkspace",
+          guardTab: spec.section, targetField: field, scopeRequirement: "private",
+          scopeHint: "防骚扰设置由所有私聊共用，请切换到私聊窗口后编辑。"},
+      };
+    });
+  }
+  window.CompanionSearchRegistry?.register?.("decision.harassment", guardSearchEntries);
 
+  function guardField(key, draft, disabled, caption) {
+    const {label, type, help} = guardFields.get(key);
+    const attr = `data-guard-field="${key}" ${disabled}`;
+    const value = draft[key];
+    if (type === "bool") return `<label class="guard-check"><input type="checkbox" ${attr} ${value ? "checked" : ""}>${label}</label>`;
+    if (type === "number") {
+      const [min, max] = guardLimits[key];
+      return `<label>${caption || label}<input type="number" ${attr} aria-label="${label}" value="${guardEscape(value)}"
+        min="${min}" max="${max}" step="${key === "judge_threshold" ? "any" : 1}" required>${help && !caption ? `<small>${help}</small>` : ""}</label>`;
+    }
+    if (type === "select") return `<label>${label}<select ${attr}>${["silent", "text"].map(item =>
+      `<option value="${item}" ${value === item ? "selected" : ""}>${item === "silent" ? "静默不回复" : "回一句固定话"}</option>`).join("")}</select></label>`;
+    const field = type === "textarea" ? `<textarea rows="3" ${attr}>${guardEscape(value)}</textarea>`
+      : `<input type="text" ${attr} value="${guardEscape(value)}">`;
+    return `<label class="guard-wide">${label}${field}${help ? `<small>${help}</small>` : ""}</label>`;
+  }
   function guardMarkup() {
     const data = harassment.data;
     /* 三态分开写：不适用于当前作用域、正在读、读失败。第一种是说明文字，
@@ -743,41 +814,21 @@ window.CompanionDecisionPage = (() => {
         <strong>暂时无法读取防骚扰设置</strong><p>${guardEscape(harassment.notice || "请稍后重试。")}</p>
       <button type="button" class="button small" data-guard-retry>重试</button></div>`;
     }
-    const disabled = harassment.busy ? "disabled" : "";
+    const disabled = harassment.busy || harassment.loading ? "disabled" : "";
     const tabs = guardTabs.map(([id, label]) => `<button type="button" class="section-chip${harassment.tab === id ? " is-active" : ""}"
       data-guard-tab="${id}" aria-pressed="${harassment.tab === id}">${label}</button>`).join("");
     let body = "";
-    if (harassment.tab === "detect") {
-      const keyword = `<div class="guard-settings">
-        ${guardField("keywords_strong", "强词（命中直接拉黑）", "textarea", draft, disabled)}
-        ${guardField("keywords_weak", "弱词（命中先冷却）", "textarea", draft, disabled)}
-        ${guardField("keyword_regex", "正则（可选）", "text", draft, disabled)}
-        ${guardField("judge_enabled", "语义判断模型（Laya / JEV 四类边界分诊，可选）", "bool", draft, disabled)}
-        ${guardField("judge_threshold", "语义分诊判定灵敏度（0.05–0.99，默认 0.70）", "number", { ...draft, judge_threshold: draft.judge_threshold ?? 0.7 }, `${disabled} min="0.05" max="0.99" step="0.01"`)}
-        ${guardField("model_tag_enabled", "模型输出标签（预留，当前版本未接入）", "bool", draft, "disabled")}
-      </div>
-      <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含防骚扰边界语义分诊）现已汇总至「Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-decision-open="laya">前往控制中心 ›</button></aside>
+    if (guardInputs[harassment.tab]) {
+      body = `<div class="guard-settings">${guardInputs[harassment.tab].map(([key]) => guardField(key, draft, disabled)).join("")}</div>`;
+      if (harassment.tab === "detect") body += `
+      <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>语义分诊也可以在 Laya 控制中心调整。</span></span><button type="button" class="laya-hub-jump-btn" data-decision-open="laya">前往控制中心 ›</button></aside>
       <div class="guard-signals">${guardDetectors.map(item => `<div class="guard-signal">
-        ${guardField(item.key, item.label, "bool", draft, disabled)}
+        ${guardField(item.key, draft, disabled)}
         <small>${item.hint}</small>
         <div class="guard-signal-params">
-          <label>窗口（秒）<input type="number" data-guard-field="${item.window}" value="${guardEscape(draft[item.window])}" ${disabled}></label>
-          <label>上限（${item.unit}）<input type="number" data-guard-field="${item.max}" value="${guardEscape(draft[item.max])}" ${disabled}></label>
+          ${guardField(item.window, draft, disabled, "窗口（秒）")}
+          ${guardField(item.max, draft, disabled, `上限（${item.unit}）`)}
         </div></div>`).join("")}</div>`;
-      body = `${keyword}${body}${keyword ? "" : ""}`;
-    } else if (harassment.tab === "action") {
-      body = `<div class="guard-settings">
-        ${guardField("dry_run", "试运行（只记录，不真正拦截）", "bool", draft, disabled)}
-        ${guardField("cooldown_seconds", "冷却时长（秒）", "number", draft, disabled)}
-        ${guardField("auto_block_hours", "自动拉黑（小时，0=永久）", "number", draft, disabled)}
-        ${guardField("strike_block_at", "第几次命中升级为拉黑", "number", draft, disabled)}
-        ${guardField("strike_permanent_at", "第几次命中升级为永久", "number", draft, disabled)}
-        ${guardField("strike_decay_hours", "命中次数重置（小时）", "number", draft, disabled)}
-        ${guardField("notice_mode", "被拦时", "select", draft, disabled)}
-        ${guardField("notice_text", "固定话术", "textarea", draft, disabled)}
-        ${guardField("exempt_admins", "豁免指定用户", "bool", draft, disabled)}
-        ${guardField("exempt_ids", "豁免用户 ID（逗号或换行）", "textarea", draft, disabled)}
-      </div>`;
     } else {
       const entries = data?.entries || [];
       const rows = entries.length ? entries.map(item => `<tr>
@@ -809,11 +860,15 @@ window.CompanionDecisionPage = (() => {
         </div>
         <textarea class="guard-json" rows="4" data-guard-json placeholder="导出后在这里编辑或粘贴 JSON，再点导入">${guardEscape(harassment.exported || "")}</textarea>`;
     }
+    const count = changedFields().length;
+    const current = data.settings;
+    const seconds = current.cooldown_seconds;
+    const cooldown = seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`;
     return `<div class="guard-panel">
       <div class="decision-stats decision-stats-four">
-        ${stat("总开关", draft.enabled ? "已开启" : "未开启", draft.dry_run ? "试运行中 · 只记录" : "正式拦截")}
-        ${stat("判断", `${guardCount(draft.keywords_strong) + guardCount(draft.keywords_weak)} 词 · ${guardDetectors.filter(item => draft[item.key]).length} 个信号`, "关键词与行为信号并行")}
-        ${stat("处置", draft.dry_run ? "只记录" : `${Math.round(draft.cooldown_seconds / 60)} 分钟冷却`, `第 ${draft.strike_block_at} 次升级拉黑`)}
+        ${stat("总开关", current.enabled ? "已开启" : "未开启", !current.enabled ? "已保存，尚未启用" : current.dry_run ? "试运行中 · 只记录" : "正式拦截")}
+        ${stat("判断", `${guardCount(current.keywords_strong) + guardCount(current.keywords_weak)} 词 · ${guardDetectors.filter(item => current[item.key]).length} 个信号`, "关键词与行为信号并行")}
+        ${stat("处置", current.dry_run ? "只记录" : `${cooldown}冷却`, `第 ${current.strike_block_at} 次升级拉黑`)}
         ${stat("黑名单", `${(data?.entries || []).length} 人`, "在「黑名单管理」里解除")}
       </div>
       <div class="guard-topbar">
@@ -821,8 +876,11 @@ window.CompanionDecisionPage = (() => {
         <label class="guard-master"><input type="checkbox" data-guard-field="enabled" ${draft.enabled ? "checked" : ""} ${disabled}>启用防骚扰</label>
       </div>
       <div class="guard-body">${body}</div>
-      <div class="guard-footer"><button type="button" class="button primary" data-guard-save ${disabled}>保存设置</button>
-        ${harassment.notice ? `<span class="model-notice${harassment.bad ? " error" : ""}">${guardEscape(harassment.notice)}</span>` : ""}</div>
+      <div class="guard-footer">
+        <small>所有私聊共用 · 上方概览显示已保存的设置</small><span data-guard-dirty aria-live="polite">${count ? `${count} 项未保存` : ""}</span>
+        <button type="button" class="button small" data-guard-reload ${disabled}>重新读取</button>
+        <button type="button" class="button primary" data-guard-save ${count ? disabled : "disabled"}>保存设置</button>
+        <span data-guard-notice class="model-notice${harassment.bad ? " error" : ""}" role="${harassment.bad ? "alert" : "status"}">${guardEscape(harassment.notice)}</span></div>
     </div>`;
   }
 
@@ -832,6 +890,7 @@ window.CompanionDecisionPage = (() => {
     invalid_response: "返回数据不完整，请刷新页面后核对。",
     request_failed: "请求未成功完成，请稍后重试。",
     harassment_config_invalid: "防骚扰设置未通过校验，请核对参数与关键词格式。",
+    harassment_settings_conflict: "防骚扰设置已被其他操作修改，草稿仍保留。请核对后重新读取。",
     harassment_entry_invalid: "黑名单条目信息不完整或格式无效，请检查窗口、用户 ID 与时长。",
     harassment_export_invalid: "导出请求无效，请刷新页面后重试。",
     harassment_import_invalid: "导入的防骚扰 JSON 无效，请核对文件结构后再试。",
@@ -847,9 +906,11 @@ window.CompanionDecisionPage = (() => {
   }
 
   async function guardRequest(method, path, body) {
+    const ticket = harassmentTicket, base = harassment.endpoint;
     const bridge = window.CompanionProduct?.bridgeNow?.() || await window.CompanionProduct?.bridgeFor?.();
+    if (!guardLive(ticket, base) || !harassmentApplies()) throw new Error("编辑对象已变更");
     if (!bridge) throw Object.assign(new Error("bridge_unavailable"), {code: "bridge_unavailable"});
-    const endpoint = harassment.endpoint + path;
+    const endpoint = base + path;
     const response = method === "GET" ? await bridge.apiGet(endpoint) : await bridge.apiPost(endpoint, body);
     /* 失败回执有两层要认。
      *   1. 信封本身就是失败：{"status":"error","message":…}，带 data 或不带都算。
@@ -876,6 +937,9 @@ window.CompanionDecisionPage = (() => {
 
   function resetHarassment(nextEndpoint = "") {
     harassmentTicket += 1;
+    harassment.tab = "detect";
+    harassment.manual = {scope: "", user: "", hours: 24};
+    harassment.exported = "";
     harassment.endpoint = nextEndpoint;
     harassment.loading = false;
     harassment.busy = false;
@@ -890,27 +954,55 @@ window.CompanionDecisionPage = (() => {
     return ticket === harassmentTicket && Boolean(root) && root.isConnected !== false && harassment.endpoint === endpoint;
   }
 
-  function guardAdopt(snapshot) {
-    harassment.data = snapshot;
-    harassment.draft = {...snapshot.settings};
+  function guardChanges() {
+    if (!harassment.data || !harassment.draft) return {};
+    return Object.fromEntries(Object.entries(harassment.draft).filter(([name, value]) =>
+      guardFields.has(name) && value !== harassment.data.settings[name]));
+  }
+  const changedFields = () => Object.keys(guardChanges()).map(name => guardFields.get(name).label);
+  const isDirty = () => harassment.busy || changedFields().length > 0;
+  function discardChanges() {
+    if (harassment.busy) return false;
+    harassment.draft = harassment.data ? {...harassment.data.settings} : null;
+    harassment.notice = "";
+    harassment.bad = false;
+    renderPanels(["guard"]);
+    return true;
+  }
+  function selectGuardTab(tab) {
+    if (!guardTabs.some(([id]) => id === tab) || harassment.tab === tab) return;
+    harassment.tab = tab;
+    renderPanels(["guard"]);
+  }
+  function guardAdopt(snapshot, submitted) {
+    const {settings, edit_token: version} = snapshot;
+    const invalid = !settings || typeof settings !== "object" || Array.isArray(settings)
+      || !Array.isArray(snapshot.entries) || (snapshot.audit !== undefined && !Array.isArray(snapshot.audit))
+      || (submitted && (harassment.data?.edit_token && !version
+        || Object.keys(submitted).some(name => settings[name] !== submitted[name])));
+    if (invalid) throw Object.assign(new Error("invalid_response"), {code: "invalid_response"});
+    // 名单操作只更新目录，未保存的表单必须继续使用开始编辑时的版本。
+    if (!submitted && changedFields().length) {
+      harassment.data = {...snapshot, settings: harassment.data.settings, edit_token: harassment.data.edit_token};
+    } else {
+      harassment.data = snapshot;
+      harassment.draft = {...settings};
+    }
     harassment.missing = false;
   }
 
   async function loadHarassment() {
     const endpoint = harassment.endpoint;
-    if (!endpoint || harassment.loading || harassment.busy) return;
+    if (!endpoint || harassment.loading || isDirty()) return;
     const ticket = ++harassmentTicket;
     harassment.loading = true;
     harassment.notice = "";
     harassment.missing = false;
-    /* 重试期间要回到「正在读取」，不能继续挂着上一次的失败文案。 */
     harassment.bad = false;
     renderPanels(["guard"]);
     try {
       const snapshot = await guardRequest("GET", "");
-      if (!guardLive(ticket, endpoint)) return;
-      guardAdopt(snapshot);
-      harassment.bad = false;
+      if (guardLive(ticket, endpoint)) guardAdopt(snapshot);
     } catch (error) {
       if (!guardLive(ticket, endpoint)) return;
       harassment.bad = true;
@@ -919,37 +1011,73 @@ window.CompanionDecisionPage = (() => {
         ? "该页只对私聊窗口生效，当前插件版本也可能没有提供这组接口。"
         : "读取防骚扰设置失败：" + guardErrorText(error);
     } finally {
-      if (!guardLive(ticket, endpoint)) return;
-      harassment.loading = false;
-      renderPanels(["guard"]);
+      if (guardLive(ticket, endpoint)) {
+        harassment.loading = false;
+        renderPanels(["guard"]);
+      }
     }
   }
 
   async function guardMutate(path, body, done) {
     const endpoint = harassment.endpoint;
-    if (!endpoint || harassment.busy) return;
-    const ticket = harassmentTicket;
+    if (!endpoint || !harassmentApplies() || harassment.busy || harassment.loading) return false;
+    const ticket = ++harassmentTicket;
     harassment.busy = true;
     harassment.notice = "正在处理…";
     renderPanels(["guard"]);
     try {
       const snapshot = await guardRequest("POST", path, body);
-      if (!guardLive(ticket, endpoint)) return;
-      guardAdopt(snapshot);
+      if (!guardLive(ticket, endpoint)) return false;
+      guardAdopt(snapshot, path === "/settings" ? body.changes : null);
       harassment.notice = done || "已保存。";
       harassment.bad = false;
+      return true;
     } catch (error) {
-      if (!guardLive(ticket, endpoint)) return;
+      if (!guardLive(ticket, endpoint)) return false;
       harassment.bad = true;
       harassment.notice = "操作失败：" + guardErrorText(error);
+      return false;
     } finally {
-      if (!guardLive(ticket, endpoint)) return;
-      harassment.busy = false;
-      renderPanels(["guard"]);
+      if (guardLive(ticket, endpoint)) {
+        harassment.busy = false;
+        renderPanels(["guard"]);
+      }
     }
   }
 
-  const saveHarassment = () => guardMutate("/settings", {changes: harassment.draft}, "防骚扰设置已保存。");
+  async function saveBeforeLeave() {
+    if (harassment.busy || harassment.loading) return {error: "正在处理防骚扰设置，请稍后再试。"};
+    const changes = guardChanges();
+    if (!Object.keys(changes).length) return true;
+    for (const [field, value] of Object.entries(changes)) {
+      const spec = guardFields.get(field);
+      if (spec.type !== "number") continue;
+      const [min, max] = guardLimits[field];
+      const integral = field !== "judge_threshold";
+      if (Number.isFinite(value) && value >= min && value <= max && (!integral || Number.isInteger(value))) continue;
+      harassment.notice = `${spec.label}需要填写 ${min}–${max} 之间的${integral ? "整数" : "数值"}。`;
+      harassment.bad = true;
+      harassment.tab = spec.section;
+      renderPanels(["guard"]);
+      root?.querySelector?.(`[data-guard-field="${field}"]`)?.focus?.();
+      return {error: harassment.notice};
+    }
+    const body = {changes};
+    if (harassment.data.edit_token) body.edit_token = harassment.data.edit_token;
+    const saved = await guardMutate("/settings", body, "防骚扰设置已保存。");
+    return saved ? true : {error: harassment.notice || "编辑对象已变更，请重新核对防骚扰设置。"};
+  }
+
+  async function reloadGuard() {
+    if (harassment.busy || harassment.loading) return;
+    const ticket = harassmentTicket, endpoint = harassment.endpoint;
+    if (isDirty()) {
+      const confirmed = await window.CompanionConfirm?.({title: "重新读取防骚扰设置", danger: true,
+        message: "重新读取会放弃这张卡片中未保存的修改。", confirmText: "放弃并重新读取", cancelText: "继续编辑"});
+      if (!confirmed || !guardLive(ticket, endpoint) || !discardChanges()) return;
+    }
+    return loadHarassment();
+  }
 
   function onGuardInput(event) {
     const field = event.target?.dataset?.guardField;
@@ -962,17 +1090,24 @@ window.CompanionDecisionPage = (() => {
       harassment.exported = event.target.value;
       return;
     }
-    if (!field) return;
-    harassment.draft ||= {};
-    if (event.target.type === "checkbox") harassment.draft[field] = !!event.target.checked;
-    else if (event.target.type === "number") harassment.draft[field] = Number(event.target.value);
-    else harassment.draft[field] = event.target.value;
+    const spec = guardFields.get(field);
+    if (!spec || !harassment.draft || harassment.busy || harassment.loading) return;
+    const input = event.target;
+    harassment.draft[field] = spec.type === "bool" ? !!input.checked
+      : spec.type === "number" && input.value !== "" ? Number(input.value) : input.value;
+    const count = changedFields().length;
+    const save = root?.querySelector?.("[data-guard-save]");
+    if (save) save.disabled = !count;
+    const status = root?.querySelector?.("[data-guard-dirty]");
+    if (status) status.textContent = count ? `${count} 项未保存` : "";
+    const feedback = root?.querySelector?.("[data-guard-notice]");
+    if (feedback && !harassment.bad) feedback.textContent = "";
   }
-
   function onGuardClick(event) {
     const tab = event.target?.closest?.("[data-guard-tab]");
-    if (tab) { harassment.tab = tab.dataset.guardTab; renderPanels(["guard"]); return; }
-    if (event.target?.closest?.("[data-guard-save]")) { void saveHarassment(); return; }
+    if (tab) { selectGuardTab(tab.dataset.guardTab); return; }
+    if (event.target?.closest?.("[data-guard-save]")) { void saveBeforeLeave(); return; }
+    if (event.target?.closest?.("[data-guard-reload]")) { void reloadGuard(); return; }
     if (event.target?.closest?.("[data-guard-retry]")) { void loadHarassment(); return; }
     const unblock = event.target?.closest?.("[data-guard-unblock]");
     if (unblock) {
@@ -1096,5 +1231,6 @@ window.CompanionDecisionPage = (() => {
     groupMasterSnapshot = null;
   }
 
-  return {mount, unmount, setView, currentView: () => activeView, updateReplyStatus, updateParticipationStatus, VALID_VIEWS};
+  return {mount, unmount, setView, currentView: () => activeView, updateReplyStatus, updateParticipationStatus,
+    guardSearchEntries, selectGuardTab, changedFields, isDirty, saveBeforeLeave, discardChanges, VALID_VIEWS};
 })();

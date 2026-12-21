@@ -49,6 +49,25 @@ def _seconds_ms(value):
     return round(value * 1000) if type(value) in (int, float) and isfinite(value) and value >= 0 else None
 
 
+def _usage_values(inputs, output, cached, creation, *, source, reported_input=None,
+                  reported_output=None, reported_total=None, estimated_output=None,
+                  cache_basis="provider_report"):
+    if inputs is not None and (cached or 0) + (creation or 0) > inputs:
+        cached = creation = None
+    if cached is None and creation is None:
+        cache_basis = "unavailable"
+    total = inputs + output if inputs is not None and output is not None else reported_total
+    availability = {"provider": "reported", "derived": "derived", "estimated": "estimated"}.get(source, "unavailable")
+    return {
+        "input_tokens": inputs, "output_tokens": output, "tokens": total,
+        "reported_input": reported_input, "reported_output": reported_output,
+        "reported_total": reported_total, "estimated_output": estimated_output,
+        "cached_input_tokens": cached, "cache_creation_tokens": creation,
+        "source": source, "availability": availability,
+        "cache_availability": cache_basis, "cost_availability": "unavailable",
+    }
+
+
 def _usage(response):
     """SDK default cache zero is not proof of an explicit provider cache report."""
     usage = _value(response, "usage")
@@ -58,6 +77,24 @@ def _usage(response):
     sdk_cached = _number(_value(usage, "input_cached"))
     output = _number(_value(usage, "output"))
     inputs = other + sdk_cached if other is not None and sdk_cached is not None else None
+    source = _value(usage, "source")
+    if source in ("provider", "estimated", "derived"):
+        # A final normalized receipt covers all stream frames. Raw completion
+        # can still point at an earlier tool chunk with missing or zero usage.
+        reported_input = _number(_value(usage, "reported_input"))
+        reported_output = _number(_value(usage, "reported_output"))
+        estimated = _number(_value(usage, "estimated_output"))
+        if source == "provider":
+            output = reported_output
+        elif source == "estimated":
+            output = estimated
+        return _usage_values(
+            reported_input, output, _number(_value(usage, "reported_cached")),
+            _number(_value(usage, "cache_creation")), source=source,
+            reported_input=reported_input, reported_output=reported_output,
+            reported_total=_number(_value(usage, "reported_total")), estimated_output=estimated,
+        )
+
     cached = creation = None
     for detail in ("prompt_tokens_details", "input_tokens_details"):
         candidate = _number(_value(_value(raw_usage, detail), "cached_tokens"))
@@ -82,6 +119,8 @@ def _usage(response):
     raw_input = _number(_value(raw_usage, "prompt_tokens"))
     if raw_input is None:
         raw_input = _number(_value(raw_usage, "prompt_token_count"))
+        if raw_input is not None:
+            raw_input += _number(_value(raw_usage, "tool_use_prompt_token_count")) or 0
     if raw_input is None:
         raw_input = _number(_value(raw_usage, "input_tokens"))
         if raw_input is not None and (_value(raw_usage, "cache_read_input_tokens") is not None or creation is not None):
@@ -94,26 +133,31 @@ def _usage(response):
         reasoning = _number(_value(raw_usage, "thoughts_token_count"))
         if raw_output is not None:
             raw_output += reasoning or 0
+    raw_total = _number(_value(raw_usage, "total_tokens"))
+    if raw_total is None:
+        raw_total = _number(_value(raw_usage, "total_token_count"))
+    explicit = any(value is not None for value in (raw_input, raw_output, raw_total))
+    source = "provider" if explicit else "unknown"
     if raw_input is not None:
         inputs = raw_input
-    if raw_output is not None:
+    elif not inputs:
+        inputs = None
+    estimated = None
+    if raw_output == 0 and output and _value(response, "tools_call_name"):
+        # Older Gemini streams can carry the final tool estimate only in the SDK.
+        estimated, source = output, "estimated"
+    elif raw_output is not None:
         output = raw_output
-    explicit = raw_input is not None or raw_output is not None
-    reported = explicit or (inputs is not None and output is not None and inputs + output > 0)
-    if not reported:
-        inputs = output = None
-    cache_basis = "provider_report" if cached is not None or creation is not None else "unavailable"
-    if cached is None and sdk_cached is not None and sdk_cached > 0:
+    elif not output:
+        output = None
+    if not explicit and (inputs is not None or output is not None):
+        source = "derived"
+    cache_basis = "provider_report"
+    if cached is None and sdk_cached:
         cached, cache_basis = sdk_cached, "sdk_positive_report"
-    if inputs is not None and (cached is not None and cached > inputs
-            or creation is not None and (cached or 0) + creation > inputs):
-        cached = creation = None
-        cache_basis = "unavailable"
-    return {"input_tokens": inputs, "output_tokens": output,
-            "tokens": inputs + output if inputs is not None and output is not None else None,
-            "cached_input_tokens": cached, "cache_creation_tokens": creation,
-            "availability": "reported" if reported else "unavailable",
-            "cache_availability": cache_basis, "cost_availability": "unavailable"}
+    return _usage_values(inputs, output, cached, creation, source=source, reported_input=raw_input,
+                         reported_output=raw_output, reported_total=raw_total,
+                         estimated_output=estimated, cache_basis=cache_basis)
 
 
 def _tools(toolset):
@@ -578,11 +622,30 @@ def _reconcile_signature_sent_tools(signature: dict, sent_tools: int) -> dict:
 
 
 def _attribute_request(request, response):
-    """Reconcile request signature tool count against observed ``sent_tools`` on the response."""
-    sent_tools = _number(_value(response, "sent_tools"))
+    """Apply only request-scoped public receipt metadata, including a fallback."""
+    for key in ("request_id", "attempt_id"):
+        value = _value(response, key)
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+            request[key] = value
+    for key in ("candidate_tools", "sent_tools"):
+        value = _number(_value(response, key))
+        if value is not None:
+            request[key] = value
+    sent_tools = request.get("sent_tools")
     if sent_tools is not None and isinstance(request.get("signature"), dict):
         request["signature"] = _reconcile_signature_sent_tools(request["signature"], sent_tools)
+    provider = _value(response, "provider_id")
+    if isinstance(provider, str) and provider.strip():
+        request["provider"] = provider
+    model = _value(response, "provider_model")
+    if isinstance(model, str) and model.strip():
+        if re.fullmatch(r"[\w .:/@+_-]{1,160}", model) and "://" not in model:
+            request["provider_model"] = model
+        if isinstance(request.get("signature"), dict):
+            request["signature"] = {**request["signature"], "model_hash": digest(model)}
     return request
+
+
 def _state(event):
     state = event.get_extra(CORE_REPLY_TELEMETRY_EXTRA)
     return state if isinstance(state, dict) else None

@@ -152,6 +152,23 @@ def _preserve_turn_instruction(request, original):
     return replace(request, instruction=original.instruction + ("\n" + additions if additions else ""))
 
 
+def _tool_turn_refresh(tools, spec, prepared, exchanges):
+    """Bind appended owner guidance to this exact locally prepared tool round."""
+    def validate(original, current, previous, fresh):
+        if current is not prepared or fresh != exchanges:
+            return False
+        if len(fresh) > len(previous) and current.instruction.startswith(original.instruction + "\n"):
+            # The gateway already matched all new results to the pending calls.
+            # Other owners must still approve changes to materials or past tools.
+            if (fresh[:len(previous)] == previous
+                    and current.context.materials[:len(original.context.materials)] == original.context.materials):
+                return True
+            current = replace(current, instruction=original.instruction)
+        return tools.validate_owner_refresh(spec.context, spec.request_ref, original, current, previous, fresh)
+
+    return validate
+
+
 def voice_input_text(request):
     current = tuple(material.payload for material in request.context.materials
                     if material.purpose == "current_source")
@@ -795,8 +812,7 @@ class LocalReplyGenerator:
                 generating = session.generate(current, history=history,
                     on_reply_prefix=stream_reply.observe if stream_reply is not None else None,
                     reply_prefix_ready=stream_reply.ready if stream_reply is not None else None,
-                    owner_refresh=(lambda original, request, previous, fresh: tools.validate_owner_refresh(
-                        run.task.spec.context, run.task.spec.request_ref, original, request, previous, fresh)) if tools else None,
+                    owner_refresh=_tool_turn_refresh(tools, run.task.spec, current, history) if tools else None,
                     media_refresh=lambda original, request: self.messages.generated_images.validate_refresh(
                         run.task.spec.request_ref, run.task.spec.context, self.messages.tasks.now(), original, request))
                 try:

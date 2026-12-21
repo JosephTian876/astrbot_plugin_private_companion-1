@@ -504,11 +504,18 @@ def extend_entry(runtime, *, scope, user_id, hours, at=None):
         return {"key": key, **item}
 
 
-def audit(runtime):
+def _recent_audit(stored, settings, now):
+    cutoff = now - settings["audit_retention_days"] * 86400
+    records = [(key, item) for key, item in stored.items()
+               if isinstance(item, dict) and type(item.get("at")) in (int, float) and item["at"] > cutoff]
+    records.sort(key=lambda pair: pair[1]["at"], reverse=True)
+    return dict(records[:MAX_AUDIT])
+
+
+def audit(runtime, *, at=None):
+    """Filter reads without writing from the settings or export endpoints."""
     stored = _read(runtime, AUDIT_KEY, {})
-    items = [item for item in stored.values() if isinstance(item, dict)]
-    items.sort(key=lambda item: item.get("at", 0), reverse=True)
-    return items[:MAX_AUDIT]
+    return list(_recent_audit(stored, read_settings(runtime), now_value(at)).values())
 
 
 def record_audit(runtime, *, scope, user_id, action, reasons, evidence="", at=None):
@@ -524,11 +531,8 @@ def record_audit(runtime, *, scope, user_id, action, reasons, evidence="", at=No
             "reasons": [reason for reason in reasons if reason in REASONS],
             "evidence": str(evidence)[:300],
         }
-        if len(stored) > MAX_AUDIT:
-            ordered = sorted(stored.items(), key=lambda pair: pair[1].get("at", 0))
-            for stale, _ in ordered[:len(stored) - MAX_AUDIT]:
-                stored.pop(stale, None)
-        _write_in_tx(connection, AUDIT_KEY, stored)
+        settings = _normalize_settings(_read_in_tx(connection, SETTINGS_KEY, {}))
+        _write_in_tx(connection, AUDIT_KEY, _recent_audit(stored, settings, now))
 
 
 def strike_for(settings, state, now):

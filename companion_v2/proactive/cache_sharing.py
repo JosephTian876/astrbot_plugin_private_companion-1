@@ -49,6 +49,9 @@ PREFIX_METADATA_NS = "foreground_prefix:v2:"
 LEGACY_PREFIX_METADATA_NS = "foreground_prefix:v1:"
 DEFAULT_CACHE_SHARING_HISTORY_TURNS = 8
 MAX_CACHE_SHARING_HISTORY_TURNS = 24
+MAX_WIRE_MULTI_TURNS = 32
+MAX_WIRE_TURN_CHARS = 16384
+MAX_SHARED_SYSTEM_PREFIX_CHARS = 131072
 MAX_MULTI_TURN_CHARS = 4200
 DEDUP_TIME_WINDOW_SECONDS = 180.0
 UNANSWERED_TIMELINE_GAP_SECONDS = 900.0
@@ -894,7 +897,15 @@ def normalize_multi_turn_messages(turns: Any) -> tuple[tuple[str, str], ...]:
             normalized[-1][1] = normalized[-1][1] + "\n" + text
         else:
             normalized.append([role, text])
-    return tuple((role, text) for role, text in normalized)
+    if len(normalized) > MAX_WIRE_MULTI_TURNS:
+        normalized = normalized[-MAX_WIRE_MULTI_TURNS:]
+    bounded: list[tuple[str, str]] = []
+    for role, text in normalized:
+        if len(text) > MAX_WIRE_TURN_CHARS:
+            trimmed = text[: MAX_WIRE_TURN_CHARS - 1].rstrip()
+            text = (trimmed + "…") if trimmed else text[:MAX_WIRE_TURN_CHARS]
+        bounded.append((role, text))
+    return tuple(bounded)
 
 
 def _parse_iso_preserving_tz(raw: str | None) -> tuple[datetime | None, Any]:
@@ -1026,6 +1037,9 @@ def extract_multi_turn_history(
     for dt, orig_tz, _raw_ts, _priority, _idx, role, clean_text, norm_text in raw_events:
         is_dup = False
         for prev_dt, _prev_tz, prev_role, _prev_text, prev_norm in reversed(deduped[-16:]):
+            # Identical short answers to different questions are separate turns.
+            if role == "user" and prev_role != role:
+                break
             if prev_role != role or prev_norm != norm_text:
                 continue
             if dt is not None and prev_dt is not None:
@@ -1085,25 +1099,37 @@ def extract_multi_turn_history(
     if not staged_turns:
         return ()
 
-    # Keep the most recent contiguous turns within turn and character budgets.
-    # Synthetic silence markers do not consume the real dialogue turn budget.
-    selected: list[tuple[str, str, bool]] = []
-    real_turns_selected = 0
-    remaining = max(200, int(max_chars))
-    for role, text, _dt, is_synthetic in reversed(staged_turns):
-        if not is_synthetic and real_turns_selected >= limit:
+    return _bounded_history(staged_turns, limit, int(max_chars))
+
+
+def _bounded_history(turns, limit, remaining):
+    """Reserve the last real answer before filling the tail with contact messages."""
+    real = [i for i, turn in enumerate(turns) if not turn[3]]
+    anchor = next((i for i in reversed(real) if turns[i][0] == "user"), None)
+    if anchor is not None:
+        real.remove(anchor)
+        real.append(anchor)
+    selected = {}
+    for index in reversed(real[-limit:]):
+        role, text, _, _ = turns[index]
+        # A silence marker is meaningful only between two retained messages.
+        gap = turns[index + 1] if index + 2 in selected and turns[index + 1][3] else None
+        needed = 2 if gap is not None else 1
+        if len(selected) + needed > MAX_WIRE_MULTI_TURNS:
+            if gap is not None and len(selected) + 1 == MAX_WIRE_MULTI_TURNS and len(gap[1]) <= remaining:
+                selected[index + 1] = (gap[0], gap[1])
             break
-        snippet = text if len(text) <= remaining else text[:remaining].rstrip() + "…"
-        if not snippet:
+        if gap is not None:
+            remaining -= len(gap[1])
+        if remaining <= 0:
             break
-        selected.append((role, snippet, bool(is_synthetic)))
-        if not is_synthetic:
-            real_turns_selected += 1
-        remaining -= len(snippet)
-        if remaining <= 40:
-            break
-    selected.reverse()
-    return normalize_multi_turn_messages([(role, text) for role, text, _syn in selected])
+        if len(text) > remaining:
+            text = text[:remaining - 1].rstrip() + "…" if remaining > 1 else text[:1]
+        selected[index] = (role, text)
+        if gap is not None:
+            selected[index + 1] = (gap[0], gap[1])
+        remaining -= len(text)
+    return tuple(selected[index] for index in sorted(selected))
 
 
 def apply_cache_sharing(
@@ -1122,6 +1148,10 @@ def apply_cache_sharing(
     clean_prefix = sanitize_foreground_prefix(shared_system_prefix)
     if not clean_prefix:
         return request
+    if len(clean_prefix) > MAX_SHARED_SYSTEM_PREFIX_CHARS:
+        clean_prefix = clean_prefix[:MAX_SHARED_SYSTEM_PREFIX_CHARS].rstrip()
+        if not clean_prefix:
+            return request
     normalized_turns = normalize_multi_turn_messages(multi_turn_history)
     updated_context = request.context
     updated_user_instruction = request.user_instruction

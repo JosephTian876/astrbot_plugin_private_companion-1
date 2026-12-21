@@ -148,6 +148,13 @@ class NativeImageOwner:
         # ``failed``. Everything else may already be billed and stays ``unknown``.
         state = "failed" if operation["state"] == "prepared" or not unconfirmed else "unknown"
         receipt = dict(operation["receipt"])
+        if operation["state"] == "prepared" and operation["request"].get("envelope", {}).get("extension_request"):
+            # Native dispatch was never entered, even if a route returned incomplete diagnostics.
+            diagnostics = ({"reason": error, "failure_stage": "prepare", "submitted": False,
+                            "may_be_billed": False, "retryable": error in {
+                                "image_provider_stopped", "native_backend_unconfigured",
+                                "native_endpoint_unconfigured", "unsupported_image_operation",
+                            }},)
         if diagnostics:
             receipt["diagnostics"] = [dict(item) for item in diagnostics]
         return self.store.state(scope, operation_id, state, error=error, receipt=receipt or None)

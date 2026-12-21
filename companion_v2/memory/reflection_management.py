@@ -7,6 +7,15 @@ from companion_v2.execution.service import outcome
 
 from .management import MemoryManagement
 from .models import owner_key, text
+from .reflection_jobs import describe_job
+
+MAX_BATCH_ENQUEUE_ITEMS = 20
+
+_FAILURE_STATE_LABELS = {
+    "running": "调用结果待核对",
+    "failed": "整理失败，待处理",
+    "partial": "部分已保存，仍有待处理项",
+}
 
 
 class ReflectionManagement:
@@ -116,3 +125,141 @@ class ReflectionManagement:
             prepared = require(self.prepare_retry(context, batch_id=batch_id, operation_key=operation_key))
             return self.continuations.enqueue(context, self.manager.operator, batch_id=prepared["batch_id"],
                 request_id=request_id)
+
+    def _failure_token(self, context, row, receipts, manifest):
+        return digest([
+            "memory-reflection-failure.v1",
+            self.manager.operator.subject,
+            context.key,
+            row["batch_id"],
+            row["state"],
+            row["updated_at"],
+            row["request_hash"],
+            receipts.get("repair_batch") or "",
+            manifest.get("remaining_sources", 0),
+        ])
+
+    @outcome
+    def list_failures(self, context, *, limit=20, after_id=""):
+        """List failed/partial/unresolved reflection batches without exposing summary or raw text."""
+        self.manager.writer.access.check(context)
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("invalid reflection failure limit")
+        text(after_id, "after_id", 256, empty=True)
+        with self.reflection.runtime.read_snapshot():
+            self.manager.writer.access.check(context)
+            anchor = self._row(context, after_id) if after_id else None
+            rows = self.reflection.runtime.read_all(
+                """SELECT * FROM memory_reflections
+                   WHERE owner_key = ?
+                     AND json_remove(context_json, '$.actor.policy_revision') = json_remove(?, '$.actor.policy_revision')
+                     AND state IN ('failed', 'partial', 'running')
+                     AND json_extract(receipts_json, '$.repair_batch') IS NULL
+                     AND (created_at, batch_id) > (?, ?)
+                   ORDER BY created_at, batch_id LIMIT ?""",
+                (owner_key(context), encode(context), anchor["created_at"] if anchor else "", after_id, limit + 1),
+            )
+            items = []
+            for row in rows[:limit]:
+                manifest = json.loads(row["manifest_json"])
+                receipts = json.loads(row["receipts_json"])
+                result = json.loads(row["result_json"] or "{}")
+                unresolved_attempt = self.reflection.has_unresolved_attempt(row)
+                retryable = (
+                    row["state"] in ("failed", "partial")
+                    and not receipts.get("repair_batch")
+                    and not unresolved_attempt
+                )
+                job = self.reflection.runtime.read_one(
+                    "SELECT * FROM memory_reflection_jobs WHERE batch_id = ? ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                    (row["batch_id"],),
+                )
+                issues = [
+                    {"code": issue.get("code"), "path": issue.get("path")}
+                    for issue in (result.get("issues") or ())
+                    if isinstance(issue, dict)
+                ]
+                items.append({
+                    "batch_id": row["batch_id"],
+                    "state": row["state"],
+                    "state_label": _FAILURE_STATE_LABELS.get(row["state"], "待核对"),
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "request_hash": row["request_hash"],
+                    "remaining_sources": manifest.get("remaining_sources", 0),
+                    "unavailable_sources": manifest.get("unavailable_sources", 0),
+                    "issues": issues,
+                    "unresolved_count": len(result.get("rejected") or ()),
+                    "unresolved_attempt": unresolved_attempt,
+                    "repair_batch": receipts.get("repair_batch"),
+                    "retry_of": manifest.get("retry_of"),
+                    "continuation": describe_job(job) if job else None,
+                    "retryable": retryable,
+                    "view_token": self._failure_token(context, row, receipts, manifest),
+                })
+            return {
+                "items": items,
+                "next_cursor": rows[limit - 1]["batch_id"] if len(rows) > limit else None,
+                "has_more": len(rows) > limit,
+                "scope": "private_memory_reflections_failures",
+                "operator_id": self.manager.operator.subject.subject_id,
+            }
+
+    @outcome
+    def enqueue_batch(self, context, *, items, operation_key):
+        """Explicitly enqueue settled failed/partial reflection batches with version checks and zero unknown replay."""
+        self.manager.writer.access.check(context)
+        text(operation_key, "operation_key", 256)
+        if not isinstance(items, (list, tuple)) or not 1 <= len(items) <= MAX_BATCH_ENQUEUE_ITEMS:
+            raise ValueError("select one to twenty reflection failure batches")
+        normalized = []
+        seen = set()
+        for entry in items:
+            if type(entry) is not dict or set(entry) != {"batch_id", "view_token"}:
+                raise ValueError("each item requires batch_id and view_token")
+            bid, tok = entry["batch_id"], entry["view_token"]
+            text(bid, "batch_id", 256)
+            text(tok, "view_token", 128)
+            if bid in seen:
+                raise ValueError("duplicate batch_id in batch enqueue")
+            seen.add(bid)
+            normalized.append((bid, tok))
+
+        results = []
+        with self.reflection.runtime.transaction():
+            self.manager.writer.access.check(context)
+            self.continuations._active()
+            for bid, tok in normalized:
+                try:
+                    row = self._row(context, bid)
+                except TaskError as error:
+                    results.append({"batch_id": bid, "ok": False, "code": error.code, "job": None})
+                    continue
+                manifest = json.loads(row["manifest_json"])
+                receipts = json.loads(row["receipts_json"])
+                if tok != self._failure_token(context, row, receipts, manifest):
+                    results.append({"batch_id": bid, "ok": False, "code": "memory_reflection_view_stale", "job": None})
+                    continue
+                if receipts.get("repair_batch"):
+                    results.append({"batch_id": bid, "ok": False, "code": "memory_reflection_already_repaired", "job": None})
+                    continue
+                if self.reflection.has_unresolved_attempt(row):
+                    results.append({"batch_id": bid, "ok": False, "code": "memory_reflection_uncertain", "job": None})
+                    continue
+                if row["state"] not in ("failed", "partial"):
+                    results.append({"batch_id": bid, "ok": False, "code": "memory_reflection_retry_denied", "job": None})
+                    continue
+                item_op_key = f"{operation_key}:{bid}"
+                queued = self.enqueue(context, batch_id=bid, operation_key=item_op_key)
+                if queued.is_success:
+                    results.append({"batch_id": bid, "ok": True, "code": None, "job": queued.unwrap()})
+                else:
+                    results.append({"batch_id": bid, "ok": False, "code": queued.failure.code, "job": None})
+        enqueued_count = sum(1 for r in results if r["ok"])
+        return {
+            "operation_key": operation_key,
+            "total": len(results),
+            "enqueued": enqueued_count,
+            "failed": len(results) - enqueued_count,
+            "results": results,
+        }

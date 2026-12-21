@@ -10,7 +10,17 @@
     show_milestone: true,
     emotional_spill_enabled: false,
     positive_half_life_minutes: 90,
+    negative_half_life_minutes: 120,
+    emotional_spill_cooldown_minutes: 180,
   });
+  const affectMinutes = [
+    ["positive_half_life_minutes", "正向情绪半衰期", 15, 720],
+    ["negative_half_life_minutes", "负向情绪半衰期", 15, 720],
+    ["emotional_spill_cooldown_minutes", "情绪外溢最短间隔", 30, 1440, true],
+  ];
+  const affectPresets = [[60, 80, "较快"], [90, 120, "自然"], [120, 160, "较慢"]];
+  const affectPreset = () => affectPresets.find(([positive, negative]) =>
+    positive === affectCurrentValue("positive_half_life_minutes") && negative === affectCurrentValue("negative_half_life_minutes"));
   const affectErrorLabels = Object.freeze({
     affect_scope_invalid: "请选择一位已绑定的私聊核心用户后再调整互动情绪。",
     affect_configuration_invalid: "互动情绪设置未通过校验，请核对选项后再保存。",
@@ -25,7 +35,7 @@
   function affectCurrentValue(name) {
     const draft = state.affectDrafts[name];
     if (draft !== undefined) {
-      return typeof AFFECT_DEFAULTS[name] === "boolean" ? Boolean(draft) : Number(draft);
+      return typeof AFFECT_DEFAULTS[name] === "boolean" ? Boolean(draft) : draft;
     }
     return affectSavedValue(name);
   }
@@ -43,7 +53,7 @@
     extra: "其他补充", enabled: "主动联系", automatic_enabled: "后台主动联系",
     quiet_enabled: "私聊免打扰", note: "个人联系偏好", style_prompt: "表达偏好",
     affect_enabled: "互动情绪温度", show_milestone: "关系里程碑徽章",
-    emotional_spill_enabled: "轻柔情绪外溢", positive_half_life_minutes: "情绪自然回落节奏"};
+    emotional_spill_enabled: "轻柔情绪外溢", ...Object.fromEntries(affectMinutes.map(([name, label]) => [name, label]))};
   const hint = (text, label = "查看生效范围") => window.CompanionWorkbench.scopeHintMarkup(text, label);
   const isDirty = () => state.dirty.size > 0 || state.contactDirty.size > 0 || state.affectDirty.size > 0;
   const changedFields = () => [
@@ -67,25 +77,33 @@
   }
   async function saveBeforeLeave() {
     if (state.loading || state.busy) return {error: "正在处理，请稍后再试。"};
+    const ticket = state.ticket;
+    const stale = {error: "编辑对象已切换，请核对当前用户。"};
     if (state.dirty.size) await save();
+    if (ticket !== state.ticket) return stale;
     if (state.dirty.size) return {error: state.error || "关系资料尚未保存。"};
     if (state.contactDirty.size) await saveContact();
+    if (ticket !== state.ticket) return stale;
     if (state.contactDirty.size) return {error: state.error || "主动联系设置尚未保存。"};
     if (state.affectDirty.size) await saveAffect();
+    if (ticket !== state.ticket) return stale;
     return isDirty() ? {error: state.error || "互动情绪设置尚未保存。"} : true;
   }
   function confirmChanges() {
     if (state.confirmation) return state.confirmation;
     if (state.loading || state.busy) return Promise.resolve(false);
     if (!isDirty()) return Promise.resolve(true);
-    state.confirmation = Promise.resolve(window.CompanionConfirm({
+    const ticket = state.ticket, person = state.person;
+    const active = () => ticket === state.ticket && person === state.person;
+    const prompt = Promise.resolve(window.CompanionConfirm({
       title: "还有未保存的改动",
       message: "可以保存后继续，或放弃这些改动。",
       details: [{title: `${product().roleLabel(product().role())} 与 ${state.person.display_name || state.person.native_account_id} 的关系`, fields: changedFields()}],
       confirmText: "放弃并继续", cancelText: "继续编辑",
-      onSave: saveBeforeLeave, onConfirm: discardChanges, danger: true,
-    })).then(ok => ok === true).finally(() => { state.confirmation = null; });
-    return state.confirmation;
+      onSave: () => active() && saveBeforeLeave(), onConfirm: () => active() && discardChanges(), danger: true,
+    })).then(ok => ok === true && active()).finally(() => { if (state.confirmation === prompt) state.confirmation = null; });
+    state.confirmation = prompt;
+    return prompt;
   }
 
   function render() {
@@ -107,6 +125,10 @@
       root.innerHTML = `<div class="self-relationship-empty" role="status">正在读取核心用户…</div>`;
       return;
     }
+    if (!state.people.length && state.error) {
+      root.innerHTML = `<div class="self-relationship-empty"><strong>暂时无法读取核心用户</strong><button type="button" class="button small" data-self-relationship-action="reload">重新读取</button></div>${error}`;
+      return;
+    }
     if (!state.people.length) {
       root.innerHTML = `<div class="self-relationship-empty"><strong>当前角色尚未设置核心用户</strong><button type="button" class="button small" data-go="manage" data-manage="identity-people">打开成员管理</button></div>${error}`;
       return;
@@ -118,7 +140,7 @@
     const platform = api.platformLabel?.({platform_id: person.platform, platform_name: person.platform_name}) || person.platform || "未知平台";
     const account = person.account_name || person.account_id || "未知账号";
     const name = person.display_name || person.native_account_id || "未命名用户";
-    const identity = `<header class="self-relationship-identity"><span class="self-relationship-avatar" aria-hidden="true"><i data-lucide="user-round"></i></span><div class="self-relationship-identity-main"><div class="self-relationship-name-row"><h3>${esc(name)}</h3><span class="self-relationship-badge">核心用户</span>${options}</div><div class="self-relationship-meta"><span><b>角色</b>${esc(api.roleLabel(role))}</span><span><b>Bot</b>${esc(account)}</span>${hint(`平台：${platform}；用户账号：${person.native_account_id || "—"}。这里只选择关系资料的编辑对象，不会切换页面的会话。`, "查看用户信息")}</div></div><button type="button" class="self-relationship-refresh" data-self-relationship-action="reload" aria-label="重新读取" title="重新读取"><i data-lucide="refresh-cw"></i></button></header>`;
+    const identity = `<header class="self-relationship-identity"><span class="self-relationship-avatar" aria-hidden="true"><i data-lucide="user-round"></i></span><div class="self-relationship-identity-main"><div class="self-relationship-name-row"><h3>${esc(name)}</h3><span class="self-relationship-badge">核心用户</span>${options}</div><div class="self-relationship-meta"><span><b>角色</b>${esc(api.roleLabel(role))}</span><span><b>Bot</b>${esc(account)}</span>${hint(`平台：${platform}；用户账号：${person.native_account_id || "—"}。这里只选择关系资料的编辑对象，不会切换页面的会话。`, "查看用户信息")}</div></div><button type="button" class="self-relationship-refresh" data-self-relationship-action="reload" aria-label="重新读取" title="重新读取"${state.busy || state.loading ? " disabled" : ""}><i data-lucide="refresh-cw"></i></button></header>`;
     const settings = state.section?.settings || {};
     const fields = [
       ["default_nickname", "对用户的称呼", "line", 100],
@@ -170,7 +192,8 @@
     const affectEnabled = affectCurrentValue("enabled");
     const affectShowMilestone = affectCurrentValue("show_milestone");
     const affectSpillEnabled = affectCurrentValue("emotional_spill_enabled");
-    const affectHalfLife = affectCurrentValue("positive_half_life_minutes");
+    const preset = affectPreset();
+    const affectDisabled = state.loading || state.busy ? " disabled" : "";
     const affectPanel = state.affectSection ? `<section class="self-affect-settings" aria-label="互动情绪与关系弧光">
       <header class="self-contact-heading"><h4>互动情绪与关系弧光</h4><span>仅作本轮语气底色 · 不影响聊天缓存</span></header>
       <div class="self-affect-summary">
@@ -184,13 +207,16 @@
         <div class="self-contact-switch"><label><input type="checkbox" data-self-affect-field="enabled"${affectEnabled ? " checked" : ""} aria-label="开启互动情绪温度"${state.loading || state.busy ? " disabled" : ""}><span><strong>开启互动情绪温度</strong><small>随近期对话温和起伏，道歉哄劝会渐进软化</small></span></label></div>
         <div class="self-contact-switch"><label><input type="checkbox" data-self-affect-field="show_milestone"${affectShowMilestone ? " checked" : ""} aria-label="展示关系里程碑徽章"${state.loading || state.busy ? " disabled" : ""}><span><strong>展示关系里程碑</strong><small>记录 9 阶熟稔过程，不锁住任何功能</small></span></label></div>
         <div class="self-contact-switch"><label><input type="checkbox" data-self-affect-field="emotional_spill_enabled"${affectSpillEnabled ? " checked" : ""} aria-label="轻柔情绪外溢"${state.loading || state.busy ? " disabled" : ""}><span><strong>轻柔情绪外溢</strong><small>默认关闭；受委屈时可在说说或主动消息中含蓄流露小心情</small></span></label></div>
-        <label class="self-relationship-field self-affect-select"><span>情绪自然回落节奏<small>一段时间不聊后，情绪慢慢回到平稳状态</small></span>
-          <select data-self-affect-field="positive_half_life_minutes"${state.loading || state.busy ? " disabled" : ""}>
-            <option value="60"${affectHalfLife <= 60 ? " selected" : ""}>1 小时（回落较快）</option>
-            <option value="90"${affectHalfLife > 60 && affectHalfLife <= 105 ? " selected" : ""}>1.5 小时（自然推荐）</option>
-            <option value="120"${affectHalfLife > 105 ? " selected" : ""}>2 小时（余韵更长）</option>
+        <label class="self-relationship-field self-affect-select"><span>情绪自然回落节奏<small>快捷选择会同时调整下方两项半衰期。也可以只改其中一项。</small></span>
+          <select data-self-affect-preset${affectDisabled}>
+            <option value="" disabled${preset ? "" : " selected"}>自定义</option>
+            ${affectPresets.map(([positive, negative, label]) => `<option value="${positive}"${preset?.[0] === positive ? " selected" : ""}>${label} · 正向 ${positive} 分钟，负向 ${negative} 分钟</option>`).join("")}
           </select>
         </label>
+        ${affectMinutes.map(([field, label, min, max, integral]) => `<label class="self-relationship-field">
+          <span>${label}（分钟）<small>${integral ? "开启轻柔情绪外溢后生效" : "情绪强度减半所需时间"} · ${min}–${max}</small></span>
+          <input type="number" data-self-affect-field="${field}" value="${esc(affectCurrentValue(field))}" required min="${min}" max="${max}" step="${integral ? 1 : "any"}"${affectDisabled}>
+        </label>`).join("")}
       </div>
       <footer class="self-relationship-actions"><span>${state.affectDirty.size ? `${state.affectDirty.size} 项未保存`
         : state.loading ? "正在读取…" : "已同步"}</span><div class="self-save-actions wb-save-context"><button type="button" class="button small" data-self-relationship-action="reset-affect"${state.busy || state.loading ? " disabled" : ""}>${state.busy && state.affectResetPending ? "抚平中…" : "抚平当前情绪"}</button><button type="button" class="button small primary" data-self-relationship-action="save-affect"${state.affectDirty.size && !state.busy && !state.loading ? "" : " disabled"}>${state.busy && state.affectPending ? "保存中…" : "保存"}</button></div></footer>
@@ -203,7 +229,28 @@
   }
 
   function errorText(error) {
-    return affectErrorLabels[error?.code] || product().errorLabel?.(error?.code) || error?.message || "读取失败，请重新读取后重试。";
+    return affectErrorLabels[error?.code] || (error?.code && product().errorLabel?.(error.code)) || error?.message || "读取失败，请重新读取后重试。";
+  }
+
+  function selectPerson(person) {
+    state.person = person;
+    state.selectedKey = person ? routeKey(person) : "";
+    state.section = null;
+    state.contactSection = null;
+    state.affectSection = null;
+    state.dirty.clear();
+    state.contactDirty.clear();
+    state.affectDirty.clear();
+    state.drafts = {};
+    state.contactDrafts = {};
+    state.affectDrafts = {};
+    state.pending = null;
+    state.contactPending = null;
+    state.affectPending = null;
+    state.affectResetPending = null;
+    state.error = "";
+    state.message = "";
+    state.failed = false;
   }
 
   async function readProfile(ticket, person) {
@@ -236,15 +283,16 @@
     const role = api.role();
     const owner = api.roleTarget?.();
     const ticket = ++state.ticket;
+    const previous = state.selectedKey;
     state.loading = true;
-    state.error = "";
-    state.message = "";
-    state.failed = false;
+    state.people = [];
+    selectPerson(null);
     render();
     try {
       const directory = await api.acquaintanceDirectory();
       if (ticket !== state.ticket) return;
-      const matching = (directory.persons || []).filter(person => person.private_target === true
+      if (!Array.isArray(directory?.persons)) throw new Error("未收到完整的用户目录，请重新读取。");
+      const matching = directory.persons.filter(person => person.private_target === true
         && person.role_id === role?.role_id && person.bot_id === owner?.bot_id
         && person.identity_tier === "core");
       const byRoute = new Map();
@@ -255,23 +303,10 @@
       }
       state.people = [...byRoute.values()].sort((a, b) =>
         String(a.display_name || a.native_account_id).localeCompare(String(b.display_name || b.native_account_id), "zh-CN"));
-      const selected = state.people.find(person => routeKey(person) === state.selectedKey)
+      const selected = state.people.find(person => routeKey(person) === previous)
         || (state.people.length === 1 ? state.people[0] : null);
-      state.person = selected || null;
-      state.selectedKey = selected ? routeKey(selected) : "";
-      state.section = null;
-      state.contactSection = null;
-      state.affectSection = null;
-      state.dirty.clear();
-      state.contactDirty.clear();
-      state.affectDirty.clear();
-      state.drafts = {};
-      state.contactDrafts = {};
-      state.affectDrafts = {};
-      state.pending = null;
-      state.contactPending = null;
-      state.affectPending = null;
-      state.affectResetPending = null;
+      selectPerson(selected);
+      render();
       if (selected?.settings_available === true) await readProfile(ticket, selected);
       else if (selected) state.error = "该核心用户没有当前角色下可编辑的私聊资料。";
     } catch (error) {
@@ -284,6 +319,14 @@
     }
   }
 
+  function savedSection(result, name, changes = {}) {
+    const section = result?.sections?.[name] || result?.results?.[name]?.status;
+    if (!section?.settings || typeof section.settings !== "object" || Array.isArray(section.settings)
+        || !section.edit_token || Object.keys(changes).some(field => !Object.hasOwn(section.settings, field))) {
+      throw new Error("暂未收到完整的保存结果，已保留草稿。请重试。");
+    }
+    return section;
+  }
   async function save() {
     const person = state.person;
     const section = state.section;
@@ -304,7 +347,7 @@
         sections: {profile: {edit_token: section.edit_token, changes}},
       });
       if (ticket !== state.ticket) return;
-      state.section = result.sections?.profile || section;
+      state.section = savedSection(result, "profile", changes);
       state.drafts = {...state.section.settings};
       state.dirty.clear();
       state.pending = null;
@@ -344,7 +387,7 @@
         sections: {contact: {edit_token: section.edit_token, changes}},
       });
       if (ticket !== state.ticket) return;
-      state.contactSection = result.sections?.contact || section;
+      state.contactSection = savedSection(result, "contact", changes);
       state.contactDrafts = {...state.contactSection.settings};
       state.contactDirty.clear();
       state.contactPending = null;
@@ -369,8 +412,15 @@
     const section = state.affectSection;
     if (state.busy || state.loading || !person || !section || !state.affectDirty.size) return;
     const changes = Object.fromEntries([...state.affectDirty].map(name => [name, state.affectDrafts[name]]));
-    if (typeof changes.positive_half_life_minutes === "number") {
-      changes.negative_half_life_minutes = Math.min(720, Math.max(60, Math.round(changes.positive_half_life_minutes * 4 / 3)));
+    for (const [field, label, min, max, integral] of affectMinutes) {
+      if (!Object.hasOwn(changes, field)) continue;
+      const value = changes[field];
+      if (Number.isFinite(value) && value >= min && value <= max && (!integral || Number.isInteger(value))) continue;
+      state.error = `${label}需要填写 ${min}–${max} 之间的${integral ? "整数" : "数值"}。`;
+      state.message = "";
+      render();
+      state.root?.querySelector(`[data-self-affect-field="${field}"]`)?.focus?.();
+      return;
     }
     const fingerprint = JSON.stringify(changes);
     if (state.affectPending?.fingerprint !== fingerprint)
@@ -387,7 +437,7 @@
         sections: {affect: {edit_token: section.edit_token, changes}},
       });
       if (ticket !== state.ticket) return;
-      state.affectSection = result.sections?.affect || section;
+      state.affectSection = savedSection(result, "affect", changes);
       state.affectDrafts = {...(state.affectSection?.settings || {})};
       state.affectDirty.clear();
       state.affectPending = null;
@@ -411,21 +461,19 @@
     if (state.busy || state.loading || !state.person || !state.affectSection || state.affectConfirming) return;
     const confirmFn = typeof window.CompanionConfirm === "function" ? window.CompanionConfirm : null;
     if (!confirmFn) return;
-    const personName = state.person.display_name || state.person.native_account_id || "当前用户";
-    state.affectConfirming = Promise.resolve(confirmFn({
+    const person = state.person, section = state.affectSection, ticket = state.ticket;
+    const personName = person.display_name || person.native_account_id || "当前用户";
+    const prompt = Promise.resolve(confirmFn({
       title: "抚平当前互动情绪",
       message: `确认将与「${personName}」当前的短暂互动情绪抚平回平稳状态吗？累计关系里程碑会完整保留，未保存的下方开关草稿也不会被提交。`,
       confirmText: "确认抚平",
       cancelText: "先不抚平",
       danger: false,
-    })).then(ok => ok === true).finally(() => { state.affectConfirming = null; });
-    const confirmed = await state.affectConfirming;
-    if (!confirmed) return;
-    const person = state.person;
-    const section = state.affectSection;
-    if (state.busy || state.loading || !person || !section) return;
+    })).then(ok => ok === true).finally(() => { if (state.affectConfirming === prompt) state.affectConfirming = null; });
+    state.affectConfirming = prompt;
+    if (!await prompt || ticket !== state.ticket || person !== state.person || section !== state.affectSection
+        || state.busy || state.loading || state.root?.isConnected === false) return;
     if (!state.affectResetPending) state.affectResetPending = {key: operationKey()};
-    const ticket = state.ticket;
     state.busy = true;
     state.message = "";
     render();
@@ -439,7 +487,7 @@
       if (ticket !== state.ticket) return;
       const preservedDrafts = {};
       for (const name of state.affectDirty) preservedDrafts[name] = state.affectDrafts[name];
-      state.affectSection = result.sections?.affect || section;
+      state.affectSection = savedSection(result, "affect");
       state.affectDrafts = {...(state.affectSection?.settings || {}), ...preservedDrafts};
       const nextDirty = new Set();
       for (const [name, value] of Object.entries(preservedDrafts)) {
@@ -466,12 +514,14 @@
 
   function updateAffectField(input) {
     const name = input.dataset.selfAffectField;
-    const next = input.type === "checkbox" ? input.checked : Number(input.value);
+    const next = input.type === "checkbox" ? input.checked : input.value === "" ? "" : Number(input.value);
     state.affectDrafts[name] = next;
     const baseline = affectSavedValue(name);
     if (next === baseline) state.affectDirty.delete(name);
     else state.affectDirty.add(name);
     state.affectPending = null;
+    const preset = state.root?.querySelector("[data-self-affect-preset]");
+    if (preset) preset.value = String(affectPreset()?.[0] || "");
     const saveButton = state.root?.querySelector('[data-self-relationship-action="save-affect"]');
     if (saveButton) saveButton.disabled = !state.affectDirty.size || !state.affectSection || state.busy || state.loading;
     const count = state.root?.querySelector(".self-affect-settings .self-relationship-actions>span");
@@ -499,6 +549,8 @@
     root.addEventListener("pointerout", event => window.CompanionWorkbench.scopeHintReset(event));
     root.addEventListener("keydown", event => window.CompanionWorkbench.scopeHintKeydown(event));
     root.addEventListener("input", event => {
+      const affect = event.target.closest?.("[data-self-affect-field]");
+      if (affect?.type === "number") { updateAffectField(affect); return; }
       const contact = event.target.closest?.("[data-self-contact-field]");
       if (contact && contact.type !== "checkbox") { updateContactField(contact); return; }
       const input = event.target.closest?.("[data-self-relationship-field]");
@@ -514,6 +566,17 @@
       if (count) count.textContent = state.dirty.size ? `${state.dirty.size} 项未保存` : "已同步";
     });
     root.addEventListener("change", async event => {
+      const preset = event.target.closest?.("[data-self-affect-preset]");
+      if (preset) {
+        const values = affectPresets.find(([positive]) => positive === Number(preset.value));
+        if (values) {
+          for (const [index, [field]] of affectMinutes.slice(0, 2).entries()) {
+            updateAffectField({dataset: {selfAffectField: field}, value: values[index]});
+          }
+          render();
+        }
+        return;
+      }
       const affect = event.target.closest?.("[data-self-affect-field]");
       if (affect) { updateAffectField(affect); return; }
       const contact = event.target.closest?.("[data-self-contact-field]");
@@ -522,24 +585,9 @@
       if (!picker) return;
       const person = state.people.find(item => routeKey(item) === picker.value);
       picker.value = state.selectedKey;
-      if (!person || person === state.person || !await confirmChanges()) return;
-      state.person = person;
-      state.selectedKey = routeKey(person);
-      state.section = null;
-      state.contactSection = null;
-      state.affectSection = null;
-      state.dirty.clear();
-      state.contactDirty.clear();
-      state.affectDirty.clear();
-      state.drafts = {};
-      state.contactDrafts = {};
-      state.affectDrafts = {};
-      state.pending = null;
-      state.contactPending = null;
-      state.affectPending = null;
-      state.affectResetPending = null;
-      state.error = "";
-      state.message = "";
+      const previousTicket = state.ticket;
+      if (!person || person === state.person || !await confirmChanges() || previousTicket !== state.ticket) return;
+      selectPerson(person);
       const ticket = ++state.ticket;
       state.loading = true;
       render();
@@ -559,7 +607,10 @@
     root.addEventListener("click", event => {
       if (window.CompanionWorkbench.scopeHintClick(event)) return;
       const action = event.target.closest?.("[data-self-relationship-action]")?.dataset.selfRelationshipAction;
-      if (action === "reload") void confirmChanges().then(ok => { if (ok) return readDirectory(); });
+      if (action === "reload") {
+        const ticket = state.ticket;
+        void confirmChanges().then(ok => { if (ok && ticket === state.ticket) return readDirectory(); });
+      }
       if (action === "save") void save();
       if (action === "save-contact") void saveContact();
       if (action === "save-affect") void saveAffect();
@@ -579,24 +630,12 @@
     if (roleKey !== state.roleKey) {
       state.roleKey = roleKey;
       ++state.ticket;
+      state.confirmation = null;
+      state.affectConfirming = null;
       state.loading = false;
       state.busy = false;
-      state.selectedKey = "";
-      state.person = null;
-      state.section = null;
-      state.contactSection = null;
-      state.affectSection = null;
       state.people = [];
-      state.dirty.clear();
-      state.contactDirty.clear();
-      state.affectDirty.clear();
-      state.drafts = {};
-      state.contactDrafts = {};
-      state.affectDrafts = {};
-      state.pending = null;
-      state.contactPending = null;
-      state.affectPending = null;
-      state.affectResetPending = null;
+      selectPerson(null);
       if (role) void readDirectory();
       else render();
     } else render();

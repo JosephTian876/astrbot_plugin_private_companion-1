@@ -93,7 +93,10 @@ window.CompanionHostOptionsPage = (() => {
         <a class="button small" href="#manage/expression/text">分段与发送位置 · 表达 / 文本</a>
       </nav>
       ${!value.enabled ? '<p class="host-options-warning" role="note">语音总开关关闭时，本页窗口设置开启也不会合成。</p>' : ""}
-      <form data-host-form="voice" novalidate>
+      <p class="host-options-copy" data-wb-field="drift_bridge_mode" data-search-key="voice_reply.drift_bridge_mode">
+        <small>群聊里，文字发出后直接补语音。旧版衔接设置仍可读取，不再单独写附言。</small>
+      </p>
+      <form data-host-form="voice" data-scope="installation" novalidate>
         <div class="host-options-row"><div class="host-options-copy"><strong>允许语音回复</strong>
           <small>全局总开关。对象的「启用语音」也需要打开。</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
@@ -204,6 +207,7 @@ window.CompanionHostOptionsPage = (() => {
     return when + "有 " + chance + "% 的机会共戳 " + count + " 下。同一会话间隔 1 分钟。"
       + (seconds > 60 ? "同一个人间隔 " + interval + "。" : "");
   }
+
   function renderPoke() {
     const value = state.poke;
     if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取戳一戳回应设置…</p>';
@@ -218,7 +222,7 @@ window.CompanionHostOptionsPage = (() => {
       <header class="host-options-heading"><div><h3>收到戳一戳</h3>
         <p>仅响应已配置目标发给当前 Bot 的 OneBot 戳一戳。保存后立即生效。</p></div></header>
       <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含戳一戳决策与 QQ 回复前表情）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>
-      <form data-host-form="poke" novalidate>
+      <form data-host-form="poke" data-scope="installation" novalidate>
         <div class="host-options-row"><div class="host-options-copy"><strong>回应收到的戳一戳</strong>
           <small>关闭后仍可单独保留下方短句和概率设置。</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
@@ -242,7 +246,7 @@ window.CompanionHostOptionsPage = (() => {
           <input class="host-options-number" type="number" name="back_times" min="1" max="5" step="1"
             inputmode="numeric" data-wb-field="back_times" value="${value.back_times}"></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>五连戳彩蛋</strong>
-          <small>同时命中文字回复与回戳时有小概率触发。群聊和同一发起人各有触发间隔。</small></div>
+          <small data-poke-hint>${esc(pokeHint(value))}</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="super_poke_enabled" data-wb-field="super_poke_enabled" data-search-key="poke.super_poke_enabled" aria-label="五连戳彩蛋" ${value.super_poke_enabled ? "checked" : ""}>
             <span>${value.super_poke_enabled ? "已开启" : "已关闭"}</span></label></div>
         ${typeof value.super_poke_back_only_enabled === "boolean" ? `
@@ -451,6 +455,35 @@ window.CompanionHostOptionsPage = (() => {
     </section>`;
   }
 
+  const TOOL_CONTROLS = [
+    {field: "group_tool_discovery_enabled", label: "群聊工具按需检索",
+      help: "群聊先提供常用工具，其他工具需要时再查找。"},
+    {field: "tool_result_compaction_preset", label: "工具结果折叠预设档位",
+      help: "保守档只为尚未设置的项目提供默认值。以下独立开关和字数优先。",
+      choices: [["off", "独立设置"], ["conservative_lossless", "保守无损折叠"]]},
+    {field: "tool_result_compaction_enabled", label: "折叠超长工具结果",
+      help: "影响所有会话。仅处理已完成的轮次，当前轮次保留全文。"},
+    {field: "tool_result_compaction_min_chars", label: "开始折叠的字符数",
+      help: "超过此长度的工具结果才会参与折叠。保守档推荐 3500 字。", number: true},
+    {field: "tool_result_compaction_max_chars", label: "折叠后最大字符数",
+      help: "保守档推荐 800 字。关闭折叠时保留这个设置。", number: true},
+  ];
+
+  function toolControl({field, label, help, choices, number}, settings) {
+    if (!Object.hasOwn(settings, field)) return "";
+    const value = settings[field];
+    const attrs = `name="${field}" data-wb-field="${field}" data-search-key="runtime.${field}"
+      aria-label="${label}" aria-describedby="hint-${field}"`;
+    const [min, max] = state.groupToolBudgetBounds?.[field] || [];
+    const input = choices
+      ? `<select class="host-options-select" ${attrs}>${renderSelectOptions(choices, value)}</select>`
+      : number
+        ? `<input type="number" class="host-options-number" ${attrs} inputmode="numeric" min="${min}" max="${max}" step="1" value="${esc(value)}">`
+        : `<span class="host-options-switch"><input type="checkbox" role="switch" ${attrs} ${value ? "checked" : ""}><span>${value ? "已开启" : "已关闭"}</span></span>`;
+    return `<label class="host-options-row"><span class="host-options-copy"><strong>${label}</strong>
+      <small id="hint-${field}">${help}</small></span>${input}</label>`;
+  }
+
   function renderGroupToolBudget() {
     const value = state.groupToolBudget;
     if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取群聊工具步数设置…</p>';
@@ -463,8 +496,8 @@ window.CompanionHostOptionsPage = (() => {
       <header class="host-options-heading">
         <div>
           <span class="host-options-eyebrow">群聊运行保护</span>
-          <h3>群聊单轮工具步数上限</h3>
-          <p>可选限制群聊单轮最多执行几轮工具调用，避免单次问答反复查工具长时间占用群聊队列。私聊与后台子代理不受此项影响。</p>
+          <h3>群聊工具与结果折叠</h3>
+          <p>步数与按需检索只影响群聊。工具结果折叠适用于全部会话。</p>
         </div>
         <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
       </header>
@@ -476,25 +509,77 @@ window.CompanionHostOptionsPage = (() => {
           </div>
           <span class="host-options-unit-input">
             <input class="host-options-number" type="number" name="group_max_tool_steps" min="0" max="${maxSteps}"
-              step="1" inputmode="numeric" data-wb-field="group_max_tool_steps" value="${current}">
+              step="1" inputmode="numeric" data-wb-field="group_max_tool_steps" aria-label="群聊单轮工具步数上限" data-search-key="runtime.group_max_tool_steps" value="${current}">
             <span class="host-options-unit">步</span>
           </span>
         </div>
+        ${TOOL_CONTROLS.map(item => toolControl(item, value)).join("")}
         <footer class="host-options-footer">${messageMarkup("group_tool_budget")}
           <button type="submit" class="button small primary" ${state.saving === "group_tool_budget" ? "disabled" : ""}>
-            ${state.saving === "group_tool_budget" ? "正在保存…" : "保存群聊步数上限"}</button>
+            ${state.saving === "group_tool_budget" ? "正在保存…" : "保存工具设置"}</button>
         </footer>
       </form>
     </section>`;
   }
 
-  function paint() {
+  function fieldValues(form, initial = false) {
+    const values = new Map();
+    for (const field of form.elements || []) {
+      if (!field.name) continue;
+      const value = field.type === "checkbox" ? (initial ? field.defaultChecked : field.checked)
+        : !initial ? field.value : field.options
+          ? ([...field.options].find(option => option.defaultSelected) || field.options[0])?.value
+          : field.defaultValue;
+      values.set(field.name, value);
+    }
+    return values;
+  }
+
+  function editedFields(form, before = fieldValues(form, true)) {
+    return new Map([...fieldValues(form)].filter(([name, value]) => before.get(name) !== value));
+  }
+
+  function showDraft(form) {
+    const group = form.dataset.hostForm;
+    if (group === "poke") {
+      const hint = form.querySelector("[data-poke-hint]");
+      const raw = Object.fromEntries(fieldValues(form));
+      if (raw.super_poke_probability !== undefined) raw.super_poke_probability = Number(raw.super_poke_probability) / 100;
+      if (hint) hint.textContent = pokeHint({...state.poke, ...raw,
+        trigger_probability: Number(raw.trigger_probability), back_probability: Number(raw.back_probability)});
+    }
+    if (state.saving === group) return;
+    const message = form.querySelector("[data-host-options-message]");
+    if (message) {
+      message.textContent = editedFields(form).size ? "待保存" : state.notices[group] || "";
+      message.hidden = !message.textContent;
+    }
+  }
+
+  function paint(savedForm, submitted) {
     for (const root of state.roots) {
       if (!root) continue;
+      const drafts = new Map();
+      for (const form of root.querySelectorAll?.("form[data-host-form]") || []) {
+        const delta = editedFields(form, form === savedForm ? submitted : undefined);
+        if (delta.size) drafts.set(form.dataset.hostForm, delta);
+      }
       if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
       if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction() + renderQqEmojiReact();
       if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
       if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget();
+      for (const [group, fields] of drafts) {
+        const form = root.querySelector(`form[data-host-form="${group}"]`);
+        if (!form) continue;
+        for (const [name, value] of fields) {
+          const field = formElement(form, name);
+          if (!field) continue;
+          if (field.type === "checkbox") field.checked = value;
+          else field.value = value;
+          if (field.type === "checkbox") onChange({target: field});
+        }
+        showDraft(form);
+      }
     }
   }
 
@@ -513,8 +598,9 @@ window.CompanionHostOptionsPage = (() => {
   }
 
   async function read() {
+    if (state.saving) return;
     const ticket = ++state.generation;
-    state.loading = true;state.error = "";paint();
+    state.loading = true;state.error = "";if (!state.poke) paint();
     try {
       const value = await api("GET", "host-options");
       if (ticket !== state.generation) return;
@@ -524,7 +610,10 @@ window.CompanionHostOptionsPage = (() => {
       const code = error.code || error.message;
       state.error = errors[code] || (error.code ? errors.host_options_unavailable : error.message)
         || errors.host_options_unavailable;
-      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.qqEmojiReact = null;state.forwardIntake = null;state.groupToolBudget = null;
+      for (const root of state.roots) {
+        for (const form of root.querySelectorAll?.("form[data-host-form]") || [])
+          state.notices[form.dataset.hostForm] = state.error;
+      }
     } finally {
       if (ticket === state.generation) {state.loading = false;paint();}
     }
@@ -561,7 +650,7 @@ window.CompanionHostOptionsPage = (() => {
           throw new Error("连续回戳次数请输入 1 到 5 之间的整数。");
         const delayRaw = String(formElement(form, "context_delay_seconds")?.value ?? "");
         const delaySeconds = Number(delayRaw);
-        if (!Number.isInteger(delaySeconds) || delaySeconds < 0 || delaySeconds > 30)
+        if (!delayRaw.trim() || !Number.isInteger(delaySeconds) || delaySeconds < 0 || delaySeconds > 30)
           throw new Error("上下文接话延迟请输入 0 到 30 之间的整数。");
         const modeControl = formElement(form, "poke_response_mode");
         const engineControl = formElement(form, "poke_decision_engine");
@@ -574,6 +663,19 @@ window.CompanionHostOptionsPage = (() => {
           context_delay_seconds: delaySeconds};
         const superPokeControl = formElement(form, "super_poke_enabled");
         if (superPokeControl) changes.super_poke_enabled = superPokeControl.checked;
+        const backOnly = formElement(form, "super_poke_back_only_enabled");
+        if (backOnly) changes.super_poke_back_only_enabled = backOnly.checked;
+        for (const [key, label, low, high, unit] of eggFields) {
+          const field = formElement(form, key);
+          if (!field) continue;
+          const value = Number(field.value);
+          if (!field.value.trim() || !Number.isFinite(value) || value < low || value > high
+              || (unit !== "%" && !Number.isInteger(value))) {
+            field.focus?.();
+            throw new Error(`${label}请填写 ${low} 到 ${high} ${unit}${unit === "%" ? "。" : "的整数。"}`);
+          }
+          changes[key] = unit === "%" ? value / 100 : value;
+        }
         if (modeControl) {
           const responseMode = String(modeControl.value || "").trim();
           if (!POKE_RESPONSE_MODE_OPTIONS.some(([val]) => val === responseMode))
@@ -661,6 +763,22 @@ window.CompanionHostOptionsPage = (() => {
         if (!Number.isInteger(value) || value < 0 || value > maxSteps)
           throw new Error(`群聊单轮工具步数上限请输入 0 到 ${maxSteps} 之间的整数（0 表示跟随全局上限）。`);
         changes = {group_max_tool_steps: value};
+        for (const {field, label, choices, number} of TOOL_CONTROLS) {
+          if (!Object.hasOwn(state.groupToolBudget || {}, field)) continue;
+          const input = formElement(form, field);
+          if (!input) continue;
+          if (number) {
+            const [low, high] = state.groupToolBudgetBounds[field];
+            const n = input.value.trim() ? Number(input.value) : NaN;
+            if (!Number.isInteger(n) || n < low || n > high) {
+              input.focus();
+              throw new Error(`${label}请输入 ${low} 到 ${high} 之间的整数。`);
+            }
+            changes[field] = n;
+          } else {
+            changes[field] = choices ? input.value : input.checked;
+          }
+        }
       } else {
         changes = {};
         const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
@@ -679,6 +797,16 @@ window.CompanionHostOptionsPage = (() => {
       return;
     }
 
+    const submitted = fieldValues(form);
+    if (submitted.size) {
+      const changed = editedFields(form);
+      for (const name of Object.keys(changes)) {
+        if (!changed.has(name) && !changed.has(name + "_inherit")) delete changes[name];
+      }
+      if (!Object.keys(changes).length) {showDraft(form);return;}
+    }
+    const ticket = ++state.generation;
+    state.loading = false;
     state.saving = group;
     const button = form.querySelector('button[type="submit"]');
     const message = form.querySelector("[data-host-options-message]");
@@ -687,29 +815,55 @@ window.CompanionHostOptionsPage = (() => {
     let saved = false;
     try {
       const value = await api("POST", `host-options/${group}`, {edit_token: state.editTokens[group], changes});
+      if (ticket !== state.generation) return;
+      // Keep the revision originally shown for every other edited section.
+      for (const root of state.roots) {
+        for (const other of root.querySelectorAll?.("form[data-host-form]") || []) {
+          const key = other.dataset.hostForm;
+          if (key !== group && editedFields(other).size && value.edit_tokens)
+            value.edit_tokens[key] = state.editTokens[key];
+        }
+      }
       adopt(value);
       state.notices[group] = group === "voice" ? "已保存。插件重启后应用到新回复。"
         : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
           : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。"
             : group === "qq_emoji_react" ? "已保存，QQ 主动贴表情设置已立即生效。"
-              : group === "group_tool_budget" ? "已保存，群聊单轮工具步数上限将于下一条群消息生效。" : "已保存";
+              : group === "group_tool_budget" ? "已保存，群聊设置从下一条群消息生效，工具结果折叠从下一轮生效。" : "已保存";
       saved = true;
     } catch (error) {
       const code = error.code || error.message;
       const text = errors[code] || error.message || errors.host_options_save_failed;
-      if (message) {message.textContent = text + (code === "host_options_conflict" ? " 请先重新读取。" : "");message.hidden = false;}
+      if (message) {
+        message.textContent = text;message.hidden = false;
+        if (code === "host_options_conflict") {
+          const reload = form.ownerDocument?.createElement("button");
+          if (reload) {
+            reload.type = "button";reload.className = "button small";reload.dataset.hostReload = "";
+            reload.textContent = "重新读取并保留草稿";
+            message.append(reload);
+          }
+        }
+      }
     } finally {
+      if (ticket !== state.generation) return;
       state.saving = "";
-      if (saved) paint();
+      if (saved) paint(form, submitted);
       else if (button) {button.disabled = false;button.textContent = group === "voice" ? "保存语音默认值"
         : group === "poke" ? "保存戳一戳设置"
           : group === "qq_pre_reply_reaction" ? "保存贴回应设置"
             : group === "qq_emoji_react" ? "保存主动贴表情设置"
-              : group === "group_tool_budget" ? "保存群聊步数上限" : "保存合并转发设置";}
+              : group === "group_tool_budget" ? "保存工具设置" : "保存合并转发设置";}
     }
   }
 
+  function onEdit(event) {
+    const form = event.target?.form;
+    if (form?.dataset.hostForm) showDraft(form);
+  }
+
   function onChange(event) {
+    onEdit(event);
     const toggle = event.target?.closest?.(".host-options-switch input[type=\"checkbox\"]");
     if (toggle) {
       const labelSpan = toggle.parentElement?.querySelector?.("span");
@@ -742,6 +896,7 @@ window.CompanionHostOptionsPage = (() => {
 
   function unmount() {
     state.generation += 1;
+    state.saving = "";
     for (const [root, type, handler] of listeners) root.removeEventListener(type, handler);
     listeners = [];state.roots = [];
     onStatus = null;
@@ -751,9 +906,12 @@ window.CompanionHostOptionsPage = (() => {
     unmount();
     onStatus = typeof statusCallback === "function" ? statusCallback : null;
     state.roots = [voiceRoot, pokeRoot, forwardRoot, groupToolBudgetRoot].filter(Boolean);
+    state.voice = state.poke = state.qqPreReplyReaction = state.qqEmojiReact = null;
+    state.forwardIntake = state.groupToolBudget = null;
+    state.notices = {};state.editTokens = {};
     for (const root of state.roots) {
       root.dataset.hostOptionsRoot = "";
-      for (const [type, handler] of [["change", onChange], ["submit", onSubmit], ["click", onClick]]) {
+      for (const [type, handler] of [["input", onEdit], ["change", onChange], ["submit", onSubmit], ["click", onClick]]) {
         root.addEventListener(type, handler);listeners.push([root, type, handler]);
       }
     }
@@ -762,6 +920,7 @@ window.CompanionHostOptionsPage = (() => {
 
   function searchEntries() {
     const voice = [
+      ["drift_bridge_mode", "群聊语音衔接", "全局语音默认值", ["语音附言", "插楼", "voice_reply.drift_bridge_mode"]],
       ["enabled", "允许语音回复", "全局总开关", ["TTS", "语音总开关"]],
       ["singsing_enabled", "普通回复自主唱歌", "语音默认值", ["SingSing", "语音", "唱歌"]],
       ["probability", "基础触发概率", "语音默认值", ["TTS", "默认概率"]],
@@ -801,6 +960,12 @@ window.CompanionHostOptionsPage = (() => {
     ].map(([field, label, sectionTitle, aliases]) => ({group: "group_tool_budget", groupTitle: "群聊单轮工具步数上限",
       field, label, help: "默认 0 跟随 AstrBot 全局上限；>0 仅限制群聊单轮工具步数，不影响私聊与子代理。",
       section: "tempo", sectionTitle, sectionCount: 1, aliases}));
+    for (const {field, label, help, choices} of TOOL_CONTROLS) {
+      groupToolBudget.push({group: "group_tool_budget", groupTitle: "工具设置", field, label, help,
+        aliases: [`runtime.${field}`, ...((choices || []).flat())], section: "tempo", sectionTitle: "工具设置"});
+    }
+    const bridge = voice.find(item => item.field === "drift_bridge_mode");
+    if (bridge) bridge.paths = ["conversation.presentation.voice_drift_bridge_mode"];
     return [...voice, ...poke, ...forward, ...groupToolBudget];
   }
 

@@ -75,7 +75,7 @@ HEAD_CHOICES: dict[str, frozenset[str]] = {
     "reply_intent": REPLY_INTENTS,
     "reply_style": REPLY_STYLES,
     "temporal_recall_scope": frozenset(TEMPORAL_RECALL_SCOPE_CHOICES),
-    "group_image_reference": frozenset({"recent_image", "none"}),
+    "group_image_reference": frozenset({"recent_image", "recent_pair", "none"}),
 }
 
 # Hard safety crisis override: strictly scoped to acute self-harm / suicide /
@@ -532,6 +532,7 @@ def compose_turn_intent_questions(
     affect_tracking_active: bool = False,
     active_extension_mode: str = "",
     has_recent_group_image: bool = False,
+    recent_group_image_count: int = 0,
 ) -> dict[str, dict[str, Any]]:
     """Compose one single-pass question dict with zero wasted conditional heads."""
     scope = _normalize_scope_kind(scope_kind)
@@ -563,7 +564,11 @@ def compose_turn_intent_questions(
     if scope == "group":
         questions["group_mood"] = deepcopy(_GROUP_MOOD_QUESTION)
         if has_recent_group_image:
-            questions["group_image_reference"] = deepcopy(_GROUP_IMAGE_REFERENCE_QUESTION)
+            reference = deepcopy(_GROUP_IMAGE_REFERENCE_QUESTION)
+            if recent_group_image_count >= 2:
+                reference["instructions"] = "发言人刚发过两张图片，随后 @ 机器人。判断这条消息明确指向哪几张图。"
+                reference["criteria"]["recent_pair"] = "要求比较、合看或同时处理自己刚发的两张图片。"
+            questions["group_image_reference"] = reference
 
     if host_signals:
         criteria = {"none": _HOST_TOOL_HINT_CRITERIA["none"]}
@@ -603,6 +608,23 @@ def compose_turn_intent_questions(
         questions["temporal_recall_scope"] = deepcopy(_TEMPORAL_RECALL_SCOPE_QUESTION)
 
     return questions
+
+
+def fit_turn_questions(questions: dict, limit: int | None, *, recent_sticker: bool = False) -> dict:
+    """Keep the normal wire order, trimming only the least consequential heads."""
+    if type(limit) is not int or limit <= 0 or len(questions) <= limit:
+        return questions
+    priority = (
+        "action", "media_request", "turn_state", "group_mood", "wake_urgency",
+        "active_extension_control", "private_closing_intent", "group_image_reference",
+        "host_tool_hint", "memory_recall_need", "turn_posture", "turn_tone",
+        "voice_lang", "tool_need", "memory_query_focus", "temporal_recall_scope",
+        *(("sticker_pref_signal",) if recent_sticker else ()),
+        "reply_intent", "reply_form", "reply_style", "affect_interaction_cue", "segment_mode",
+    )
+    ordered = dict.fromkeys((*priority, *questions))
+    keep = set([name for name in ordered if name in questions][:limit])
+    return {name: question for name, question in questions.items() if name in keep}
 
 
 def render_turn_intent_state(

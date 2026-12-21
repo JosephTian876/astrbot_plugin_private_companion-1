@@ -6,10 +6,11 @@ import json
 
 from companion_v2.execution.models import TaskError, digest, stamp
 from .group_observation import parse_moment
+from .history_compaction import GroupTopicCardCache
 from .group_timing import clean_group_text, repeat_burst, repeat_signature
 from .group_questions import question_signal
 from .group_followup import FOLLOW_UP_REASONS, progress as followup_progress
-from .group_view_rhythm import GroupRhythmLedger, resolve_talk_value
+from .group_view_rhythm import GroupRhythmLedger, deterministic_view_draw, resolve_talk_value, view_probability
 from .reply_settings import group_continuation_settings, group_wakeup_settings
 from .reset import batch_current, boundary
 
@@ -52,12 +53,31 @@ def image_wakeup_candidate(wakeup, *, has_image, text):
     return wakeup["group_wakeup_image_weight"] >= IMAGE_WAKEUP_MIN_WEIGHT
 
 
+def natural_view_activity(settings, *, without_laya: bool) -> float:
+    if not isinstance(settings, dict) or settings.get("group_wakeup_enabled") is False:
+        return 0.0
+    talk = resolve_talk_value(settings.get("group_talk_value"), default=0.0)
+    if without_laya:
+        return min(talk, 0.15) if settings.get("group_natural_view_without_laya_enabled") is True else 0.0
+    return talk
+
+
 class GroupReplyAdmission:
     def __init__(self, messages):
         self.messages, self.runtime = messages, messages.runtime
         self.observations = {}
+        self.topic_cards = GroupTopicCardCache(max_groups=MAX_GROUPS, live_observations=True)
+        self._observation_sequence = 0
         self._live_core_events = {}
         self.rhythm = GroupRhythmLedger()
+
+    def natural_view_fallback(self, context, event_id, settings) -> bool:
+        # Recheck the original deterministic draw at the lower probability.
+        # Do not advance turn debt or make a second random selection.
+        talk = natural_view_activity(settings, without_laya=True)
+        return bool(talk and event_id and deterministic_view_draw(
+            self._rhythm_key(context), str(event_id), view_probability(talk),
+        ))
 
     def _rhythm_key(self, context) -> str:
         scope = context.scope
@@ -75,7 +95,8 @@ class GroupReplyAdmission:
     def _key(self, context):
         scope = context.scope
         return (scope.installation_id, scope.platform, scope.bot_id, scope.account_id, scope.native_scope_id,
-                scope.session_id, context.role_binding.role, getattr(context.role_binding, "revision", 0))
+                scope.session_id, context.role_binding.role, getattr(context.role_binding, "revision", 0),
+                getattr(scope, "conversation_id", ""))
 
     def reset_window(self, window):
         route = (window.installation_id, window.platform, window.bot_id, window.account_id,
@@ -83,6 +104,7 @@ class GroupReplyAdmission:
         for key in tuple(self.observations):
             if key[:6] == route:
                 del self.observations[key]
+                self.topic_cards.clear(digest(key))
         for key in tuple(self._live_core_events):
             if key[:6] == route:
                 del self._live_core_events[key]
@@ -159,25 +181,62 @@ class GroupReplyAdmission:
         key = [context.key, reason, event_id or [stamp(at), text]]
         return int(digest(key)[:16], 16) / (1 << 64) < probability
 
-    def observe(self, context, *, text, speaker_id, received_at, event_id=None):
+    def _settle_topic(self, key, event_id, *, withdrawn=False):
+        entries = self.observations.get(key, ())
+        for item in tuple(entries):
+            if item.get("event_id") == event_id:
+                if withdrawn:
+                    entries.remove(item)
+                else:
+                    item["pending"] = False
+        self.topic_cards.settle(digest(key), event_id, withdrawn=withdrawn)
+
+    def withdraw_observation(self, recall):
+        route = (recall.installation_id, recall.platform, recall.bot_id, recall.account_id, recall.native_scope_id)
+        for key in tuple(self.observations):
+            if key[:5] == route:
+                self._settle_topic(key, recall.message_id, withdrawn=True)
+
+    def topic_card(self, context):
+        return self.topic_cards.get(digest(self._key(context)))
+
+    def observe(self, context, *, text, speaker_id, received_at, event_id=None, pending=False, reply_ids=()):
         reset = boundary(self.runtime, context.scope)
         if reset is not None and stamp(received_at) <= reset["reset_at"]:
             return
         key = self._key(context)
         if key not in self.observations:
             if len(self.observations) >= MAX_GROUPS:
-                self.observations.pop(next(iter(self.observations)))
+                oldest = next(iter(self.observations))
+                self.observations.pop(oldest)
+                self.topic_cards.clear(digest(oldest))
             self.observations[key] = deque(maxlen=MAX_OBSERVATIONS)
+        queue = self.observations[key]
         item = {"kind": "member", "speaker_id": speaker_id,
                 "received_at": stamp(received_at), "text": clean_group_text(text)}
         if event_id is not None:
             item["event_id"] = event_id
-        if item not in self.observations[key]:
-            self.observations[key].append(item)
-            self.rhythm.observe_external_message(
-                self._rhythm_key(context),
-                timestamp=received_at.timestamp(),
-            )
+        for previous in reversed(queue):
+            if previous["speaker_id"] != speaker_id:
+                continue
+            if ((event_id and previous.get("event_id") == event_id)
+                    or (not event_id and all(previous.get(k) == v for k, v in item.items()))):
+                if pending and "pending" not in previous:
+                    previous["pending"] = True
+                return
+        for mid in reply_ids:
+            self._settle_topic(key, mid)
+        self._observation_sequence += 1
+        item["sequence"] = self._observation_sequence
+        if pending:
+            item["pending"] = True
+        queue.append(item)
+        self.rhythm.observe_external_message(self._rhythm_key(context), timestamp=received_at.timestamp())
+        # Fold the one observation leaving the recent transcript, including
+        # when the bounded deque has reached its steady length.
+        if len(queue) > 16:
+            old = queue[-17]
+            self.topic_cards.append(digest(key), [{**old, "role": "user", "content": old["text"]}])
 
     def candidate(self, context, *, text, instruction, at, settings, participation,
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
@@ -294,14 +353,8 @@ class GroupReplyAdmission:
         # Natural probabilistic view channel (talk_value^2 + turn-debt pacing).
         # Prefer routing through Laya pre-gate; without Laya, stay off by default
         # unless explicitly opted in (and capped conservatively to avoid token burn).
-        raw_talk = settings.get("group_talk_value", 0.0) if isinstance(settings, dict) else 0.0
-        talk_value = resolve_talk_value(raw_talk, default=0.0)
-        allow_without_laya = (
-            isinstance(settings, dict)
-            and settings.get("group_natural_view_without_laya_enabled") is True
-        )
-        if talk_value > 0.0 and (not conservative_without_laya or allow_without_laya):
-            effective_talk = min(talk_value, 0.15) if conservative_without_laya else talk_value
+        effective_talk = natural_view_activity(settings, without_laya=conservative_without_laya)
+        if effective_talk > 0.0:
             rhythm_event = str(event_id or digest([stamp(at), compact]))
             view = self.rhythm.evaluate_natural_view(
                 self._rhythm_key(context),
@@ -399,7 +452,9 @@ class GroupReplyAdmission:
             return True
 
     def _core_key(self, context):
-        return CORE_PREFIX + digest(self._key(context))
+        # Preserve the existing persisted receipt partition. Its contents are
+        # independently filtered by exact scope, including conversation id.
+        return CORE_PREFIX + digest(self._key(context)[:8])
 
     def _core_turns(self, context):
         row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (self._core_key(context),))
@@ -511,6 +566,7 @@ class GroupReplyAdmission:
                 saved.update(state="completed", completed_at=stamp(at))
             self._save_core_turns(connection, context, turns)
         if rhythm_record is not None:
+            self._settle_topic(self._key(context), event_id)
             try:
                 from . import group_topic_gate
                 group_topic_gate.commit_reply(

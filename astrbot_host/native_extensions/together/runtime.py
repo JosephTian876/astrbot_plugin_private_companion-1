@@ -84,10 +84,8 @@ class TogetherRuntime(NativeService, TogetherSettingsMethods, TogetherRoomsMetho
         self._identity_cache: dict[str, Any] = {'at': 0.0, 'identity': {}}
         self._provider_warn_ids: set[str] = set()
         self._ffmpeg_missing_warned = False
-        self._astrbot_room_conversations: dict[str, tuple[str, str]] = {}
         self._stt_correction_cache: dict[tuple[str, str, tuple[str, ...]], tuple[float, str]] = {}
         self._persona_cache: dict[str, Any] = {'at': 0.0, 'key': '', 'prompt': ''}
-        self._bilibili_runtime_state: dict[str, Any] = {'at': 0.0, 'linked': False, 'valid': None}
         self._background_tasks: set[asyncio.Task] = set()
         self.token_usage = TokenUsageTracker(self.data_dir / 'together_companion_token_usage.json')
         self.token_bridge = TogetherCompanionTokenBridge(self)
@@ -141,7 +139,7 @@ class TogetherRuntime(NativeService, TogetherSettingsMethods, TogetherRoomsMetho
                 if room.websocket is not None:
                     await room.websocket.close(code=1001, message='插件正在重载'.encode('utf-8'))
             except Exception as exc:
-                logger.debug('[TogetherCompanion] 关闭房间连接失败: %s', exc)
+                logger.debug('[TogetherCompanion] 关闭房间连接失败: %s', type(exc).__name__)
         background_tasks = list(self._background_tasks)
         for task in background_tasks:
             if not task.done():

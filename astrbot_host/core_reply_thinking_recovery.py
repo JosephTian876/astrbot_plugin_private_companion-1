@@ -1,4 +1,4 @@
-"""In-place KV-cache-preserving continuation for reasoning-only empty replies.
+"""In-place KV-cache-preserving continuation for reasoning-only empty replies (T1-6B).
 
 Modern reasoning models (Gemini Thinking, DeepSeek-R1, Claude Thinking) can
 occasionally exhaust thinking tokens or terminate right after reasoning with

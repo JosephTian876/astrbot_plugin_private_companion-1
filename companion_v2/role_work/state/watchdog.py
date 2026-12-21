@@ -227,6 +227,12 @@ class StateWatchdog:
                 cleared += 1
         return cleared
 
+    def settle_idle(self, schedule_key: str, *, through: datetime) -> None:
+        """After an idle decision commits, keep inputs arriving during or after the check."""
+        events = self._chat_events.get(schedule_key)
+        while events and events[0] < through:
+            events.popleft()
+
     def _chat_window_since(self, schedule_key: str, last_updated_at: datetime | None):
         events = self._chat_events.get(schedule_key)
         if not events:

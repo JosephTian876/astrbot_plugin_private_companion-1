@@ -4,8 +4,10 @@ Only current, unrevoked inputs are available to consumers. Subjective writing is
 never published as a factual SourceRecord or written to a relationship account.
 """
 
-from dataclasses import replace
+from collections import deque
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 from threading import get_ident
 from zoneinfo import ZoneInfo
@@ -15,17 +17,19 @@ from companion_v2.foundation.refs import OperationRef, RoleOwnerRef, VersionRef,
 from companion_v2.role_work.ledger import PersistentRoleLifeLedger
 from companion_v2.sources.dependencies import (
     active_validation_batch,
-    is_unguarded_checked,
     prefetch_sources_in_batch,
+    source_dep_inserts_disjoint,
+    unguarded_dependency_bounds,
     validation_batch,
 )
+from companion_v2.sources.governance import owner_required
 from companion_v2.sources.repositories import SourceRepository
 from companion_v2.storage.models import OperationState
-from companion_v2.storage.read_cache import cached_read, mutate_table
+from companion_v2.storage.read_cache import RevisionReadCache, mutate_table
 from companion_v2.storage.repositories import OperationRepository
 
 from . import codec
-from .models import (DerivativeRecord, JournalEntry, JournalHead, JournalKey, JournalKind,
+from .models import (DerivativeRecord, JournalEntry, JournalHead, JournalKey, JournalKind, JournalOrigin,
                      JournalReceipt, JournalRef, JournalState, local_day, revision)
 
 
@@ -33,7 +37,7 @@ _JOURNAL_READ_TABLES = frozenset({
     "role_journals",
     "role_journal_derivatives",
     mutate_table("sources"),
-    "source_dependencies",
+    mutate_table("source_dependencies"),
     "role_activities",
     "identity_policy_metadata",
     "identity_bindings",
@@ -44,7 +48,76 @@ _JOURNAL_READ_TABLES = frozenset({
     "access_objects",
     "object_access_shares",
 })
-_JOURNAL_CACHE_BUCKET_SECONDS = 30
+
+_WRITER_JOURNAL_TABLES = _JOURNAL_READ_TABLES | frozenset({
+    "runtime_metadata",
+    "source_dependencies",
+})
+
+
+def _decode_entry(payload):
+    return codec.entry_from_row({"content_json": payload})
+
+
+@dataclass(frozen=True)
+class _ValidatedJournalCacheEntry:
+    entry: JournalEntry
+    validated_at: datetime
+    min_expires_at: datetime | None
+    owners: frozenset[str]
+    local_date_bounds: tuple[tuple[str, str], ...]
+    source_keys: frozenset[tuple[str, str, int]]
+    runtime_metadata_epoch: int
+    source_deps_epoch: int
+
+
+def _merge_min_expires(current: datetime | None, candidate: datetime | None) -> datetime | None:
+    if candidate is None:
+        return current
+    if current is None or candidate < current:
+        return candidate
+    return current
+
+
+def _merge_local_date(bounds: dict[str, str], tz_name: str, local_date: str) -> None:
+    existing = bounds.get(tz_name)
+    if existing is None or local_date > existing:
+        bounds[tz_name] = local_date
+
+
+def _is_cache_entry_valid(
+    cached: _ValidatedJournalCacheEntry,
+    at: datetime,
+    runtime,
+    *,
+    scope,
+    batch=None,
+) -> bool:
+    if at < cached.validated_at:
+        return False
+    if cached.min_expires_at is not None and at >= cached.min_expires_at:
+        return False
+    guards = getattr(runtime, "_source_owner_guards", None)
+    if guards and any(owner in guards for owner in cached.owners):
+        return False
+    if scope is not None:
+        for tz_name, max_local_date in cached.local_date_bounds:
+            if max_local_date > at.astimezone(ZoneInfo(tz_name)).date().isoformat():
+                return False
+    if cached.source_keys and not source_dep_inserts_disjoint(
+        runtime, cached.source_deps_epoch, cached.source_keys
+    ):
+        return False
+    if cached.owners:
+        epochs = getattr(runtime, "_table_write_epochs", None)
+        meta_epoch = epochs.get("runtime_metadata", 0) if isinstance(epochs, dict) else -1
+        if meta_epoch != cached.runtime_metadata_epoch:
+            req_cache = batch.owner_required if batch is not None else None
+            conn = batch.connection if batch is not None else None
+            for owner in cached.owners:
+                if owner_required(runtime, owner, cache=req_cache, connection=conn) is not None:
+                    return False
+    return True
 
 
 class RoleJournalService:
@@ -54,6 +127,9 @@ class RoleJournalService:
         self.operations = OperationRepository(runtime)
         self.sources = SourceRepository(runtime)
         self.life = PersistentRoleLifeLedger(runtime, now=self.now)
+        # Only immutable content crosses snapshots. A rollback can reuse a
+        # revision for different text, so key the decoder by the exact payload.
+        self._decode_entry = lru_cache(maxsize=64)(_decode_entry)
 
     def _time(self, observed_at):
         return normalize_utc(self.now() if observed_at is None else observed_at, field="journal operation time")
@@ -71,41 +147,90 @@ class RoleJournalService:
                 return None
         return active_validation_batch(self.runtime, at)
 
-    def _row(self, key, *, batch=None, row_cache=None):
+    def _writer_epoch(self, batch):
+        if not getattr(batch.connection, "_tracking_enabled", False):
+            return ("changes", batch.connection.total_changes)
+        epochs = getattr(self.runtime, "_table_write_epochs", None)
+        if not isinstance(epochs, dict):
+            return ("changes", batch.connection.total_changes)
+        mut_epochs = getattr(self.runtime, "_table_mutation_epochs", None)
+        table_sum = 0
+        for table in _WRITER_JOURNAL_TABLES:
+            if table.endswith(":mutate"):
+                base = table[:-7]
+                table_sum += mut_epochs.get(base, 0) if mut_epochs is not None else epochs.get(base, 0)
+            else:
+                table_sum += epochs.get(table, 0)
+        return (
+            "tables",
+            table_sum,
+            getattr(self.runtime, "_schema_mutation_epoch", 0),
+            getattr(self.runtime, "_transaction_rollback_epoch", 0),
+        )
+
+    def _validation_cache(self, batch):
+        if batch is None:
+            return {}
+        if getattr(self.runtime, "_write_owner_thread_id", None) != get_ident():
+            return batch.extras
+        # A writer can edit the graph without ending its snapshot. Reuse work
+        # until a journal/source/governance table changes; unrelated writes
+        # (execution tasks, experiences, model calls) keep the cache intact.
+        epoch = self._writer_epoch(batch)
+        cached = batch.extras.get("role_journal.writer")
+        if cached is None or cached[0] != epoch:
+            cached = batch.extras["role_journal.writer"] = (epoch, {})
+        return cached[1]
+
+    def _read_cache(self) -> RevisionReadCache | None:
+        cache = getattr(self.runtime, "_read_cache", None)
+        return cache if isinstance(cache, RevisionReadCache) else None
+
+    def _peek_validated_read_cache(
+        self,
+        read_cache: RevisionReadCache | None,
+        key: JournalKey,
+        at: datetime,
+        *,
+        scope,
+        recipient,
+        batch=None,
+    ) -> _ValidatedJournalCacheEntry | None:
+        if read_cache is None:
+            return None
+        ck = ("role_journal.validated", key, scope, recipient)
+        hit, cached, token = read_cache.peek(ck, _JOURNAL_READ_TABLES)
+        if not hit and token is None:
+            hit, cached = read_cache.peek_for_writer(ck, _JOURNAL_READ_TABLES)
+        if (
+            hit
+            and isinstance(cached, _ValidatedJournalCacheEntry)
+            and _is_cache_entry_valid(cached, at, self.runtime, scope=scope, batch=batch)
+        ):
+            return cached
+        return None
+
+    def _row(self, key, *, cache=None):
         if not isinstance(key, JournalKey):
             raise ValueError("journal key must be explicit")
         self._owner(key.owner)
-        if batch is not None:
-            key_digests = batch.extras.setdefault("role_journal.key_digests", {})
-            entry_key = key_digests.get(key)
-            if entry_key is None:
-                entry_key = digest(key)
-                key_digests[key] = entry_key
-            target_cache = batch.extras.get("role_journal.rows")
-            if target_cache is not None and entry_key in target_cache:
-                return target_cache[entry_key]
-        else:
-            entry_key = digest(key)
-            if row_cache is not None and entry_key in row_cache:
-                return row_cache[entry_key]
-        row = self.runtime.read_one("SELECT * FROM role_journals WHERE entry_key = ?", (entry_key,))
-        if batch is not None:
-            batch.extras.setdefault("role_journal.rows", {})[entry_key] = row
-        elif row_cache is not None:
-            row_cache[entry_key] = row
-        return row
+        if cache is None:
+            return self.runtime.read_one("SELECT * FROM role_journals WHERE entry_key = ?", (digest(key),))
+        entry_key = self._entry_key(key, cache)
+        rows = cache.setdefault("role_journal.rows", {})
+        if entry_key not in rows:
+            rows[entry_key] = self.runtime.read_one("SELECT * FROM role_journals WHERE entry_key = ?", (entry_key,))
+        return rows[entry_key]
 
-    def _prefetch_rows(self, candidates, checked, batch, *, row_cache=None):
-        if batch is not None:
-            if not batch.active:
-                return
-            target_cache = batch.extras.setdefault("role_journal.rows", {})
-            key_digests = batch.extras.setdefault("role_journal.key_digests", {})
-        elif row_cache is not None:
-            target_cache = row_cache
-            key_digests = None
-        else:
-            return
+    @staticmethod
+    def _entry_key(key, cache):
+        digests = cache.setdefault("role_journal.key_digests", {})
+        if key not in digests:
+            digests[key] = digest(key)
+        return digests[key]
+
+    def _prefetch_rows(self, candidates, checked, cache):
+        target_cache = cache.setdefault("role_journal.rows", {})
         missing_keys = []
         seen = set()
         inst_id = self.runtime.installation_id
@@ -114,13 +239,7 @@ class RoleJournalService:
                     or candidate in checked
                     or candidate.owner.installation_id != inst_id):
                 continue
-            if key_digests is not None:
-                entry_key = key_digests.get(candidate)
-                if entry_key is None:
-                    entry_key = digest(candidate)
-                    key_digests[candidate] = entry_key
-            else:
-                entry_key = digest(candidate)
+            entry_key = self._entry_key(candidate, cache)
             if entry_key not in target_cache and entry_key not in seen:
                 seen.add(entry_key)
                 missing_keys.append(entry_key)
@@ -161,6 +280,19 @@ class RoleJournalService:
 
     def _validated(self, key, at, *, expected_revision=None, forbidden=None, scope=None, recipient=None,
                    realign_direct=False):
+        return self._validate_roots(
+            ((key, expected_revision),),
+            at,
+            forbidden=forbidden,
+            scope=scope,
+            recipient=recipient,
+            realign_direct=realign_direct,
+        )[0]
+
+    def _validate_roots(self, roots, at, *, forbidden=None, scope=None, recipient=None, realign_direct=False):
+        if not roots:
+            return ()
+
         def dependency_changed(dependency_key, expected, current):
             details = {}
             if scope is not None:
@@ -176,26 +308,44 @@ class RoleJournalService:
                 details=details,
             )
 
-        batch = self._read_only_batch(at) if forbidden is None and not realign_direct else None
-        # Source metadata/edge prefetch uses active_validation_batch (invalidated on
-        # every source/edge write), so even writer-owned validations batch-seek via
-        # chunked IN (...) instead of issuing hundreds of sequential point SELECTs.
-        source_batch = active_validation_batch(self.runtime, at) if forbidden is None and not realign_direct else None
-        local_rows = {} if batch is None else None
-        # A read snapshot fixes the revision of each key. Reuse a completed check
-        # only for the same audience, and still check each incoming reference.
-        cache_key = ("role_journal.validated", scope, recipient)
-        validated_cache = batch.extras.setdefault(cache_key, {}) if batch is not None else None
-        entry_cache = batch.extras.setdefault("role_journal.entries", {}) if batch is not None else None
-        pending = [(key, expected_revision)]
+        batch = active_validation_batch(self.runtime, at)
+        cache = self._validation_cache(batch) if not realign_direct else {}
+        # A cycle check is valid only for that precise write target. Always
+        # compare each incoming reference to the verified revision.
+        cache_key = ("role_journal.validated", scope, recipient, forbidden)
+        validated_cache = cache.setdefault(cache_key, {}) if batch is not None and not realign_direct else None
+        bounds_key = ("role_journal.validated_bounds", scope, recipient, forbidden)
+        bounds_cache = cache.setdefault(bounds_key, {}) if validated_cache is not None else None
+        entry_cache = cache.setdefault("role_journal.entries", {})
+        can_use_read_cache = forbidden is None and not realign_direct
+        read_cache = self._read_cache() if can_use_read_cache else None
+        read_cache_token = read_cache.epoch_token(_JOURNAL_READ_TABLES) if read_cache is not None else None
+        write_epochs = getattr(self.runtime, "_table_write_epochs", None)
+        meta_epoch_start = write_epochs.get("runtime_metadata", 0) if isinstance(write_epochs, dict) else 0
+        dep_epoch_start = write_epochs.get("source_dependencies", 0) if isinstance(write_epochs, dict) else 0
         checked = {}
-        checked_sources = set()
         visited_entries = {}
+        newly_visited = {}
+        read_cache_hits = set()
+        seen_source_checks = set()
+        pending_source_checks = []
+        walk_owners: set[str] = set()
+        walk_min_expires: datetime | None = None
+        walk_local_dates: dict[str, str] = {}
+        walk_source_keys: set[tuple[str, str, int]] = set()
         all_unguarded = True
-        result = None
+        root_key = roots[0][0] if realign_direct and len(roots) == 1 else None
+        root_visited = False
+        if len(roots) > 1:
+            self._prefetch_rows(
+                (key for key, _ in roots),
+                checked,
+                cache,
+            )
+        pending = deque(roots)
         while pending:
-            current, expected = pending.pop()
-            if current == forbidden or (realign_direct and current == key and result is not None):
+            current, expected = pending.popleft()
+            if current == forbidden or (realign_direct and current == root_key and root_visited):
                 raise TaskError("journal_dependency_cycle", "journal writing cannot depend on itself indirectly")
             if current in checked:
                 if expected is not None and checked[current] != expected:
@@ -205,43 +355,66 @@ class RoleJournalService:
                 cached_entry = validated_cache[current]
                 if expected is not None and cached_entry.reference.revision != expected:
                     raise dependency_changed(current, expected, cached_entry.reference.revision)
-                if result is None:
-                    result = cached_entry
                 checked[current] = cached_entry.reference.revision
+                visited_entries[current] = cached_entry
+                if all_unguarded:
+                    cached_bounds = bounds_cache.get(current) if bounds_cache is not None else None
+                    if cached_bounds is None:
+                        all_unguarded = False
+                    else:
+                        walk_owners.update(cached_bounds.owners)
+                        walk_source_keys.update(cached_bounds.source_keys)
+                        walk_min_expires = _merge_min_expires(walk_min_expires, cached_bounds.min_expires_at)
+                        for tz_name, max_day in cached_bounds.local_date_bounds:
+                            _merge_local_date(walk_local_dates, tz_name, max_day)
                 continue
-            row = self._row(current, batch=batch, row_cache=local_rows)
+            row = self._row(current, cache=cache)
             if row is None or row["state"] != JournalState.ACTIVE.value:
                 raise TaskError("journal_unavailable", "journal date is absent or deleted")
+            if expected is not None and row["revision"] != expected:
+                raise dependency_changed(current, expected, row["revision"])
+            if read_cache is not None:
+                cached_read_entry = self._peek_validated_read_cache(
+                    read_cache, current, at, scope=scope, recipient=recipient, batch=batch
+                )
+                if cached_read_entry is not None and cached_read_entry.entry.reference.revision == row["revision"]:
+                    checked[current] = cached_read_entry.entry.reference.revision
+                    visited_entries[current] = cached_read_entry.entry
+                    newly_visited[current] = cached_read_entry.entry
+                    read_cache_hits.add(current)
+                    walk_owners.update(cached_read_entry.owners)
+                    walk_source_keys.update(cached_read_entry.source_keys)
+                    walk_min_expires = _merge_min_expires(walk_min_expires, cached_read_entry.min_expires_at)
+                    for tz_name, max_day in cached_read_entry.local_date_bounds:
+                        _merge_local_date(walk_local_dates, tz_name, max_day)
+                    continue
             entry_key = row["entry_key"]
-            entry = None
-            if entry_cache is not None:
-                cached_parsed = entry_cache.get(entry_key)
-                if cached_parsed is not None and cached_parsed[0] == row["revision"]:
-                    entry = cached_parsed[1]
-            if entry is None:
+            cached_parsed = entry_cache.get(entry_key)
+            if cached_parsed is not None and cached_parsed[0] == row["revision"]:
+                entry = cached_parsed[1]
+            else:
                 try:
-                    entry = codec.entry_from_row(row)
+                    payload = row["content_json"]
+                    entry = self._decode_entry(payload) if len(payload) <= 32768 else codec.entry_from_row(row)
                 except (AttributeError, KeyError, TypeError, ValueError) as error:
                     raise TaskError("journal_unavailable", "stored journal content could not be decoded") from error
-                if entry_cache is not None:
-                    entry_cache[entry_key] = (row["revision"], entry)
+                entry_cache[entry_key] = (row["revision"], entry)
             if scope is not None:
                 if entry.draft.context.scope != scope or any(a.scope != scope for a in entry.activity_evidence):
                     raise TaskError("journal_context_mismatch", "journal ancestry belongs to another conversation")
                 if (entry.updated_at > at
                         or current.local_date > at.astimezone(ZoneInfo(entry.draft.context.timezone)).date().isoformat()):
                     raise TaskError("journal_not_active", "journal is not available at this time")
-            if expected is not None and row["revision"] != expected:
-                raise dependency_changed(current, expected, row["revision"])
-            if realign_direct and current == key:
+                _merge_local_date(walk_local_dates, entry.draft.context.timezone, current.local_date)
+            if realign_direct and current == root_key and not root_visited:
                 journals = self._current_journal_inputs(entry)
                 if journals == entry.draft.journals:
                     raise TaskError("journal_dependencies_already_aligned", "journal already uses current inputs")
                 entry = replace(entry, draft=replace(entry.draft, journals=journals))
-            if result is None:
-                result = entry
+                root_visited = True
             checked[current] = entry.reference.revision
             visited_entries[current] = entry
+            newly_visited[current] = entry
             sources = list(entry.draft.sources)
             source_hashes = {}
             if scope is not None:
@@ -252,45 +425,90 @@ class RoleJournalService:
                     if activity.reading is not None:
                         sources.append(activity.reading.source)
                         source_hashes[activity.reading.source] = activity.reading.content_hash
-            if source_batch is not None and sources:
-                uncached_sources = [
-                    src for src in sources
-                    if (src, source_hashes.get(src)) not in checked_sources
-                ]
-                if uncached_sources:
-                    prefetch_sources_in_batch(self.runtime, source_batch, uncached_sources)
             for source in sources:
                 check_key = (source, source_hashes.get(source))
-                if check_key not in checked_sources:
-                    if scope is None:
-                        require(self.sources.validate_reference(source, observed_at=at))
-                    else:
-                        if source.scope != scope:
-                            raise TaskError("journal_context_mismatch", "journal source belongs to another conversation")
-                        require(self.sources.validate_reference_for_audience(source, recipient=recipient, observed_at=at,
-                            expected_content_hash=source_hashes.get(source)))
-                    checked_sources.add(check_key)
-                    if validated_cache is not None and not is_unguarded_checked(self.runtime, source, at):
-                        all_unguarded = False
+                if check_key not in seen_source_checks:
+                    seen_source_checks.add(check_key)
+                    pending_source_checks.append(check_key)
             if len(entry.draft.journals) > 1:
                 self._prefetch_rows(
                     (ref.key for ref in entry.draft.journals),
                     checked,
-                    batch,
-                    row_cache=local_rows,
+                    cache,
                 )
             pending.extend((ref.key, ref.revision) for ref in entry.draft.journals)
+        if batch is not None and pending_source_checks:
+            prefetch_sources_in_batch(
+                self.runtime,
+                batch,
+                [source for source, _ in pending_source_checks],
+            )
+        for source, expected_hash in pending_source_checks:
+            if scope is None:
+                require(self.sources.validate_reference(source, observed_at=at))
+            else:
+                if source.scope != scope:
+                    raise TaskError("journal_context_mismatch", "journal source belongs to another conversation")
+                require(self.sources.validate_reference_for_audience(source, recipient=recipient, observed_at=at,
+                    expected_content_hash=expected_hash))
+            if all_unguarded:
+                unguarded, src_owners, src_min_expires, src_keys = unguarded_dependency_bounds(
+                    self.runtime, source, at
+                )
+                if not unguarded:
+                    all_unguarded = False
+                else:
+                    walk_owners.update(src_owners)
+                    walk_source_keys.update(src_keys)
+                    walk_min_expires = _merge_min_expires(walk_min_expires, src_min_expires)
         if (
             validated_cache is not None
             and all_unguarded
+            and newly_visited
             and batch is not None
             and batch.active
-            and batch.extras.get(cache_key) is validated_cache
+            and self._validation_cache(batch).get(cache_key) is validated_cache
         ):
             # Publish only after the full graph passes. Each key needs one entry,
             # not a copy of all its ancestors.
-            validated_cache.update(visited_entries)
-        return result
+            owners_fs = frozenset(walk_owners)
+            source_keys_fs = frozenset(walk_source_keys)
+            local_date_bounds = tuple(sorted(walk_local_dates.items())) if scope is not None else ()
+            validated_cache.update(newly_visited)
+            if bounds_cache is not None:
+                for visited_key, visited_entry in newly_visited.items():
+                    bounds_cache[visited_key] = _ValidatedJournalCacheEntry(
+                        visited_entry,
+                        at,
+                        walk_min_expires,
+                        owners_fs,
+                        local_date_bounds,
+                        source_keys_fs,
+                        meta_epoch_start,
+                        dep_epoch_start,
+                    )
+            if read_cache is not None and read_cache_token is not None:
+                guards = getattr(self.runtime, "_source_owner_guards", None)
+                if not guards or not any(owner in guards for owner in owners_fs):
+                    for visited_key, visited_entry in newly_visited.items():
+                        if visited_key in read_cache_hits:
+                            continue
+                        read_cache.store(
+                            ("role_journal.validated", visited_key, scope, recipient),
+                            _JOURNAL_READ_TABLES,
+                            read_cache_token,
+                            _ValidatedJournalCacheEntry(
+                                visited_entry,
+                                at,
+                                walk_min_expires,
+                                owners_fs,
+                                local_date_bounds,
+                                source_keys_fs,
+                                meta_epoch_start,
+                                dep_epoch_start,
+                            ),
+                        )
+        return tuple(visited_entries[key] for key, _ in roots)
 
     def _current_journal_inputs(self, entry):
         replacements = []
@@ -349,35 +567,34 @@ class RoleJournalService:
         return tuple(codec.head_from_row(row) for row in rows)
 
     def get(self, key, *, observed_at=None):
+        return self._read_entry(key, self._time(observed_at))
+
+    def get_many(self, refs, *, observed_at=None):
+        """Validate and return multiple journal references in one shared graph walk."""
+        if not refs:
+            return ()
         at = self._time(observed_at)
+        pairs = tuple((ref.key, ref.revision) for ref in refs)
         if active_validation_batch(self.runtime, at) is not None:
-            return self._validated(key, at)
-        cache_key = ("role_journal.get", key, int(at.timestamp() // _JOURNAL_CACHE_BUCKET_SECONDS))
-
-        def _load():
-            with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
-                return self._validated(key, at)
-
-        return cached_read(self.runtime, cache_key, _JOURNAL_READ_TABLES, _load, singleflight=True)
+            return self._validate_roots(pairs, at)
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+            return self._validate_roots(pairs, at)
 
     def get_for_audience(self, key, *, scope, recipient, observed_at=None):
         """Check the entire ancestry's scope and source audience; grants no action permission."""
-        at = self._time(observed_at)
+        return self._read_entry(key, self._time(observed_at), scope=scope, recipient=recipient)
+
+    def _read_entry(self, key, at, *, scope=None, recipient=None):
         if active_validation_batch(self.runtime, at) is not None:
             return self._validated(key, at, scope=scope, recipient=recipient)
-        cache_key = (
-            "role_journal.get_for_audience",
-            key,
-            scope,
-            recipient,
-            int(at.timestamp() // _JOURNAL_CACHE_BUCKET_SECONDS),
-        )
-
-        def _load():
-            with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
-                return self._validated(key, at, scope=scope, recipient=recipient)
-
-        return cached_read(self.runtime, cache_key, _JOURNAL_READ_TABLES, _load, singleflight=True)
+        if not isinstance(key, JournalKey):
+            raise ValueError("journal key must be explicit")
+        self._owner(key.owner)
+        cached = self._peek_validated_read_cache(self._read_cache(), key, at, scope=scope, recipient=recipient)
+        if cached is not None:
+            return cached.entry
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+            return self._validated(key, at, scope=scope, recipient=recipient)
 
     def context_days(self, owner, scope, *, observed_at, limit=32):
         """Recent same-scope metadata; every selected body still requires an authorized read."""
@@ -513,10 +730,17 @@ class RoleJournalService:
             updated = JournalHead(key, head.revision + 1, state, at)
             content = None
             if draft is not None:
+                source_batch = active_validation_batch(self.runtime, at)
+                if source_batch is not None and draft.sources:
+                    prefetch_sources_in_batch(self.runtime, source_batch, draft.sources)
                 for source in draft.sources:
                     require(self.sources.validate_reference(source, observed_at=at))
-                for ref in draft.journals:
-                    self._validated(ref.key, at, expected_revision=ref.revision, forbidden=key)
+                if draft.journals:
+                    self._validate_roots(
+                        tuple((ref.key, ref.revision) for ref in draft.journals),
+                        at,
+                        forbidden=key,
+                    )
                 evidence = []
                 for ref in draft.activities:
                     activity = self.life.activity(ref.lineage_id, owner=key.owner)
@@ -525,6 +749,13 @@ class RoleJournalService:
                     if activity.reading is not None and activity.reading.source not in draft.sources:
                         raise TaskError("journal_reading_source_required", "reading activity must retain its original source dependency")
                     evidence.append(activity)
+                if action == "save" and draft.origin is JournalOrigin.GENERATED and head.state is JournalState.ACTIVE:
+                    # Repeated generation can return the same draft. Check all
+                    # dependencies first, then preserve the revision and readers
+                    # only when even the captured evidence is unchanged.
+                    existing = JournalEntry(JournalRef(key, head.revision), draft, tuple(evidence), head.updated_at)
+                    if row["content_json"] == encode(existing):
+                        return self._finish(connection, JournalReceipt(operation_id, "unchanged", head), at)
                 content = encode(JournalEntry(JournalRef(key, updated.revision), draft, tuple(evidence), at))
             if row is None:
                 connection.execute("INSERT INTO role_journals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",

@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from inspect import isawaitable
 import logging
 import re
 import time
@@ -34,6 +35,8 @@ from .core_reply_presentation import CONTROL_TYPES
 
 logger = logging.getLogger(__name__)
 MEMORY_OUTGOING_SEGMENTS_EXTRA = "_memory_outgoing_segments"
+MEMORY_OUTGOING_RECEIPTS_EXTRA = "_memory_outgoing_receipts"
+MEMORY_CONFIRM_RECEIPTS_EXTRA = "_memory_confirm_outgoing_receipts"
 GROUP_SCROLL_KEY_EXTRA = "_companion_v2_group_scroll_key"
 GROUP_INBOUND_SEQ_EXTRA = "_companion_v2_group_inbound_seq"
 GROUP_INBOUND_MONOTONIC_EXTRA = "_companion_v2_group_inbound_monotonic"
@@ -83,31 +86,47 @@ class GroupScrollDistanceTracker:
 
     def __init__(self, *, max_groups: int = _SCROLL_TRACKER_MAX_GROUPS) -> None:
         self._max_groups = max(16, int(max_groups))
-        self._seqs: OrderedDict[str, int] = OrderedDict()
+        self._groups: OrderedDict[str, OrderedDict[str | int, tuple[int, bool, float]]] = OrderedDict()
 
-    def observe_message(self, group_key: str) -> int:
+    def observe_message(self, group_key: str, *, message_id="", is_bot=False, now=None) -> int:
         key = str(group_key or "").strip()
         if not key:
             return 0
-        seq = self._seqs.get(key, 0) + 1
-        self._seqs[key] = seq
-        self._seqs.move_to_end(key)
-        while len(self._seqs) > self._max_groups:
-            self._seqs.popitem(last=False)
+        messages = self._groups.setdefault(key, OrderedDict())
+        self._groups.move_to_end(key)
+        while len(self._groups) > self._max_groups:
+            self._groups.popitem(last=False)
+        mid = str(message_id or "").strip()
+        if mid and mid in messages:
+            return messages[mid][0]
+        seq = self.current_seq(key) + 1
+        messages[mid or seq] = (seq, bool(is_bot), time.monotonic() if now is None else now)
+        if len(messages) > 128:
+            messages.popitem(last=False)
         return seq
 
+    def message(self, group_key, message_id):
+        messages = self._groups.get(group_key)
+        return messages.get(str(message_id or "").strip()) if messages else None
+
+    def last_message(self, group_key: str, *, now=None) -> tuple[bool, float] | None:
+        messages = self._groups.get(group_key)
+        if not messages:
+            return None
+        _, is_bot, at = next(reversed(messages.values()))
+        return is_bot, max(0.0, (time.monotonic() if now is None else now) - at)
+
     def current_seq(self, group_key: str) -> int:
-        key = str(group_key or "").strip()
-        return self._seqs.get(key, 0) if key else 0
+        messages = self._groups.get(str(group_key or "").strip())
+        return next(reversed(messages.values()))[0] if messages else 0
 
     def distance_since(self, group_key: str, inbound_seq: int) -> int:
         if not group_key or inbound_seq <= 0:
             return 0
-        current = self.current_seq(group_key)
-        return max(0, current - int(inbound_seq))
+        return max(0, self.current_seq(group_key) - int(inbound_seq))
 
     def clear(self) -> None:
-        self._seqs.clear()
+        self._groups.clear()
 
 
 _GROUP_SCROLL_TRACKER = GroupScrollDistanceTracker()
@@ -139,13 +158,11 @@ def observe_group_arrival(event, context, message_id, received_at):
     if not key or not message_id:
         return
     is_bot = str(event.get_sender_id()) == str(context.scope.account_id)
-    seq = _GROUP_SCROLL_TRACKER.observe_message(key)
+    seq = _GROUP_SCROLL_TRACKER.observe_message(key, message_id=message_id, is_bot=is_bot, now=received_at)
+    first = _GROUP_SCROLL_TRACKER.message(key, message_id)
     event.set_extra(GROUP_SCROLL_KEY_EXTRA, key)
     event.set_extra(GROUP_INBOUND_SEQ_EXTRA, seq)
-    event.set_extra(
-        GROUP_INBOUND_MONOTONIC_EXTRA,
-        float(received_at) if isinstance(received_at, (int, float)) else time.monotonic(),
-    )
+    event.set_extra(GROUP_INBOUND_MONOTONIC_EXTRA, first[2])
     if not is_bot:
         try:
             _observe_inbound_group_stickers(event, context, key, now=received_at)
@@ -166,7 +183,11 @@ def _group_scroll_key(event, prepared):
 def observe_group_send(event, state, message_id):
     prepared = state.get("prepared")
     if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
-        _GROUP_SCROLL_TRACKER.observe_message(_group_scroll_key(event, prepared))
+        _GROUP_SCROLL_TRACKER.observe_message(
+            _group_scroll_key(event, prepared), message_id=message_id, is_bot=True,
+        )
+
+
 def _resolve_scrolled_distance_and_elapsed(event, prepared, *, now: float | None = None) -> tuple[int, float]:
     """Compute how many group messages scrolled past and elapsed seconds since arrival."""
     scrolled = 0
@@ -185,11 +206,7 @@ def _resolve_scrolled_distance_and_elapsed(event, prepared, *, now: float | None
             if isinstance(prepared, Mapping) and type(prepared.get("group_inbound_seq")) is int
             else (getter(GROUP_INBOUND_SEQ_EXTRA) if callable(getter) else None)
         )
-        group_key = ""
-        if isinstance(prepared, Mapping):
-            group_key = str(prepared.get("group_scroll_key") or "").strip()
-        if not group_key:
-            group_key = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        group_key = _group_scroll_key(event, prepared)
         if type(inbound_seq) is int and inbound_seq > 0 and group_key:
             scrolled = _GROUP_SCROLL_TRACKER.distance_since(group_key, inbound_seq)
     if elapsed <= 0.0:
@@ -204,7 +221,7 @@ def _resolve_scrolled_distance_and_elapsed(event, prepared, *, now: float | None
     return scrolled, elapsed
 
 
-def resolve_multitarget_route(bundle, attrs):
+def resolve_multitarget_route(bundle, attrs, *, prepared=None):
     """Validate a ``<pc_reply>`` header against the turn's immutable slot whitelist.
 
     Returns a route dict with ``valid=True`` and exact ``(slot, sender_id, quote_msg_id)``
@@ -223,8 +240,21 @@ def resolve_multitarget_route(bundle, attrs):
                 "quote_msg_id": "",
             }
         return None
+    parsed = attrs if isinstance(attrs, Mapping) else {}
+    quote = str(parsed.get("quote") or "").strip()
+    alias = str(parsed.get("alias") or "").strip()
+    if not alias and quote.lstrip("[").startswith("m"):
+        alias = quote
+    prepared = prepared if isinstance(prepared, Mapping) else {}
+    alias_map = prepared.get("message_alias_map") or (bundle.get("message_alias_map") if has_bundle else None)
+    alias_id = resolve_short_message_alias(alias, alias_map) if alias else ""
+    meta = (prepared.get("message_alias_meta") or {}).get(alias.strip("[]"))
+    invalid = {"valid": False, "slot": "", "sender_id": "", "quote_msg_id": ""}
+    if alias and (not alias_id or (prepared and (not isinstance(meta, Mapping)
+                  or str(meta.get("message_id") or "") != alias_id))):
+        return invalid
     if not has_bundle:
-        parsed_single = attrs if isinstance(attrs, Mapping) else {}
+        parsed_single = parsed
         if str(parsed_single.get("action") or parsed_single.get("mode") or "").strip().lower() == "skip":
             return {
                 "valid": False,
@@ -233,6 +263,12 @@ def resolve_multitarget_route(bundle, attrs):
                 "sender_id": "",
                 "quote_msg_id": "",
             }
+        if alias_id and isinstance(meta, Mapping) and not parsed.get("slot") and not parsed.get("to"):
+            trusted = _trusted_inputs(prepared)
+            if trusted and str(meta.get("speaker_id") or "") == trusted[0][1]:
+                return {"valid": True, "slot": "", "single": True, "sender_id": trusted[0][1],
+                        "quote_alias": alias, "quote_msg_id": alias_id}
+            return invalid
         slot_label = str((attrs or {}).get("slot") or (attrs or {}).get("to") or "").strip()
         logger.warning(
             "[CompanionV2] 群聊单目标回复出现未声明的 <pc_reply> 槽位，已降级纯文本防误引用 slot=%s",
@@ -246,7 +282,6 @@ def resolve_multitarget_route(bundle, attrs):
         }
     slot_map = bundle.get("slot_map") if isinstance(bundle.get("slot_map"), Mapping) else {}
     slots = tuple(bundle.get("slots") or ())
-    parsed = attrs if isinstance(attrs, Mapping) else {}
     if str(parsed.get("action") or parsed.get("mode") or "").strip().lower() == "skip":
         return {
             "valid": False,
@@ -267,14 +302,7 @@ def resolve_multitarget_route(bundle, attrs):
                 matched = candidate
     else:
         to_id = str(parsed.get("to") or "").strip()
-        quote_id = str(parsed.get("quote") or "").strip()
-        alias_map = bundle.get("message_alias_map") if isinstance(bundle.get("message_alias_map"), Mapping) else None
-        alias_raw = str(parsed.get("alias") or "").strip()
-        if not alias_raw and quote_id.startswith("m") and alias_map:
-            alias_raw = quote_id
-        resolved_alias_id = resolve_short_message_alias(alias_raw, alias_map) if alias_raw else ""
-        if resolved_alias_id:
-            quote_id = resolved_alias_id
+        quote_id = alias_id or quote
         all_candidates = [
             item for item in slots
             if isinstance(item, Mapping)
@@ -315,43 +343,71 @@ def resolve_multitarget_route(bundle, attrs):
             "sender_id": "",
             "quote_msg_id": "",
         }
+    if parsed.get("to") and str(parsed["to"]).strip() != str(matched.get("sender_id")):
+        return invalid
+    if alias_id:
+        identifiers = {str(value) for value in matched.get("message_ids", ())}
+        identifiers.add(str(matched.get("quote_msg_id") or ""))
+        if alias_id not in identifiers or (meta and str(meta.get("speaker_id")) != str(matched.get("sender_id"))):
+            return invalid
     return {
         "valid": True,
         "slot": str(matched.get("slot") or slot_key),
+        **({"quote_alias": alias} if alias_id else {}),
         "sender_id": str(matched.get("sender_id") or ""),
-        "quote_msg_id": str(matched.get("quote_msg_id") or ""),
+        "quote_msg_id": alias_id or str(matched.get("quote_msg_id") or ""),
         "display_name": str(matched.get("display_name") or ""),
     }
 
 
-def record_memory_outgoing_segment(
-    event,
-    *,
-    target_sender_id="",
-    target_sender_name="",
-    quote_msg_id="",
-    text="",
-):
-    """Append a neutral delivered segment record to ``event.extra`` for downstream memory hooks."""
+def begin_memory_delivery(event):
+    """An empty list means this managed turn has not delivered any text."""
+    event.set_extra(MEMORY_OUTGOING_SEGMENTS_EXTRA, [])
+    event.set_extra(MEMORY_OUTGOING_RECEIPTS_EXTRA, [])
+
+
+async def record_memory_outgoing_segment(event, state, text, message_id=""):
+    """Bind the actual platform return to a single visible text part."""
     cleaned = str(text or "").strip()
-    if event is None or not cleaned:
+    if not cleaned:
         return
-    getter = getattr(event, "get_extra", None)
-    setter = getattr(event, "set_extra", None)
-    if not callable(getter) or not callable(setter):
+    from .core_reply_followup_guard import _event_display_name, event_sender_id
+
+    prepared = state.get("prepared") if isinstance(state.get("prepared"), Mapping) else {}
+    route = state.get("_multitarget_active_route")
+    if isinstance(route, Mapping):
+        sender = str(route.get("sender_id") or "") if route.get("valid") else ""
+        name = str(route.get("display_name") or "") if route.get("valid") else ""
+        quote = str(route.get("quote_msg_id") or "") if route.get("valid") else ""
+    else:
+        principal = getattr(prepared.get("native_input"), "principal", None)
+        sender = str(getattr(principal, "native_account_id", "") or event_sender_id(event))
+        name = _event_display_name(event, "")
+        quote = str(prepared.get("event_id") or "")
+    segments = event.get_extra(MEMORY_OUTGOING_SEGMENTS_EXTRA)
+    receipts = event.get_extra(MEMORY_OUTGOING_RECEIPTS_EXTRA)
+    if not isinstance(segments, list) or not isinstance(receipts, list) or len(segments) != len(receipts):
         return
-    existing = getter(MEMORY_OUTGOING_SEGMENTS_EXTRA)
-    entries = list(existing) if isinstance(existing, list) else []
-    item = {
-        "target_sender_id": str(target_sender_id or ""),
-        "quote_msg_id": str(quote_msg_id or ""),
-        "text": cleaned,
+    receipt = {
+        "segment_index": len(segments),
+        "event_id": str(prepared.get("event_id") or ""),
+        "message_id": message_id,
+        "delivery_status": "accepted" if message_id else "returned",
     }
-    sender_name = str(target_sender_name or "").strip()
-    if sender_name:
-        item["target_sender_name"] = sender_name
-    entries.append(item)
-    setter(MEMORY_OUTGOING_SEGMENTS_EXTRA, entries)
+    segment = {"target_sender_id": sender, "quote_msg_id": quote, "text": cleaned}
+    if name.strip():
+        segment["target_sender_name"] = name.strip()
+    segments.append(segment)
+    receipts.append(receipt)
+    callback = event.get_extra(MEMORY_CONFIRM_RECEIPTS_EXTRA)
+    if callable(callback):
+        try:
+            result = callback(event)
+            if isawaitable(result):
+                await result
+        except Exception as error:
+            # A post-send subscriber cannot change a platform receipt or cause replay.
+            logger.warning("[CompanionV2] 出站回执订阅者处理失败 error_type=%s", type(error).__name__)
 
 
 def _kind(component):
@@ -604,29 +660,58 @@ def prepare_core_reply_outbound_message(
                 effective_inputs = (
                     (str(route.get("quote_msg_id") or ""), str(route.get("sender_id") or "")),
                 )
-                effective_sequence = 1 if route.get("first_for_slot", True) else 2
+                first = segment_index == first_text_segment if route.get("single") else route.get("first_for_slot", True)
+                effective_sequence = 1 if first else 2
                 effective_first_sequence = 1
                 settings = {**settings, "reply_quote_skip_chars": 0}
         native_ids = getattr(getattr(event, "platform_meta", None), "name", "") == "wechat_native"
+        requested_alias = str((route or {}).get("quote_alias") or (core or {}).get("quote_alias")
+                              or prepared.get("quote_alias") or "").strip()
+        alias_resolved_id = ""
+        alias_distance = 0
+        if requested_alias and prepared.get("channel") == "group":
+            alias_map = prepared.get("message_alias_map")
+            candidate = resolve_short_message_alias(requested_alias, alias_map)
+            meta = (prepared.get("message_alias_meta") or {}).get(requested_alias.strip("[]"))
+            if (candidate and effective_inputs and isinstance(meta, Mapping)
+                    and str(meta.get("message_id") or "") == candidate
+                    and str(meta.get("speaker_id") or "") == effective_inputs[0][1]
+                    and (not route or candidate == effective_inputs[0][0])):
+                alias_resolved_id = candidate
+                effective_inputs = ((candidate, effective_inputs[0][1]),)
+                if type(meta.get("distance_from_latest")) is int:
+                    alias_distance = max(0, meta["distance_from_latest"])
+            else:
+                settings = {**settings, "reply_quote_enabled": False}
         target_distance = _target_distance(event, prepared, core)
         latency_seconds = _response_latency_seconds(prepared, now=now)
         scrolled, elapsed = _resolve_scrolled_distance_and_elapsed(event, prepared)
         target_elapsed = float(elapsed or latency_seconds or 0.0)
+        prev_was_self = False
+        gap = latency_seconds
         if prepared.get("channel") == "group":
-            target_distance = max(target_distance or 0, scrolled)
+            key = _group_scroll_key(event, prepared)
+            target_id = effective_inputs[0][0] if effective_inputs else ""
+            target = _GROUP_SCROLL_TRACKER.message(key, target_id)
+            if target is not None:
+                target_distance = _GROUP_SCROLL_TRACKER.distance_since(key, target[0])
+                elapsed = max(0.0, time.monotonic() - target[2])
+            else:
+                target_distance = max(target_distance or 0, alias_distance + scrolled)
             latency_seconds = elapsed or latency_seconds
             target_elapsed = float(latency_seconds or 0.0)
-            raw_prev_was_self = bool(prepared.get("prev_group_message_was_self", False))
+            # Older integrations publish a counter without message identities.
+            # Keep their explicit timing if no authenticated stream is bound.
+            previous = _GROUP_SCROLL_TRACKER.last_message(key) if _group_scope_key(prepared.get("context")) or target else None
+            raw_prev_was_self, gap = previous or (bool(prepared.get("prev_group_message_was_self")), latency_seconds)
             # Once >= 3 messages intervened after the target, consecutive-self suppression
             # no longer applies because the target has scrolled away from the bot's last line.
-            prev_was_self = (
-                raw_prev_was_self and max(0, int(target_distance or 0)) < DEFAULT_PREV_SELF_LIFT_DISTANCE
-            )
-            settings = {
-                **settings,
-                "_prev_group_message_was_self": prev_was_self,
-                "_quote_seed_key": prepared.get("quote_seed_key"),
-            }
+            prev_was_self = bool(raw_prev_was_self) and max(0, int(target_distance or 0)) < DEFAULT_PREV_SELF_LIFT_DISTANCE
+            settings = {**settings,
+                        "_prev_group_message_was_self": prev_was_self,
+                        "_quote_seed_key": prepared.get("quote_seed_key")}
+            if settings.get("reply_quote_policy") == "probabilistic":
+                latency_seconds = gap
         # The persisted OutboundPlan is a OneBot-number contract. WeChat's
         # original event owns opaque IDs; add its headers only at this native
         # send boundary instead of changing the shared storage contract.
@@ -674,33 +759,14 @@ def prepare_core_reply_outbound_message(
             and (is_first_for_route or not settings.get("reply_quote_first_part_only", True))):
         # Support opaque/non-numeric message or sender IDs gracefully when OneBot
         # numeric validation in outbound_plan skipped a valid whitelisted route.
-        if (not (plan and plan.quote) and inputs[0][0]
+        if (not (plan and plan.quote) and inputs[0][0] and not str(inputs[0][0]).lstrip("-").isdigit()
+                and settings.get("reply_quote_policy", "classic") == "classic"
                 and settings.get("reply_quote_enabled", False)
                 and settings.get("reply_quote_group_enabled", True)):
             native_quote = inputs[0][0]
         if (not (plan and plan.mentions) and inputs[0][1]
                 and settings.get("reply_mention_speaker_enabled", False)):
             native_mentions = (inputs[0][1],)
-
-    # Resolve fallback anchor ID for group media auto_send and scroll-distance auto-quoting.
-    # Also support explicit short message aliases (``m1``..``m16``) strictly against
-    # the turn's immutable ``message_alias_map`` so the model never fabricates IDs.
-    alias_map = prepared.get("message_alias_map") if isinstance(prepared.get("message_alias_map"), Mapping) else None
-    alias_meta = prepared.get("message_alias_meta") if isinstance(prepared.get("message_alias_meta"), Mapping) else None
-    requested_alias = ""
-    if isinstance(route, Mapping) and route.get("quote_alias"):
-        requested_alias = str(route.get("quote_alias")).strip()
-    elif isinstance(core, Mapping) and core.get("quote_alias"):
-        requested_alias = str(core.get("quote_alias")).strip()
-    elif prepared.get("quote_alias"):
-        requested_alias = str(prepared.get("quote_alias")).strip()
-    alias_resolved_id = resolve_short_message_alias(requested_alias, alias_map) if requested_alias else ""
-    alias_distance = None
-    if alias_resolved_id and isinstance(alias_meta, Mapping):
-        clean_alias = requested_alias[1:-1].strip() if requested_alias.startswith("[") and requested_alias.endswith("]") else requested_alias
-        meta_entry = alias_meta.get(clean_alias)
-        if isinstance(meta_entry, Mapping) and type(meta_entry.get("distance_from_latest")) is int:
-            alias_distance = max(0, meta_entry["distance_from_latest"])
 
     anchor_id = ""
     if alias_resolved_id:
@@ -724,6 +790,7 @@ def prepare_core_reply_outbound_message(
         and anchor_id
         and not has_behavior_plan
         and not invalid_route
+        and (not requested_alias or alias_resolved_id)
         and settings.get("reply_quote_group_enabled", True) is not False
     ):
         forced_media_quote = anchor_id
@@ -735,13 +802,14 @@ def prepare_core_reply_outbound_message(
     if (
         not forced_media_quote
         and not (native_quote or (plan.quote if plan else ""))
+        and settings.get("reply_quote_enabled") is not False
+        and not (settings.get("reply_quote_enabled") and settings.get("reply_quote_policy") in {"probabilistic", "smart_gap"})
         and prepared.get("channel") == "group"
         and anchor_id
         and text.strip()
         and is_first_for_route
         and not has_behavior_plan
         and not invalid_route
-        and settings.get("reply_quote_enabled") is not False
         and settings.get("reply_quote_group_enabled", True) is not False
     ):
         auto_policy = str(settings.get("group_auto_quote_policy", "auto") or "auto").strip().lower()
@@ -754,18 +822,11 @@ def prepare_core_reply_outbound_message(
                 "group_auto_quote_elapsed_seconds",
                 DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS,
             )
-            scrolled, elapsed = _resolve_scrolled_distance_and_elapsed(event, prepared)
-            effective_distance = (
-                alias_distance + scrolled if alias_distance is not None else scrolled
-            )
+            effective_distance = target_distance or 0
             if auto_policy == "always":
                 adaptive_quote = anchor_id
             elif auto_policy == "probabilistic":
                 reply_chars = len("".join(text.split()))
-                prev_was_self = (
-                    bool(prepared.get("prev_group_message_was_self", False))
-                    and effective_distance < DEFAULT_PREV_SELF_LIFT_DISTANCE
-                )
                 seed_key = str(
                     prepared.get("quote_seed_key")
                     or f"{prepared.get('event_id', '')}:{segment_index}:{requested_alias}"
@@ -775,7 +836,7 @@ def prepare_core_reply_outbound_message(
                     target_id=anchor_id,
                     reply_chars=reply_chars,
                     prev_was_self=prev_was_self,
-                    elapsed_seconds=elapsed,
+                    elapsed_seconds=gap if gap is not None else elapsed,
                     target_distance=effective_distance,
                 )
                 if attach:
@@ -810,13 +871,8 @@ def prepare_core_reply_outbound_message(
             and not route.get("single")
             and bool(route.get("slot"))
         )
-        effective_clarity_distance = max(
-            0,
-            int(target_distance or 0),
-            (alias_distance + scrolled) if alias_distance is not None else scrolled,
-        )
         if should_force_clarity_group_quote(
-            target_distance=effective_clarity_distance,
+            target_distance=max(0, int(target_distance or 0)),
             target_elapsed_seconds=target_elapsed,
             is_multitarget_route=is_multitarget_route,
         ):
@@ -838,10 +894,13 @@ def prepare_core_reply_outbound_message(
         and text.strip()
         and is_first_for_route
         and not invalid_route
+        and not force_group_quote_for_media
+        and not has_behavior_plan
         and core.get("_pending_auto_send_images")
     ):
-        pending_imgs = core.pop("_pending_auto_send_images", None)
-        if isinstance(pending_imgs, list) and pending_imgs:
+        from .core_reply_image_delivery import attach_bundled_images
+        pending_imgs = attach_bundled_images(core, route)
+        if pending_imgs:
             output.extend(pending_imgs)
             core["_pending_auto_send_bundled"] = True
 

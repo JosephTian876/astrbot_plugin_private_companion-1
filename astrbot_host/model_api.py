@@ -44,7 +44,9 @@ from .breeze_provider import (
     ensure_breeze_provider,
     merge_breeze_template,
 )
+from .image_fields import SD_WEBUI_FIELDS
 from .management_identity import dashboard_operator
+from .native_extensions.image_native.types import ASPECT_RATIOS
 from .perception_summary_cache import (
     cache_get,
     cache_set,
@@ -62,6 +64,7 @@ from .pricing_inventory import (
 )
 from .pricing_sources import PricingCatalogService
 from .memory_diagnostics import process_memory_snapshot
+from .model_settings import TASK_POLICY_MODES, merge_task_policy_edits, task_policy_settings
 from .memory_linkage import read_external_memory_summary
 from .maintenance_checks import read_host_checks
 from .native_extensions.image_settings import read_image_settings, write_image_settings
@@ -387,46 +390,8 @@ IMAGE_PROVIDER_GROUP = {
     "sd_webui": {
         "label": "SD WebUI",
         "fields": {
-            # Connection fields are edited from the same saved connection object above;
-            # only declare values that NativeTransportBackend accepts as request parameters.
-            "sampler_name": {"kind": "text", "group": "sampling", "storage": "parameters", "label": "采样器"},
-            "scheduler": {"kind": "text", "group": "sampling", "storage": "parameters", "label": "调度器"},
-            "steps": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "采样步数",
-                      "default": 28, "min": 1, "max": 150},
-            "cfg_scale": {"kind": "number", "group": "sampling", "storage": "parameters", "label": "CFG",
-                          "default": 7, "min": 1, "max": 30, "step": 0.1},
-            "distilled_cfg_scale": {"kind": "number", "group": "sampling", "storage": "parameters",
-                                    "label": "Distilled CFG（Flux / Forge）",
-                                    "min": 0, "max": 30, "step": 0.1},
-            "width": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "宽度",
-                      "default": 768, "min": 64, "max": 8192, "step": 64},
-            "height": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "高度",
-                       "default": 768, "min": 64, "max": 8192, "step": 64},
-            "batch_size": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "批量数量",
-                           "default": 1, "min": 1, "max": 4},
-            "seed": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "随机种子",
-                     "default": -1, "min": -1, "max": 4294967295},
-            "denoising_strength": {"kind": "number", "group": "sampling", "storage": "parameters", "label": "重绘幅度",
-                                   "default": 0.75, "min": 0, "max": 1, "step": 0.01},
-            "enable_hr": {"kind": "boolean", "group": "hires", "storage": "parameters", "label": "开启 Hires.fix 高清修复",
-                          "default": False},
-            "hr_scale": {"kind": "number", "group": "hires", "storage": "parameters", "label": "高清放大倍率",
-                         "default": 1.5, "min": 1, "max": 4, "step": 0.1},
-            "hr_upscaler": {"kind": "text", "group": "hires", "storage": "parameters", "label": "高清放大算法"},
-            "hr_second_pass_steps": {"kind": "integer", "group": "hires", "storage": "parameters", "label": "高清重绘步数",
-                                     "default": 0, "min": 0, "max": 150},
-            "hr_denoising_strength": {"kind": "number", "group": "hires", "storage": "parameters", "label": "高清重绘幅度",
-                                      "default": 0.45, "min": 0, "max": 1, "step": 0.01},
-            "mask_blur": {"kind": "integer", "group": "inpaint", "storage": "parameters", "label": "蒙版羽化像素",
-                          "default": 4, "min": 0, "max": 64},
-            "inpaint_full_res": {"kind": "boolean", "group": "inpaint", "storage": "parameters", "label": "仅蒙版区域高分重绘",
-                                 "default": True},
-            "inpaint_full_res_padding": {"kind": "integer", "group": "inpaint", "storage": "parameters", "label": "蒙版周边留白像素",
-                                         "default": 32, "min": 0, "max": 256},
-            "adetailer_enabled": {"kind": "boolean", "group": "extensions", "storage": "parameters", "label": "启用 ADetailer 人脸精修",
-                                  "default": False},
-            "ip_adapter_enabled": {"kind": "boolean", "group": "extensions", "storage": "parameters", "label": "启用 IP-Adapter 参考一致性",
-                                   "default": False},
+            **SD_WEBUI_FIELDS,
+            "aspect_ratio": {**SD_WEBUI_FIELDS["aspect_ratio"], "choices": list(ASPECT_RATIOS)},
         },
     },
     "openai_images": {
@@ -494,6 +459,13 @@ def _configured_background_reasoning_policy(model_cfg):
     return normalize_background_reasoning_policy(model_cfg.get("background_reasoning_policy"))
 
 
+def _configured_background_streaming_policy(model_cfg):
+    """插件级后台任务流式传输策略；默认 inherit，完全尊重当前 Provider 与网关设置。"""
+    from .model_settings import normalize_background_streaming_policy
+
+    return normalize_background_streaming_policy(model_cfg.get("background_streaming_policy"))
+
+
 def _configured_background_thinking_max_output_tokens(model_cfg):
     """后台思考模型输出上限覆盖；None 表示留空/0，自动沿用模型提供商上限。"""
     from .model_settings import normalize_background_thinking_max_output_tokens
@@ -504,38 +476,21 @@ def _configured_background_thinking_max_output_tokens(model_cfg):
     )
 
 
-def _normalize_background_streaming_policy(value, *, strict: bool = False) -> str:
-    """Delegate to ``model_settings.normalize_background_streaming_policy`` when present."""
-    from . import model_settings as _ms
-
-    normalizer = getattr(_ms, "normalize_background_streaming_policy", None)
-    if callable(normalizer):
-        return normalizer(value, strict=strict)
-    if value is None:
-        return "inherit"
-    if type(value) is bool:
-        return "on" if value else "off"
-    if type(value) is not str:
-        if strict:
-            raise ValueError("background streaming policy must be inherit, on, or off")
-        return "inherit"
-    cleaned = value.strip().lower()
-    if not cleaned:
-        return "inherit"
-    if cleaned in ("true", "1", "enabled"):
-        return "on"
-    if cleaned in ("false", "0", "disabled"):
-        return "off"
-    if cleaned in ("inherit", "on", "off"):
-        return cleaned
-    if strict:
-        raise ValueError("background streaming policy must be inherit, on, or off")
-    return "inherit"
+_GLOBAL_MODEL_FIELDS = frozenset({
+    "provider_id", "fallback_provider_id", "fallback_provider_ids",
+    "conversation_temperature", "background_temperature_locked",
+    "background_reasoning_policy", "background_streaming_policy",
+    "background_thinking_max_output_tokens", *TASK_POLICY_MODES,
+})
 
 
-def _configured_background_streaming_policy(model_cfg):
-    """插件级后台任务流式传输策略；默认 inherit，完全尊重当前 Provider 与网关设置。"""
-    return _normalize_background_streaming_policy(model_cfg.get("background_streaming_policy"))
+def model_defaults_request(raw):
+    return _document_optional(raw, set(), optional=_GLOBAL_MODEL_FIELDS | {"edit_token"}, limit=32768)
+
+
+def _model_defaults_token(model):
+    # Preserve the difference between a stored default and an inherited value.
+    return digest({name: model[name] for name in _GLOBAL_MODEL_FIELDS if name in model})
 
 
 def read_global_model_defaults(controller):
@@ -570,6 +525,8 @@ def read_global_model_defaults(controller):
     editable = isinstance(config, dict) and callable(getattr(base, "save_plugin_config", None))
     return {
         "provider_id": configured_primary,
+        "edit_token": _model_defaults_token(model_cfg),
+        **task_policy_settings(base, model_cfg),
         "fallback_provider_id": next(iter(configured_backups), ""),
         "fallback_provider_ids": list(configured_backups),
         "effective_provider_id": effective_primary,
@@ -578,8 +535,8 @@ def read_global_model_defaults(controller):
         "conversation_temperature": _configured_temperature(model_cfg),
         "background_temperature_locked": model_cfg.get("background_temperature_locked", False) is True,
         "background_reasoning_policy": _configured_background_reasoning_policy(model_cfg),
-        "background_thinking_max_output_tokens": _configured_background_thinking_max_output_tokens(model_cfg),
         "background_streaming_policy": _configured_background_streaming_policy(model_cfg),
+        "background_thinking_max_output_tokens": _configured_background_thinking_max_output_tokens(model_cfg),
         "editable": editable,
     }
 
@@ -668,13 +625,25 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
     from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
 
     base = getattr(controller, "controller", controller)
-    raw_primary = data.get("provider_id")
+    config = getattr(base, "config", None)
+    save = getattr(base, "save_plugin_config", None)
+    if not isinstance(config, dict) or not callable(save):
+        raise TaskError("model_defaults_unavailable", "plugin configuration cannot be edited here")
+    stored = config.get("model", {})
+    if not isinstance(stored, dict) or not data.keys() & _GLOBAL_MODEL_FIELDS:
+        raise TaskError("model_defaults_invalid", "expected at least one global model field")
+    if "edit_token" in data:
+        if data["edit_token"] != _model_defaults_token(stored):
+            raise TaskError("model_defaults_changed", "global model defaults have changed")
+    elif "provider_id" not in data:
+        raise TaskError("model_defaults_invalid", "partial model defaults require an edit token")
+    raw_primary = data.get("provider_id", stored.get("provider_id", ""))
     if type(raw_primary) is not str:
         raise TaskError("model_defaults_invalid", "global default primary provider must be a string")
     provider_id = raw_primary.strip()
     if len(provider_id) > 512:
         raise TaskError("model_defaults_invalid", "global default primary provider id is too long")
-    if provider_id:
+    if provider_id and "provider_id" in data:
         _validate_global_text_provider(base, provider_id, allowed_provider_ids=allowed_provider_ids)
     # 温度：缺省即"不改动"；显式给空 / -1 表示留空、沿用 provider 默认。
     sentinel = object()
@@ -703,6 +672,15 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
             reasoning_policy = normalize_background_reasoning_policy(raw_reasoning_policy, strict=True)
         except ValueError as error:
             raise TaskError("model_defaults_invalid", str(error)) from error
+    raw_streaming_policy = data.get("background_streaming_policy", sentinel)
+    streaming_policy = sentinel
+    if raw_streaming_policy is not sentinel:
+        from .model_settings import normalize_background_streaming_policy
+
+        try:
+            streaming_policy = normalize_background_streaming_policy(raw_streaming_policy, strict=True)
+        except ValueError as error:
+            raise TaskError("model_defaults_invalid", str(error)) from error
     raw_thinking_cap = data.get("background_thinking_max_output_tokens", sentinel)
     thinking_cap = sentinel
     if raw_thinking_cap is not sentinel:
@@ -712,17 +690,6 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
             thinking_cap = normalize_background_thinking_max_output_tokens(raw_thinking_cap, strict=True)
         except ValueError as error:
             raise TaskError("model_defaults_invalid", str(error)) from error
-    raw_streaming_policy = data.get("background_streaming_policy", sentinel)
-    streaming_policy = sentinel
-    if raw_streaming_policy is not sentinel:
-        try:
-            streaming_policy = _normalize_background_streaming_policy(raw_streaming_policy, strict=True)
-        except ValueError as error:
-            raise TaskError("model_defaults_invalid", str(error)) from error
-    config = getattr(base, "config", None)
-    save = getattr(base, "save_plugin_config", None)
-    if not isinstance(config, dict) or not callable(save):
-        raise TaskError("model_defaults_unavailable", "plugin configuration cannot be edited here")
     candidate = deepcopy(dict(config))
     model_settings = candidate.setdefault("model", {})
     if type(model_settings) is not dict:
@@ -736,25 +703,38 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
     for item in selected:
         if item not in saved:
             _validate_global_text_provider(base, item, allowed_provider_ids=allowed_provider_ids)
-    model_settings["provider_id"] = provider_id
-    write_fallback_ids(model_settings, selected)
+    if "provider_id" in data:
+        model_settings["provider_id"] = provider_id
+    if {"fallback_provider_id", "fallback_provider_ids"} & data.keys() or (
+        "provider_id" in data and (selected != backups or "edit_token" not in data)
+    ):
+        write_fallback_ids(model_settings, selected)
     if temperature is not sentinel:
         model_settings["conversation_temperature"] = temperature
     if locked is not sentinel:
         model_settings["background_temperature_locked"] = locked
     if reasoning_policy is not sentinel:
         model_settings["background_reasoning_policy"] = reasoning_policy
-    if thinking_cap is not sentinel:
-        model_settings["background_thinking_max_output_tokens"] = 0 if thinking_cap is None else thinking_cap
     if streaming_policy is not sentinel:
         model_settings["background_streaming_policy"] = streaming_policy
+    if thinking_cap is not sentinel:
+        model_settings["background_thinking_max_output_tokens"] = 0 if thinking_cap is None else thinking_cap
+    merge_task_policy_edits(base, model_settings, data)
     profiles = model_settings.get("additional_providers")
-    if provider_id and type(profiles) is list:
+    if "provider_id" in data and provider_id and type(profiles) is list:
         model_settings["additional_providers"] = [
             profile for profile in profiles
             if not isinstance(profile, dict) or profile.get("provider_id") != provider_id
         ]
     save(candidate)
+    if data.keys() <= TASK_POLICY_MODES.keys() | {"edit_token"}:
+        # Policy resolvers read live configuration on every request. Rebuilding
+        # the session here would interrupt unrelated active conversations.
+        _invalidate_stale_caches(base)
+        return {
+            "saved": True, "global_defaults": read_global_model_defaults(base),
+            "restart_required": False, "runtime_rebound": False, "fallback_cleared_duplicate": False,
+        }
     active_session = getattr(base, "session", None) or getattr(base, "last_session", None)
     will_rebind_here = (
         active_session is not None
@@ -1579,11 +1559,7 @@ class ModelWebAPI:
 
     async def save_defaults(self):
         try:
-            data = _document_optional(await request.body(), {"provider_id"},
-                optional=("fallback_provider_id", "fallback_provider_ids",
-                          "conversation_temperature", "background_temperature_locked",
-                          "background_reasoning_policy", "background_thinking_max_output_tokens",
-                          "background_streaming_policy"), limit=32768)
+            data = model_defaults_request(await request.body())
             async with self.controller._control_lock:
                 _session, _operator, _manager, status = self._authorized(include_status=True)
                 allowed_ids = {item["id"] for item in status.get("providers", [])

@@ -7,14 +7,18 @@ tasks so global search never drifts out of sync with backend schemas.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
+import inspect
 import json
 from pathlib import Path
 import re
 from typing import Any, Literal
 
 from companion_v2.system_prompts.catalog import ENTRIES as SYSTEM_PROMPT_ENTRIES
+
+from .image_fields import SD_WEBUI_FIELDS
 
 
 @dataclass(frozen=True)
@@ -115,7 +119,7 @@ SYSTEM_PROMPT_ALIASES = {
 
 # Canonical Chinese metadata for V2 model tasks (kept synchronized with model routing).
 CANONICAL_MODEL_TASKS: tuple[dict[str, Any], ...] = (
-    {"kind": "conversation.reply", "group": "对话", "label": "对话回复",
+    {"kind": "conversation.reply", "lane": "foreground", "group": "对话", "label": "对话回复",
      "description": "AstrBot 核心回复与 V2 附加提示", "aliases": ["核心回复", "主链回复"]},
     {"kind": "conversation.poke_reply", "group": "对话", "label": "戳一戳回复",
      "description": "收到戳一戳时生成简短自然的回应", "aliases": ["拍一拍回复", "戳一戳模型"]},
@@ -159,10 +163,12 @@ CANONICAL_MODEL_TASKS: tuple[dict[str, Any], ...] = (
      "description": "从当前会话的原始素材提炼表达规则", "aliases": ["语气学习模型"]},
     {"kind": "role.expression.review", "group": "学习", "label": "回复表达复核",
      "description": "发送前检查规则应用是否自然", "aliases": ["表达复核"]},
-    {"kind": "role.expression.contact_review", "group": "学习", "label": "主动表达复核",
+    {"kind": "role.expression.contact_review", "lane": "foreground", "group": "学习", "label": "主动表达复核",
      "description": "主动消息发送前检查表达", "aliases": ["主动表达检查"]},
     {"kind": "role.self_review", "group": "学习", "label": "每日复盘",
      "description": "从近期执行记录提炼调整", "aliases": ["自我复盘模型", "每日反思"]},
+    {"kind": "phone.act", "group": "设备", "label": "手机操作",
+     "description": "处理已授权的手机操作任务", "aliases": ["手机行动模型"]},
     {"kind": "content.authoring.draft", "group": "内容工作", "label": "内容起草",
      "description": "根据用户要求与已有素材创作或续写作品", "aliases": ["创作起草", "写小说模型"]},
     {"kind": "image.prompt_authoring", "group": "内容工作", "label": "文生图文案与提示词润色",
@@ -427,33 +433,6 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
             selector='[data-wb-field="group_auto_quote_policy"], #replyWorkspace',
         ),
     ),
-    "runtime.tool_result_compaction_preset": ConfigSearchMeta(
-        canonical_key="runtime.tool_result_compaction_preset",
-        ui_surface="host_config_only",
-        route=RouteSpec(
-            tab="maintenance", subtab="cache", root="#maintenanceWorkspace",
-            selector="#maintenanceWorkspace",
-        ),
-        host_hint_override="「工具结果折叠预设档位（含保守无损）」为插件全局上下文压缩配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
-    ),
-    "runtime.post_reply_sticker_enabled": ConfigSearchMeta(
-        canonical_key="runtime.post_reply_sticker_enabled",
-        ui_surface="host_config_only",
-        route=RouteSpec(
-            tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
-            selector="#reactionConfigWorkspace",
-        ),
-        host_hint_override="「群聊回复后零额外轮次表情补片」可在 AstrBot 后台「插件配置 → 运行」中开启；下方可配置表情包向量与触发参数。",
-    ),
-    "runtime.group_tool_discovery_enabled": ConfigSearchMeta(
-        canonical_key="runtime.group_tool_discovery_enabled",
-        ui_surface="host_config_only",
-        route=RouteSpec(
-            tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
-            selector='#groupToolBudgetWorkspace [data-wb-field="group_tool_discovery_enabled"], #groupToolBudgetWorkspace',
-        ),
-        host_hint_override="「群聊 KV 缓存安全延迟工具检索」为插件全局工具治理开关，请在 AstrBot 后台「插件配置 → 运行」中修改。",
-    ),
     "runtime.pre_first_token_steering_enabled": ConfigSearchMeta(
         canonical_key="conversation.runtime.pre_first_token_steering_enabled",
         ui_surface="host_config_only",
@@ -471,6 +450,21 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
     direct = PLUGIN_CONFIG_META.get(path)
     if direct is not None:
         return direct
+    if path.startswith("runtime.post_reply_sticker_"):
+        return ConfigSearchMeta(
+            canonical_key=path, ui_surface="cottage_control",
+            route=RouteSpec(tab="decision", subtab="laya", decision_view="laya", root="#layaControlCenter",
+                            target_field=path.split(".", 1)[1],
+                            selector=f'[data-search-key="{path}"], [data-laya-hub-row="{path}"]'),
+        )
+    if path.startswith("runtime.tool_result_compaction_") or path in {
+            "runtime.group_tool_discovery_enabled", "runtime.group_max_tool_steps"}:
+        field = path.split(".", 1)[1]
+        return ConfigSearchMeta(
+            canonical_key=path, ui_surface="cottage_control",
+            route=RouteSpec(tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
+                            target_field=field, selector=f'#groupToolBudgetWorkspace [data-wb-field="{field}"]'),
+        )
     if path.startswith("runtime.async_subagent_"):
         return ConfigSearchMeta(
             canonical_key=path,
@@ -480,16 +474,6 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
                 selector="#groupToolBudgetWorkspace",
             ),
             host_hint_override="重检索异步后台协查为插件全局运行期并发设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
-        )
-    if path.startswith("runtime.post_reply_sticker_"):
-        return ConfigSearchMeta(
-            canonical_key=path,
-            ui_surface="host_config_only",
-            route=RouteSpec(
-                tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
-                selector="#reactionConfigWorkspace",
-            ),
-            host_hint_override="「群聊回复后表情补片」相关参数请在 AstrBot 后台「插件配置 → 运行」中修改；下方可调整表情包向量匹配参数。",
         )
     if path.startswith("media.layered_image_"):
         return ConfigSearchMeta(
@@ -501,7 +485,7 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
             ),
             host_hint_override="多图分层清晰度衰减与图文互斥为插件全局多模态预算设置，请在 AstrBot 后台「插件配置 → 多模态｜图片视觉预算与分层清晰度」中修改。",
         )
-    if path.startswith(("runtime.tool_result_compaction_", "runtime.kv_history_compaction_")):
+    if path.startswith("runtime.kv_history_compaction_"):
         return ConfigSearchMeta(
             canonical_key=path,
             ui_surface="host_config_only",
@@ -511,7 +495,13 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
             ),
             host_hint_override="历史轮次与工具结果上下文压缩参数为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
         )
-    if path.startswith("voice_reply.voice_drift_") or path.startswith("voice_reply.voice_group_ambient_"):
+    if path.startswith((
+        "voice_reply.voice_drift_",
+        "voice_reply.voice_group_ambient_",
+        "voice_reply.drift_bridge_",
+        "voice_reply.group_ambient_",
+        "voice_reply.stream_read_idle_",
+    )):
         return ConfigSearchMeta(
             canonical_key=path,
             ui_surface="host_config_only",
@@ -520,7 +510,11 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
                 root="#voiceReplyPolicyWorkspace",
                 selector="#voiceReplyPolicyWorkspace",
             ),
-            host_hint_override="群聊语音插楼衔接与自发语音超时护栏为插件全局语音配置，请在 AstrBot 后台「插件配置 → 回复｜语音强化」中修改。",
+            host_hint_override=(
+                "群聊直接补发语音，不另发文字或调用模型。旧版衔接模式仅用于兼容。"
+                if "drift_bridge_" in path else
+                "请在 AstrBot 后台「插件配置 → 回复｜语音强化」中修改语音超时设置。"
+            ),
         )
     return None
 
@@ -532,6 +526,9 @@ def _walk_schema_leaves(
     section: str = "",
     section_title: str = "",
     section_hint: str = "",
+    view: str = "",
+    include_owned: bool = False,
+    template: str = "",
     expose_invisible_sections: frozenset[str] = WEBUI_EXPOSED_SECTIONS,
     out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -542,8 +539,9 @@ def _walk_schema_leaves(
             continue
         path = f"{prefix}.{key}" if prefix else key
         current_section = section or key
+        owner = raw.get("config_view", view)
         expose_hidden = current_section in expose_invisible_sections
-        if raw.get("invisible") is True and not expose_hidden:
+        if raw.get("invisible") is True and not (expose_hidden or include_owned and owner == "陪伴小屋"):
             continue
         field_type = raw.get("type")
         if field_type == "object" and isinstance(raw.get("items"), dict):
@@ -556,6 +554,9 @@ def _walk_schema_leaves(
                 section=child_section,
                 section_title=child_title,
                 section_hint=child_hint,
+                view=owner,
+                include_owned=include_owned,
+                template=template,
                 expose_invisible_sections=expose_invisible_sections,
                 out=out,
             )
@@ -573,6 +574,14 @@ def _walk_schema_leaves(
             "default": raw.get("default") if isinstance(raw.get("default"), (bool, int, float)) else None,
         }
         aliases: list[str] = []
+        if owner == "陪伴小屋":
+            entry["config_view"] = owner
+        if template:
+            entry["template"] = template
+            aliases.append(f"{template}[].{key}")
+        if isinstance(raw.get("search_aliases"), list):
+            aliases.extend(alias.strip() for alias in raw["search_aliases"]
+                           if isinstance(alias, str) and alias.strip())
         extra_aliases = PLUGIN_CONFIG_ALIASES.get(path)
         if extra_aliases:
             aliases.extend(extra_aliases)
@@ -593,6 +602,13 @@ def _walk_schema_leaves(
         if aliases:
             entry["aliases"] = aliases
         out.append(entry)
+        if include_owned and field_type == "template_list" and isinstance(raw.get("templates"), dict):
+            for template_id, spec in raw["templates"].items():
+                if not isinstance(spec, dict) or not isinstance(spec.get("items"), dict):
+                    continue
+                _walk_schema_leaves(spec["items"], prefix=f"{path}.templates.{template_id}",
+                    section=current_section, section_title=str(spec.get("name") or entry["label"]),
+                    section_hint=entry["hint"], view=owner, include_owned=True, template=path, out=out)
     return out
 
 
@@ -621,10 +637,57 @@ def plugin_schema_visible_items() -> list[dict[str, Any]]:
     return [dict(item) for item in _cached_plugin_schema_items(mtime_ns)]
 
 
+@lru_cache(maxsize=2)
+def _cottage_config_items(mtime_ns: int) -> tuple[dict[str, Any], ...]:
+    """Editor metadata for cottage-owned fields and visible host template children.
+
+    Never look up an installation, template instance, account, value or secret.
+    The generic plugin-config catalog keeps its existing visibility rules.
+    """
+    visible = {item["path"] for item in _cached_plugin_schema_items(mtime_ns)}
+    declared = _walk_schema_leaves(_read_json(CONF_SCHEMA_PATH), include_owned=True)
+    return tuple(
+        {k: v for k, v in item.items() if k not in {"default", "description", "section_hint"}}
+        for item in declared
+        if item["path"] not in visible
+        and (item.get("config_view") == "陪伴小屋" or item.get("template") in visible)
+    )
+
+
+def memory_config_items(controller: Any) -> list[dict[str, Any]]:
+    """Optional sibling integration. Never read the memory plugin's config."""
+    if controller is None:
+        return []
+    from .laya_manifest import MEMORY_COMPANION_PLUGIN_ID, locate_memory_companion
+
+    star = locate_memory_companion(getattr(controller, "context", None))
+    provide = getattr(star, "get_configuration_search_catalog", None)
+    if not callable(provide) or inspect.iscoroutinefunction(provide):
+        return []
+    try:
+        result = provide()
+    except Exception:
+        return []
+    if (not isinstance(result, dict) or result.get("version") != 1
+            or result.get("plugin") != MEMORY_COMPANION_PLUGIN_ID or not isinstance(result.get("fields"), list)):
+        return []
+    items = []
+    for row in result["fields"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("path"), str)
+                or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", row["path"], flags=re.ASCII)
+                or not isinstance(row.get("label"), str) or not row["label"].strip()):
+            continue
+        aliases = row.get("aliases")
+        items.append({"path": row["path"], "label": row["label"],
+                      "group": row.get("group") if isinstance(row.get("group"), str) else "",
+                      "aliases": [name for name in aliases if isinstance(name, str)] if isinstance(aliases, list) else []})
+    return items
+
+
 def _walk_extension_items(ext_id: str, schema: dict[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
 
-    def visit(mapping: dict[str, Any], prefix: str, group_id: str, group_title: str) -> None:
+    def visit(mapping: dict[str, Any], prefix: str, group_id: str, group_title: str, out: list) -> None:
         for key, raw in mapping.items():
             if not isinstance(raw, dict):
                 continue
@@ -635,7 +698,7 @@ def _walk_extension_items(ext_id: str, schema: dict[str, Any]) -> list[dict[str,
             if field_type == "object" and isinstance(raw.get("items"), dict):
                 next_group = group_id or key
                 next_title = str(raw.get("description") or raw.get("title") or key)
-                visit(raw["items"], path, next_group, next_title)
+                visit(raw["items"], path, next_group, next_title, out)
                 continue
             if "type" not in raw:
                 continue
@@ -643,16 +706,26 @@ def _walk_extension_items(ext_id: str, schema: dict[str, Any]) -> list[dict[str,
                 gid, gtitle = _live_group(key) if ext_id == "live" else ("general", "基本设置")
             else:
                 gid, gtitle = group_id, group_title
-            items.append({
+            entry = {
                 "path": path,
                 "group": gid,
                 "group_title": gtitle,
                 "label": str(raw.get("description") or raw.get("title") or key),
                 "hint": str(raw.get("hint") or ""),
                 "type": str(field_type or "string"),
-            })
+            }
+            if field_type == "template_list":
+                templates = []
+                for template_id, template in (raw.get("templates") or {}).items():
+                    if not isinstance(template, dict) or not isinstance(template.get("items"), dict):
+                        continue
+                    children = []
+                    visit(template["items"], "", gid, gtitle, children)
+                    templates.append({"id": template_id, "items": children})
+                entry["templates"] = templates
+            out.append(entry)
 
-    visit(schema, "", "", "")
+    visit(schema, "", "", "", items)
     return items
 
 
@@ -692,37 +765,61 @@ def native_extension_schema_catalog() -> list[dict[str, Any]]:
     return catalog
 
 
-def _read_config_bool(config: Any, dotted_path: str, default: Any) -> bool | None:
-    if not isinstance(config, dict):
-        return bool(default) if isinstance(default, bool) else None
-    cursor: Any = config
-    for part in dotted_path.split("."):
-        if not isinstance(cursor, dict) or part not in cursor:
-            return bool(default) if isinstance(default, bool) else None
-        cursor = cursor[part]
-    if isinstance(cursor, bool):
-        return cursor
-    return bool(default) if isinstance(default, bool) else None
+_CAPABILITY_NAMES = {
+    **{key: item["name"] for key, item in NATIVE_EXTENSION_META.items()},
+    "content": "创作", "image": "生图", "companion.screen.native": "屏幕观察", "qzone": "QQ 空间",
+}
+
+
+def capability_preference_catalog(controller: Any) -> list[dict[str, str]]:
+    """Record compatibility keys, including dynamically registered tool owners.
+
+    These values still round-trip in capability_settings. Only the old screen
+    consent is consulted, and only before an explicit contact setting exists.
+    """
+    labels = {"proactive_enabled": "主动分享偏好", "thought_weight": "想法权重"}
+    owners = {f"capability.{key}.preferences.{name}" for key in _CAPABILITY_NAMES for name in labels}
+    session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+    configuration = getattr(getattr(session, "application", None), "configuration", None)
+    fields = getattr(getattr(configuration, "registry", None), "fields", {})
+    pattern = re.compile(r"capability\.([\w.-]+)\.preferences\.(proactive_enabled|thought_weight)")
+    owners.update(key for key in fields if isinstance(key, str) and pattern.fullmatch(key))
+    rows = []
+    for path in sorted(owners):
+        extension, field = pattern.fullmatch(path).groups()
+        legacy = extension == "companion.screen.native" and field == "proactive_enabled"
+        rows.append({
+            "path": path, "label": f"{_CAPABILITY_NAMES.get(extension, extension)} · {labels[field]}",
+            "status": "legacy" if legacy else "inactive",
+            "replacement": "proactive.contact.screen_glance_enabled" if legacy else "",
+            "reason": ("旧版偏好只在尚未设置「启用屏幕观察联系」时生效。现在请在主动联系中配置。"
+                       if legacy else "这是扩展接口预留的偏好，当前版本没有使用它，也没有可编辑的开关。已有记录仍然保留。"),
+        })
+    return rows
 
 
 def registered_model_tasks(controller: Any = None) -> list[dict[str, Any]]:
     """Return canonical + any dynamically registered runtime model tasks."""
-    tasks: list[dict[str, Any]] = [dict(item) for item in CANONICAL_MODEL_TASKS]
-    seen = {item["kind"] for item in tasks}
+    tasks = [{"lane": "background", **item} for item in CANONICAL_MODEL_TASKS]
+    by_kind = {item["kind"]: item for item in tasks}
     session = None
     if controller is not None:
         session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
     router = getattr(getattr(session, "application", None), "router", None)
     profiles = getattr(router, "profiles", None)
-    if isinstance(profiles, dict):
+    if isinstance(profiles, Mapping):
         for kind, profile in profiles.items():
-            if not isinstance(kind, str) or not kind or kind in seen:
+            if not isinstance(kind, str) or not kind:
                 continue
-            seen.add(kind)
+            lane = getattr(getattr(profile, "lane", None), "value", None)
+            if kind in by_kind:
+                if lane:
+                    by_kind[kind]["lane"] = lane
+                continue
             canonical = _CANONICAL_TASK_BY_KIND.get(kind, {})
             caps = list(getattr(profile, "capabilities", ()) or ())
             tasks.append({
-                "kind": kind,
+                "kind": kind, "lane": lane or "",
                 "group": canonical.get("group", "其他任务"),
                 "label": canonical.get("label", kind),
                 "description": canonical.get("description", "V2 已注册模型任务"),
@@ -984,39 +1081,42 @@ def laya_control_center_catalog() -> list[dict[str, Any]]:
     ]
 
 
-def build_static_cold_search_catalog() -> dict[str, Any]:
-    """Build deterministic, secret-free static cold-start search catalog for build-time bundling.
+@lru_cache(maxsize=1)
+def _quota_field_labels() -> dict[str, list[str]]:
+    """Collect the protocol-specific control labels without station data."""
+    from astrbot_host.quota_adapters import build_default_registry
 
-    Strips runtime-only ``current_value`` booleans so the generated JS bundle stays
-    100% deterministic and never embeds live host state; live ``GET search/catalog``
-    transparently upgrades boolean status badges once connected.
-    """
-    catalog = build_search_catalog(controller=None)
-    static_plugin_items: list[dict[str, Any]] = []
-    for item in catalog.get("plugin_config", ()):
-        cleaned = {k: v for k, v in item.items() if k != "current_value"}
-        static_plugin_items.append(cleaned)
-    return {
-        **catalog,
-        "plugin_config": static_plugin_items,
-    }
+    labels: dict[str, set[str]] = {}
+    for adapter in build_default_registry().list_descriptors():
+        for field in adapter["fields"]:
+            labels.setdefault(field["name"], set()).add(field["label"])
+    return {key: sorted(names) for key, names in labels.items()}
+
+
+def build_static_cold_search_catalog() -> dict[str, Any]:
+    """Build the deterministic bundled catalog without live providers."""
+    return build_search_catalog(controller=None)
 
 
 def build_search_catalog(controller: Any = None) -> dict[str, Any]:
-    """Build full searchable metadata payload without exposing secrets."""
-    config = getattr(controller, "config", None) if controller is not None else None
+    """Expose declared metadata only. Read authorized toggle state via host-options."""
     plugin_items = plugin_schema_visible_items()
-    for item in plugin_items:
-        # Expose live value ONLY for safe boolean toggles; never leak secrets/tokens/keys.
-        if item.get("type") == "bool":
-            item["current_value"] = _read_config_bool(config, item["path"], item.get("default"))
     extensions = native_extension_schema_catalog()
     tasks = registered_model_tasks(controller)
     return {
         "version": 1,
         "model_tasks": tasks,
         "plugin_config": plugin_items,
+        "cottage_config": list(_cottage_config_items(CONF_SCHEMA_PATH.stat().st_mtime_ns))
+            if CONF_SCHEMA_PATH.is_file() else [],
+        "memory_config": memory_config_items(controller),
+        "capability_preferences": capability_preference_catalog(controller),
         "native_extensions": extensions,
+        "quota_field_labels": _quota_field_labels(),
+        "sd_webui_parameters": [
+            {"name": name, "label": spec["label"], "operations": list(spec["operations"])}
+            for name, spec in SD_WEBUI_FIELDS.items()
+        ],
         "performance_tuning": performance_tuning_catalog(),
         "builtin_skills": builtin_skills_catalog(),
         "laya_controls": laya_control_center_catalog(),

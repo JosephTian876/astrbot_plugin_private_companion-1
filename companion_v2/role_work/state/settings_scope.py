@@ -1,9 +1,10 @@
 """Role preferences with window-only typing controls."""
 
 from dataclasses import replace
+from functools import lru_cache
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget, ConfigurationError, EffectiveValue
-from companion_v2.configuration.owners import OwnerSnapshot, OwnerWrite, SparseConfigurationOwner
+from companion_v2.configuration.owners import OwnerSnapshot, SparseConfigurationOwner
 from companion_v2.agenda.planning_config import DEFAULTS as PLANNING_DEFAULTS
 
 WINDOW_FIELDS = frozenset({"typing_enabled", "typing_refresh_seconds"})
@@ -21,7 +22,25 @@ def role_preference(name):
     return name not in WINDOW_FIELDS
 
 
+@lru_cache(maxsize=32)
+def _cached_default_role_fields(fields):
+    return tuple(replace(field, layers=(ConfigLayer.ROLE,)) for field in fields if physical(field))
+
+
+@lru_cache(maxsize=32)
+def _cached_window_fields(fields):
+    return tuple(
+        replace(field, layers=(ConfigLayer.WINDOW,))
+        for field in fields
+        if field.field_id.rsplit(".", 1)[-1] not in ROLE_ONLY_FIELDS
+    )
+
+
 class PhysicalSettingsOwner(SparseConfigurationOwner):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._role_fields_cache: dict[tuple, tuple] = {}
+
     def is_shared(self, field):
         return physical(field)
 
@@ -30,12 +49,21 @@ class PhysicalSettingsOwner(SparseConfigurationOwner):
         return ConfigTarget(target.installation_id, ConfigLayer.ROLE, target.role, bot_id=target.bot_id)
 
     def role_fields(self, fields):
-        return tuple(replace(field, layers=(ConfigLayer.ROLE,)) for field in fields if self.is_shared(field))
+        key = fields if type(fields) is tuple else tuple(fields)
+        if type(self).is_shared is PhysicalSettingsOwner.is_shared:
+            return _cached_default_role_fields(key)
+        cached = self._role_fields_cache.get(key)
+        if cached is None:
+            cached = tuple(replace(field, layers=(ConfigLayer.ROLE,)) for field in key if self.is_shared(field))
+            if len(self._role_fields_cache) >= 32:
+                self._role_fields_cache.clear()
+            self._role_fields_cache[key] = cached
+        return cached
 
     @staticmethod
     def window_fields(fields):
-        return tuple(replace(field, layers=(ConfigLayer.WINDOW,)) for field in fields
-                     if field.field_id.rsplit(".", 1)[-1] not in ROLE_ONLY_FIELDS)
+        key = fields if type(fields) is tuple else tuple(fields)
+        return _cached_window_fields(key)
 
     def read(self, target, fields):
         if target.layer is ConfigLayer.ROLE:
@@ -46,9 +74,10 @@ class PhysicalSettingsOwner(SparseConfigurationOwner):
 
         local_fields = self.window_fields(fields)
         local = SparseConfigurationOwner.read(self, target, local_fields)
-        role = SparseConfigurationOwner.read(self, self.role_target(target), self.role_fields(fields))
+        role_fields = self.role_fields(fields)
+        role = SparseConfigurationOwner.read(self, self.role_target(target), role_fields)
         values = {}
-        for field in self.role_fields(fields):
+        for field in role_fields:
             value = role.fields[field.field_id]
             local_value = local.fields.get(field.field_id)
             if (field.field_id.rsplit(".", 1)[-1] not in ROLE_ONLY_FIELDS

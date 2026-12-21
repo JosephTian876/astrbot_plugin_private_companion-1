@@ -419,6 +419,77 @@ class NativeExtensionRegistry(AstrBotToolPort):
                            f"{'blocked' if extension_id in self._blocked_extension_ids else 'ok'}")
         logger.info("[CompanionV2][native] bundled=%s issues=%s image_enabled=%s",
                     ",".join(summary), list(self.issues), self.image_enabled)
+        self._log_image_backend_startup_status()
+
+    def _image_backend_empty_operations_info(self):
+        """Return diagnostic info when image output & actions are enabled yet backend.operations == ()."""
+        enabled_actions = sorted(action for action, flag in (self.image_enabled or {}).items() if flag)
+        if not enabled_actions:
+            return None
+        api = self.image_extension_api()
+        if api is None:
+            return None
+        try:
+            from .image_native.output_configuration import settings as image_output_settings
+            output_cfg = image_output_settings(api)
+        except Exception:
+            return None
+        if not isinstance(output_cfg, dict) or output_cfg.get("enabled") is not True:
+            return None
+        native_provider = (api.companion_v2_native()
+                           if callable(getattr(api, "companion_v2_native", None)) else None)
+        backend = getattr(getattr(native_provider, "owner", None), "backend", None)
+        if backend is None:
+            return None
+        operations = tuple(getattr(backend, "operations", ()) or ())
+        if operations:
+            return None
+        return {
+            "enabled_actions": enabled_actions,
+            "backend": str(output_cfg.get("backend") or "auto"),
+            "legacy_backend": str(output_cfg.get("legacy_backend") or ""),
+            "operation_routes": output_cfg.get("operation_routes") or {},
+        }
+
+    def _log_image_backend_startup_status(self):
+        empty_image = self._image_backend_empty_operations_info()
+        if empty_image is not None:
+            logger.warning(
+                "[CompanionV2][native][image] 生图总开关已开启且动作已启用，但当前 OutputRoutingBackend.operations=()，"
+                "生图/改图工具将被判为 unsupported 并从工具目录剔除！backend=%s legacy_backend=%s routes=%s enabled_actions=%s",
+                empty_image["backend"],
+                empty_image["legacy_backend"],
+                empty_image["operation_routes"],
+                empty_image["enabled_actions"],
+            )
+            return
+        api = self.image_extension_api()
+        if api is None:
+            return
+        try:
+            from .image_native.output_configuration import BACKENDS, settings as image_output_settings
+            output_cfg = image_output_settings(api)
+            native_provider = (api.companion_v2_native()
+                               if callable(getattr(api, "companion_v2_native", None)) else None)
+            backend = getattr(getattr(native_provider, "owner", None), "backend", None)
+            operations = tuple(getattr(backend, "operations", ()) or ())
+            if isinstance(output_cfg, dict) and output_cfg.get("enabled") is True and operations:
+                readiness = {
+                    item.descriptor.tool.action: self.declaration_readiness(item.host_tool_id)
+                    for item in self.declarations()
+                    if item.descriptor.package.extension_id == "image"
+                    and item.descriptor.tool.action in IMAGE_ACTIONS
+                }
+                logger.info(
+                    "[CompanionV2][native][image] ready supported_backends=%s backend=%s routes=%s operations=%s readiness=%s",
+                    sorted(BACKENDS),
+                    str(output_cfg.get("backend") or "auto"),
+                    output_cfg.get("operation_routes") or {},
+                    list(operations),
+                    readiness,
+                )
+        except Exception:
+            pass
 
     # 只在插件自带的「生图」模块上自动补齐：它的接口配置已经存在，缺的只是装配记录。
     # 其他模块仍由用户显式装配，避免悄悄扩大能力授权。
@@ -435,8 +506,12 @@ class NativeExtensionRegistry(AstrBotToolPort):
         if (self._closed or self.runtime is None or extension_id not in self.managed_extensions
                 or extension_id not in self.AUTO_INSTALL_EXTENSIONS):
             return
-        if extension_id == "image" and self.image_enabled is False:
-            return
+        if extension_id == "image":
+            # The route map defaults to all operations available even on an
+            # unconfigured host. Only the backend's explicit switch opts in.
+            from .image_native.output_configuration import settings
+            if not any(self.image_enabled.values()) or settings(lease.api).get("enabled") is not True:
+                return
         repository = CapabilityRepository(self.runtime)
         installed = repository.installation(extension_id=extension_id)
         if installed.is_success:

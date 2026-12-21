@@ -629,6 +629,8 @@ def _calendar_planning_schema_hint():
         },
         "additionalProperties": False,
     }
+
+
 def decode_text_response(raw_text, wire):
     """Decode a completed text response from a native non-OpenAI provider."""
     if not isinstance(raw_text, str) or len(raw_text) > 131072:
@@ -644,9 +646,7 @@ def decode_text_response(raw_text, wire):
             # Guard against extract_unique_json_object pulling a nested item object
             # out of a truncated outer {"items":[{...},{"title":"... wrapper.
             raise ValueError("salvaged calendar object missing top-level planning key")
-    except ValueError as error:
-        if wire.output_format != "calendar_planning" and not isinstance(error, json.JSONDecodeError):
-            raise
+    except (json.JSONDecodeError, ValueError):
         if wire.output_format not in {"calendar_planning", "role_state", "poke_reply"} or len(raw_text) > 65536:
             raise
         if wire.output_format == "calendar_planning":

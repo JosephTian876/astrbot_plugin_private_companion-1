@@ -109,6 +109,9 @@ def authorized_mobile_snapshot(application, context, *, precise_location=False):
         user_id = getattr(principal, "native_account_id", "") if principal is not None else ""
         if not isinstance(user_id, str) or not user_id.strip():
             return None
+        scoped = getattr(service, "mobile_context_for_window", None)
+        if callable(getattr(type(service), "mobile_context_for_window", None)):
+            return scoped(user_id.strip(), context.key, precise_location=precise_location)
         if precise_location:
             return service.mobile_context(user_id.strip(), precise_location=True)
         return service.mobile_context(user_id.strip())

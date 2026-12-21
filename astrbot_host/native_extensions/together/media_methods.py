@@ -1,112 +1,37 @@
 """V2 together media services."""
 from __future__ import annotations
 from .common import *
+from .media import is_bilibili_page_url
+from .media_access import MediaAccessChanged, take_media_access
+from .reading import TogetherReadingMethods
 
-class TogetherMediaMethods:
+class TogetherMediaMethods(TogetherReadingMethods):
 
     def novel_import_allowed(self, room: RoomSession) -> bool:
         if not self.novel_import_admin_only:
             return True
         primary_user = _single_line(self._resolve_primary_user_id(), 80)
-        return not primary_user or primary_user == _single_line(room.user_id, 80)
-
-    def _bilibili_cookie_providers(self) -> list[tuple[str, Any]]:
-        getter = getattr(getattr(self, 'context', None), 'get_registered_star', None)
-        if not callable(getter):
-            return []
-        providers: list[tuple[str, Any]] = []
-        for name in ('astrbot_plugin_video_watch', 'astrbot_plugin_bilibili_ai_bot', 'astrbot_plugin_bilibili_bot'):
-            try:
-                metadata = getter(name)
-            except Exception:
-                continue
-            instance = getattr(metadata, 'star_cls', None) if metadata is not None else None
-            if instance is not None and (callable(getattr(instance, 'get_bilibili_media_headers', None)) or callable(getattr(instance, 'check_cookie', None))):
-                providers.append((name, instance))
-        return providers
-
-    def _bilibili_bot_runtime(self) -> Any | None:
-        providers = self._bilibili_cookie_providers()
-        return providers[0][1] if providers else None
+        return bool(primary_user and primary_user == _single_line(room.user_id, 80))
 
     @staticmethod
-    def _sanitize_bilibili_headers(raw_headers: Any) -> dict[str, str]:
-        if not isinstance(raw_headers, dict):
-            return {}
-        allowed = {'cookie', 'user-agent', 'referer', 'accept', 'accept-encoding'}
-        canonical_keys = {'cookie': 'Cookie', 'user-agent': 'User-Agent', 'referer': 'Referer', 'accept': 'Accept', 'accept-encoding': 'Accept-Encoding'}
-        return {canonical_keys.get(str(key).strip().lower(), str(key).strip()): re.sub('[\\r\\n]', '', str(value or '')).strip() for key, value in raw_headers.items() if str(key or '').strip().lower() in allowed and str(value or '').strip()}
-
-    @classmethod
-    def _bilibili_bot_headers(cls, runtime: Any) -> dict[str, str]:
-        getter = getattr(runtime, '_headers', None)
-        if not callable(getter):
-            return {}
-        return cls._sanitize_bilibili_headers(getter())
-
-    async def _sync_bilibili_bot_cookie(self) -> dict[str, Any]:
-        cache = getattr(self, '_bilibili_runtime_state', None)
-        now = time.monotonic()
-        if isinstance(cache, dict) and now - float(cache.get('at') or 0.0) < 120 and cache.get('linked') and ('headers' in cache):
-            return dict(cache)
-        providers = self._bilibili_cookie_providers()
-        result: dict[str, Any] = {'at': now, 'linked': bool(providers), 'valid': None, 'refreshed': False, 'headers': {}, 'source': ''}
-        if not providers:
-            self._bilibili_runtime_state = result
-            return result
-        fallback_headers: dict[str, str] = {}
-        fallback_source = ''
-        for source_name, runtime in providers:
-            media_headers_fn = getattr(runtime, 'get_bilibili_media_headers', None)
-            if callable(media_headers_fn):
+    def _public_media_headers(headers):
+        allowed = {'user-agent': 'User-Agent', 'referer': 'Referer',
+                   'accept': 'Accept', 'accept-encoding': 'Accept-Encoding'}
+        clean = {}
+        for name, value in headers.items():
+            key = allowed.get(str(name).strip().lower())
+            if not key or not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
+                continue
+            if key == 'Referer':
                 try:
-                    raw = await asyncio.wait_for(media_headers_fn(auto_refresh=True), timeout=40)
-                    headers = self._sanitize_bilibili_headers(raw)
-                except Exception as exc:
-                    logger.debug('[TogetherCompanion] 读取 %s 媒体请求头失败: %s', source_name, _single_line(exc, 160))
+                    parsed = urlsplit(value)
+                    if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+                            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+                        continue
+                except ValueError:
                     continue
-                if headers and not fallback_headers:
-                    fallback_headers, fallback_source = headers, source_name
-                if 'SESSDATA=' in headers.get('Cookie', ''):
-                    result.update({'valid': True, 'headers': headers, 'source': source_name})
-                    self._bilibili_runtime_state = result
-                    return result
-                continue
-            try:
-                headers = self._bilibili_bot_headers(runtime)
-            except Exception as exc:
-                logger.debug('[TogetherCompanion] 读取 %s 请求头失败: %s', source_name, _single_line(exc, 160))
-                headers = {}
-            if headers and not fallback_headers:
-                fallback_headers, fallback_source = headers, source_name
-            checker = getattr(runtime, 'check_cookie', None)
-            refresher = getattr(runtime, 'refresh_cookie', None)
-            try:
-                checked = await asyncio.wait_for(checker(), timeout=15)
-                valid = bool(checked[0]) if isinstance(checked, tuple) and checked else bool(checked)
-            except Exception as exc:
-                logger.debug('[TogetherCompanion] %s 登录状态检查失败: %s', source_name, _single_line(exc, 160))
-                continue
-            if valid:
-                result.update({'valid': True, 'headers': headers, 'source': source_name})
-                self._bilibili_runtime_state = result
-                return result
-            if callable(refresher):
-                try:
-                    refreshed = await asyncio.wait_for(refresher(), timeout=40)
-                    refresh_ok = bool(refreshed[0]) if isinstance(refreshed, tuple) and refreshed else bool(refreshed)
-                    if refresh_ok:
-                        logger.info('[TogetherCompanion] 已通过 %s 刷新登录 Cookie，将使用账号可用清晰度', source_name)
-                        refreshed_headers = self._bilibili_bot_headers(runtime)
-                        result.update({'valid': True, 'refreshed': True, 'headers': refreshed_headers, 'source': source_name})
-                        self._bilibili_runtime_state = result
-                        return result
-                    logger.info('[TogetherCompanion] %s Cookie 刷新未成功，将尝试后续来源或降级画质', source_name)
-                except Exception as exc:
-                    logger.info('[TogetherCompanion] %s Cookie 刷新失败，将尝试后续来源或降级画质: %s', source_name, _single_line(exc, 160))
-        result.update({'valid': False, 'headers': fallback_headers, 'source': fallback_source})
-        self._bilibili_runtime_state = result
-        return result
+            clean[key] = value[:2000]
+        return clean
 
     async def resolve_avatar_path(self, bot_id: str='') -> Path | None:
         requested = _single_line(bot_id, 32)
@@ -123,12 +48,12 @@ class TogetherMediaMethods:
             except OSError:
                 fresh = False
             if fresh or await self._download_qq_avatar(qq_id, cached):
-                logger.debug('[TogetherCompanion] 使用 Bot QQ 头像: qq=%s', qq_id)
+                logger.debug('[TogetherCompanion] 使用 Bot QQ 头像')
                 return cached
         fallback_key = json.dumps({'self_ids': identity.get('self_ids') or [], 'ambiguous': bool(identity.get('ambiguous'))}, ensure_ascii=False, sort_keys=True)
         if fallback_key != getattr(self, '_avatar_fallback_log_key', ''):
             self._avatar_fallback_log_key = fallback_key
-            logger.warning('[TogetherCompanion] Bot 头像暂不可用，使用内置默认头像: candidates=%s ambiguous=%s', identity.get('self_ids') or [], bool(identity.get('ambiguous')))
+            logger.warning('[TogetherCompanion] Bot 头像暂不可用，使用内置默认头像: candidates=%s ambiguous=%s', len(identity.get('self_ids') or []), bool(identity.get('ambiguous')))
         fallback = Path(__file__).resolve().parent / 'web' / 'default-avatar.svg'
         return fallback if fallback.is_file() else None
 
@@ -157,7 +82,7 @@ class TogetherMediaMethods:
                 unlink_win_safe(temp)
             return True
         except Exception as exc:
-            logger.debug('[TogetherCompanion] QQ 头像获取失败，使用本地头像: %s', exc)
+            logger.debug('[TogetherCompanion] QQ 头像获取失败，使用本地头像: %s', type(exc).__name__)
             return target.is_file()
 
     MAX_NATIVE_NOVEL_LIBRARIES = 16
@@ -225,45 +150,6 @@ class TogetherMediaMethods:
         books = await asyncio.to_thread(library.list_books, user_id=room.user_id) if self.novel_library_enabled else []
         await self.send_room_payload(room, {'type': 'novel_library', 'books': books})
 
-    async def _send_novel_chapter(self, room: RoomSession, book_id: str, chapter_index: int, *, include_chapters: bool=True, navigation_sequence: int=0) -> None:
-        library = await self._novel_library_for_async(room)
-        book = await asyncio.to_thread(library.get_book, book_id, user_id=room.user_id)
-        if not book:
-            await self.send_room_error(room, '书库中没有找到这本小说', code='novel_not_found')
-            return
-        chapter_count = int(book.get('chapter_count') or 0)
-        if chapter_count <= 0:
-            await self.send_room_error(room, '这本小说没有可阅读的章节', code='novel_empty')
-            return
-        resolved_index = max(0, min(int(chapter_index or 0), chapter_count - 1))
-        chapter = await asyncio.to_thread(library.chapter, book_id, resolved_index)
-        if not chapter:
-            await self.send_room_error(room, '章节不存在', code='novel_chapter_not_found')
-            return
-        previous_book = str(room.novel_state.get('book_id') or '')
-        progress = await asyncio.to_thread(library.progress, room.user_id, book_id) if previous_book != book_id else {}
-        paragraph_index = int(progress.get('paragraph_index') or 0) if previous_book != book_id and int(progress.get('chapter_index') or 0) == resolved_index else int(room.novel_state.get('paragraph_index') or 0) if previous_book == book_id and int(room.novel_state.get('chapter_index') or 0) == resolved_index else 0
-        paragraph_index = max(0, min(paragraph_index, max(0, len(chapter.get('paragraphs') or []) - 1)))
-        room.novel_state = {'book_id': book_id, 'book_title': book.get('title') or '', 'chapter_index': resolved_index, 'chapter_title': chapter.get('title') or '', 'paragraph_index': paragraph_index, 'progress_sequence': int(room.novel_progress_sequence), 'updated_at': time.time()}
-        payload = {'type': 'novel_chapter', 'book': book, 'chapter': chapter, 'state': dict(room.novel_state), 'navigation_sequence': max(0, int(navigation_sequence or 0))}
-        if include_chapters:
-            payload['chapters'] = await asyncio.to_thread(library.chapters, book_id)
-        await self.send_room_payload(room, payload)
-        await self._notify_shared_activity_updated(room, force=True)
-
-    async def _refresh_novel_context(self, room: RoomSession, query: str, selected_text: str='') -> None:
-        state = room.novel_state
-        book_id = str(state.get('book_id') or '')
-        if not book_id:
-            room.novel_context = '用户尚未从书库选择小说。'
-            return
-        combined_query = '\n'.join((item for item in (selected_text[:2400], query) if item)).strip()
-        library = await self._novel_library_for_async(room)
-        context = await asyncio.to_thread(library.reading_context, user_id=room.user_id, book_id=book_id, chapter_index=int(state.get('chapter_index') or 0), paragraph_index=int(state.get('paragraph_index') or 0), query=combined_query, top_k=self.novel_retrieval_top_k)
-        room.novel_context = library.format_context(context)
-        if selected_text:
-            room.novel_context += f'\n用户本轮在阅读器中选中的原文：\n{selected_text[:2400]}'
-
     async def _resolve_via_cep_media_resolver(
         self, page_url: str, *, room_id: str, user_id: str = '',
     ) -> ResolvedMedia | None:
@@ -303,43 +189,98 @@ class TogetherMediaMethods:
             playback_mode=str(resolved.get('playback_mode') or ('dash' if resolved.get('audio_source_url') else 'progressive')).strip()[:24],
             audio_source_url=str(resolved.get('audio_source_url') or '').strip(),
             audio_content_type=str(resolved.get('audio_content_type') or 'audio/mp4').strip()[:80],
-            request_headers={str(k): str(v) for k, v in headers.items() if k and v},
+            request_headers=self._public_media_headers(headers),
             subtitle_cues=list(resolved.get('subtitle_cues') or [])[:12000],
             subtitle_language=str(resolved.get('subtitle_language') or '').strip()[:40],
             source=str(resolved.get('source') or resolved.get('platform') or 'external').strip()[:32] or 'external',
             expires_at=time.time() + ttl,
         )
 
-    async def _resolve_media_for_room(self, room: RoomSession, page_url: str) -> None:
-        await self.send_room_payload(room, {'type': 'media_resolving', 'message': '正在解析视频链接'})
+    @staticmethod
+    def _ready_media_payload(source, *, replayed=False, resume_time=0.0, account_reason=''):
+        return {
+            'type': 'media_ready', 'url': f'/media/{source.token}',
+            'audio_url': f'/media/{source.token}/audio' if source.audio_source_url else '',
+            'playback_mode': source.playback_mode, 'title': source.title, 'duration': source.duration,
+            'quality': source.quality, 'quality_label': source.quality_label, 'source': source.source,
+            'subtitle_available': bool(source.subtitle_cues), 'subtitle_language': source.subtitle_language,
+            'resume_time': resume_time, 'replayed': replayed,
+            'account_mode': 'authorized' if source.access else 'anonymous', 'account_reason': account_reason,
+        }
+
+    async def _resolve_media_for_room(self, room: RoomSession, page_url: str, *, offer_id='', request_id='') -> None:
+        receipt = {'request_id': request_id} if request_id else {}
+        epoch = room.watch_epoch
+        task = room.media_resolution_task
+        if task is not None and task is not asyncio.current_task():
+            return
+
+        def current():
+            return (room.mode == 'watch' and not room.integration_closed and room.watch_epoch == epoch
+                    and room.media_resolution_task is task)
+
+        access = take_media_access(self, room, offer_id)
+        await self.send_room_payload(room, {**receipt, 'type': 'media_resolving', 'message': '正在解析视频链接'})
+        if not current():
+            return
         try:
-            source = await self._resolve_via_cep_media_resolver(page_url, room_id=room.room_id, user_id=room.user_id)
-            if source is None:
-                bilibili_state = await self._sync_bilibili_bot_cookie()
-                runtime_headers = bilibili_state.get('headers') if isinstance(bilibili_state, dict) else None
-                source = await asyncio.wait_for(self.media_resolver.resolve(page_url, room_id=room.room_id, request_headers=runtime_headers if isinstance(runtime_headers, dict) else None), timeout=40)
+            if is_bilibili_page_url(page_url):
+                source = None
+                if access is not None:
+                    async def playurl(params):
+                        return await access.playurl(self, room, params)
+                    try:
+                        candidate = await asyncio.wait_for(self.media_resolver.resolve(
+                            page_url, room_id=room.room_id, playurl=playurl), timeout=40)
+                        if access.valid_for(self, room):
+                            source = candidate
+                            source.access = access
+                    except (MediaAccessChanged, asyncio.TimeoutError):
+                        pass
+                if source is None and current():
+                    source = await asyncio.wait_for(self.media_resolver.resolve(page_url, room_id=room.room_id), timeout=40)
+            else:
+                source = await self._resolve_via_cep_media_resolver(page_url, room_id=room.room_id, user_id=room.user_id)
+            if source is None or source.room_id != room.room_id:
+                raise ValueError('unsupported_media')
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.info('[TogetherCompanion] 视频链接解析失败: %s', _single_line(exc, 300))
-            await self.send_room_payload(room, {'type': 'media_error', 'message': f'视频解析失败：{_single_line(exc, 260)}'})
+            logger.info('[TogetherCompanion] 视频链接解析失败: room=%s error=%s', room.room_id[:10], type(exc).__name__)
+            if current():
+                await self.send_room_payload(room, {**receipt, 'type': 'media_error', 'code': 'media_unavailable',
+                                                     'message': '暂时无法打开这段视频，请检查链接或稍后再试'})
+            return
+        if not current():
             return
         if (getattr(self, 'record_shared_experiences', True)
                 and not room.shared_experience_finalized
                 and (room.visual_digest_ring or room.watch_memory or room.watch_knowledge)):
             await self._record_shared_experience(room, final=False)
+        if not current():
+            return
+        if source.access and not source.access.valid_for(self, room):
+            await self.send_room_payload(room, {**receipt, 'type': 'media_error', 'code': 'authorization_changed',
+                                                 'message': '授权已变化，请重新打开视频链接'})
+            return
         self._drop_room_media(room.room_id)
         self.media_sources[source.token] = source
         room.reset_watch(media_token=source.token)
         room.media_state = {}
         room.append_watch_event('media', f'开始观看《{source.title}》', media_time=0.0)
-        await self.send_room_payload(room, {'type': 'media_ready', 'url': f'/media/{source.token}', 'audio_url': f'/media/{source.token}/audio' if source.audio_source_url else '', 'playback_mode': source.playback_mode, 'title': source.title, 'duration': source.duration, 'quality': source.quality, 'quality_label': source.quality_label, 'source': getattr(source, 'source', 'bilibili') or 'bilibili', 'subtitle_available': bool(source.subtitle_cues), 'subtitle_language': source.subtitle_language})
+        reason = 'authorization_changed' if offer_id and not source.access else ''
+        await self.send_room_payload(room, {**receipt, **self._ready_media_payload(source, account_reason=reason)})
         self._schedule_watch_knowledge(room, source)
 
     def resolve_media_source(self, token: str) -> ResolvedMedia | None:
         self._prune_media_sources()
         source = self.media_sources.get(str(token or ''))
         if source is None or source.expired:
+            return None
+        room = self.rooms.get(source.room_id)
+        if (room is None or room.integration_closed or room.mode != 'watch' or room.media_token != source.token
+                or not any(m.websocket is not None and not m.websocket.closed for m in room.members.values())
+                or (source.access and not source.access.valid_for(self, room))):
             return None
         return source
 
@@ -363,14 +304,6 @@ class TogetherMediaMethods:
     def _format_media_clock(seconds: float) -> str:
         value = max(0, int(float(seconds or 0.0)))
         return f'{value // 60:02d}:{value % 60:02d}'
-
-    def _start_media_resolution(self, room: RoomSession, operation: Any) -> None:
-        room.cancel_media_resolution()
-        self._spawn_task(room, operation, attr='media_resolution_task', label='视频解析任务失败', warn=True)
-
-    async def _reply_to_novel_user(self, room: RoomSession, text: str, *, selected_text: str='') -> None:
-        await self._refresh_novel_context(room, text, selected_text)
-        await self._reply_to_user(room, text)
 
     def _append_user_watch_event(self, room: RoomSession, text: str, *, utterance_id: str='') -> None:
         if room.mode != 'watch':
@@ -406,7 +339,8 @@ class TogetherMediaMethods:
 
     def _resolved_media_for_room(self, room: RoomSession) -> ResolvedMedia | None:
         token = room.media_token or self._media_token_from_source(str(room.media_state.get('source') or ''))
-        return self.resolve_media_source(token) if token else None
+        source = self.resolve_media_source(token) if token else None
+        return source if source and source.room_id == room.room_id else None
 
     @staticmethod
     def _watch_knowledge_material(source: ResolvedMedia) -> tuple[str, str]:
@@ -538,7 +472,7 @@ class TogetherMediaMethods:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning('[TogetherCompanion] 观影画面理解失败: provider=%s error=%s', self._provider_label(self._room_vision_provider(room)), _single_line(exc, 240))
+            logger.warning('[TogetherCompanion] 观影画面理解失败: provider=%s error=%s', self._provider_label(self._room_vision_provider(room)), type(exc).__name__)
             if not room.vision_error_notified:
                 room.vision_error_notified = True
                 error_text = str(exc or '').lower()
@@ -565,14 +499,6 @@ class TogetherMediaMethods:
         comment = _single_line(decision.get('utterance'), 500)
         if not comment:
             return
-        room.last_watch_spoken_media_time = captured_at
-        room.append_turn('assistant', comment, history_turns=self.history_turns)
-        room.append_watch_event('bot', f'Bot 说：{comment}', media_time=captured_at)
-        if force_memory:
-            self._schedule_watch_memory_refresh(room, force=True)
-            self._schedule_shared_experience_record(room, delay_seconds=2.0)
-        if room.native_v2 is None:
-            await self._push_live_subtitle(comment, source='together_companion')
         watch_transcript = {
             'event_id': f'together-watch-{room.room_id}-{uuid.uuid4().hex[:10]}',
             'user_text': '',
@@ -580,6 +506,12 @@ class TogetherMediaMethods:
             'visual_digest': obs_digest,
         }
         await self._synthesize_and_send(room, comment, display_text=comment, display_source='watch_comment', native_transcript=watch_transcript)
+        if watch_transcript.get('delivered'):
+            room.last_watch_spoken_media_time = captured_at
+            room.append_watch_event('bot', f'Bot 说：{comment}', media_time=captured_at)
+        if force_memory:
+            self._schedule_watch_memory_refresh(room, force=True)
+            self._schedule_shared_experience_record(room, delay_seconds=2.0)
         status = '已经看完' if trigger == 'ending' else '一起看着'
         await self.send_room_payload(room, {'type': 'status', 'state': 'watching', 'text': status})
 

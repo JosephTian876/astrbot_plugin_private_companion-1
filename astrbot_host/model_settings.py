@@ -11,8 +11,8 @@ from companion_v2.model_gateway.fallbacks import fallback_ids
 from companion_v2.model_gateway.models import (
     BACKGROUND_REASONING_POLICIES,
     BACKGROUND_STREAMING_POLICIES,
-    DEFAULT_BACKGROUND_STREAMING_POLICY,
     DEFAULT_BACKGROUND_REASONING_POLICY,
+    DEFAULT_BACKGROUND_STREAMING_POLICY,
     MAX_MODEL_OUTPUT_TOKENS,
     REASONING_POLICIES,
     provider_supports_task,
@@ -278,6 +278,123 @@ def background_reasoning_policy_resolver(config_reader):
     return resolve
 
 
+def normalize_background_streaming_policy(
+    value,
+    *,
+    default: str = DEFAULT_BACKGROUND_STREAMING_POLICY,
+    strict: bool = False,
+) -> str:
+    """Normalize plugin-level ``background_streaming_policy`` (default ``inherit``).
+
+    Accepts ``inherit`` (default: follow main/provider streaming policy),
+    ``on`` / ``True`` (explicit SSE keepalive), and ``off`` / ``False`` (explicit
+    opt-in non-streaming for background structured tasks).
+    """
+    if value is None:
+        return default
+    if type(value) is bool:
+        return "on" if value else "off"
+    if type(value) is not str:
+        if strict:
+            raise ValueError("background streaming policy must be inherit, on, or off")
+        return default
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in ("true", "1", "enabled"):
+        return "on"
+    if cleaned in ("false", "0", "disabled"):
+        return "off"
+    if cleaned in BACKGROUND_STREAMING_POLICIES:
+        return cleaned
+    if strict:
+        raise ValueError("background streaming policy must be inherit, on, or off")
+    return default
+
+
+TASK_POLICY_MODES = {
+    "streaming_policies": BACKGROUND_STREAMING_POLICIES,
+    "reasoning_policies": BACKGROUND_REASONING_POLICIES,
+}
+
+
+def registered_background_profiles(controller):
+    session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+    router = getattr(getattr(session, "application", None), "router", None)
+    profiles = getattr(router, "profiles", {})
+    return {kind: profile for kind, profile in profiles.items()
+            if getattr(getattr(profile, "lane", None), "value", "") == "background"}
+
+
+def task_policy_settings(controller, model):
+    """Show active, editable tasks only. Keep dormant or unknown overrides untouched."""
+    profiles = registered_background_profiles(controller)
+    settings = {}
+    for field, normalize in (
+        ("reasoning_policies", normalize_background_reasoning_policy),
+        ("streaming_policies", normalize_background_streaming_policy),
+    ):
+        raw = model.get(field, {})
+        if isinstance(raw, Mapping):
+            settings[field] = {kind: normalize(raw.get(kind), default="") for kind in profiles}
+    return settings
+
+
+def merge_task_policy_edits(controller, model, edits):
+    """None removes the task override. 'inherit' explicitly selects provider defaults."""
+    if not TASK_POLICY_MODES.keys() & edits.keys():
+        return
+    profiles = registered_background_profiles(controller)
+    for field, modes in TASK_POLICY_MODES.items():
+        if field not in edits:
+            continue
+        changes, current = edits[field], model.get(field, {})
+        if (not edits.get("edit_token") or type(changes) is not dict or not changes
+                or not isinstance(current, Mapping)):
+            raise TaskError("model_defaults_invalid", "invalid task policy changes")
+        updated = dict(current)
+        for kind, value in changes.items():
+            if kind not in profiles or (value is not None and (type(value) is not str or value not in modes)):
+                raise TaskError("model_defaults_invalid", "unknown background task or strategy")
+            if value is None:
+                updated.pop(kind, None)
+            else:
+                updated[kind] = value
+        if updated or field in model:
+            model[field] = updated
+
+
+def background_streaming_policy_resolver(config_reader):
+    """Resolve per-channel background streaming policy (defaults to ``inherit``).
+
+    - Foreground tasks always return ``None`` (never altered).
+    - Explicit per-task overrides in ``model.streaming_policies[kind]`` win.
+    - Global ``model.background_streaming_policy`` defaults to ``"inherit"`` so
+      background tasks follow the main/provider streaming configuration, while
+      preserving explicit ``"on"`` and ``"off"`` opt-in overrides.
+    """
+    def resolve(_context, profile):
+        if getattr(profile, "lane", None) is None or profile.lane.value != "background":
+            return None
+        config = config_reader() if callable(config_reader) else config_reader
+        model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
+        if isinstance(model_cfg, Mapping):
+            per_task = model_cfg.get("streaming_policies")
+            if isinstance(per_task, Mapping) and profile.kind in per_task:
+                resolved_task = normalize_background_streaming_policy(
+                    per_task.get(profile.kind), default="",
+                )
+                if resolved_task in BACKGROUND_STREAMING_POLICIES:
+                    return resolved_task
+            if "background_streaming_policy" in model_cfg:
+                return normalize_background_streaming_policy(
+                    model_cfg.get("background_streaming_policy"),
+                    default=DEFAULT_BACKGROUND_STREAMING_POLICY,
+                )
+        return DEFAULT_BACKGROUND_STREAMING_POLICY
+    return resolve
+
+
 MIN_BACKGROUND_THINKING_OUTPUT_CAP = 256
 MAX_BACKGROUND_THINKING_OUTPUT_CAP = 1_048_576
 
@@ -350,71 +467,6 @@ def background_thinking_output_cap_resolver(config_reader):
                 strict=False,
             )
         return None
-    return resolve
-
-
-def normalize_background_streaming_policy(
-    value,
-    *,
-    default: str = DEFAULT_BACKGROUND_STREAMING_POLICY,
-    strict: bool = False,
-) -> str:
-    """Normalize plugin-level ``background_streaming_policy`` (default ``inherit``).
-
-    Accepts ``inherit`` (default: follow main/provider streaming policy),
-    ``on`` / ``True`` (explicit SSE keepalive), and ``off`` / ``False`` (explicit
-    opt-in non-streaming for background structured tasks).
-    """
-    if value is None:
-        return default
-    if type(value) is bool:
-        return "on" if value else "off"
-    if type(value) is not str:
-        if strict:
-            raise ValueError("background streaming policy must be inherit, on, or off")
-        return default
-    cleaned = value.strip().lower()
-    if not cleaned:
-        return default
-    if cleaned in ("true", "1", "enabled"):
-        return "on"
-    if cleaned in ("false", "0", "disabled"):
-        return "off"
-    if cleaned in BACKGROUND_STREAMING_POLICIES:
-        return cleaned
-    if strict:
-        raise ValueError("background streaming policy must be inherit, on, or off")
-    return default
-
-
-def background_streaming_policy_resolver(config_reader):
-    """Resolve per-channel background streaming policy (defaults to ``inherit``).
-
-    - Foreground tasks always return ``None`` (never altered).
-    - Explicit per-task overrides in ``model.streaming_policies[kind]`` win.
-    - Global ``model.background_streaming_policy`` defaults to ``"inherit"`` so
-      background tasks follow the main/provider streaming configuration, while
-      preserving explicit ``"on"`` and ``"off"`` opt-in overrides.
-    """
-    def resolve(_context, profile):
-        if getattr(profile, "lane", None) is None or profile.lane.value != "background":
-            return None
-        config = config_reader() if callable(config_reader) else config_reader
-        model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
-        if isinstance(model_cfg, Mapping):
-            per_task = model_cfg.get("streaming_policies")
-            if isinstance(per_task, Mapping) and profile.kind in per_task:
-                resolved_task = normalize_background_streaming_policy(
-                    per_task.get(profile.kind), default="",
-                )
-                if resolved_task in BACKGROUND_STREAMING_POLICIES:
-                    return resolved_task
-            if "background_streaming_policy" in model_cfg:
-                return normalize_background_streaming_policy(
-                    model_cfg.get("background_streaming_policy"),
-                    default=DEFAULT_BACKGROUND_STREAMING_POLICY,
-                )
-        return DEFAULT_BACKGROUND_STREAMING_POLICY
     return resolve
 
 

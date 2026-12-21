@@ -2,10 +2,9 @@
 
 import ast
 import asyncio
-from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import asynccontextmanager
 import copy
+from contextlib import asynccontextmanager
 from dataclasses import fields, is_dataclass, replace
 import inspect
 import logging
@@ -601,7 +600,7 @@ def prepare_core_reply_segmentation(event):
             planned_items: list[tuple[dict | None, Any]] = []
             recalled_any_block = False
             for block in routed_blocks:
-                route = resolve_multitarget_route(bundle, block.get("attrs"))
+                route = resolve_multitarget_route(bundle, block.get("attrs"), prepared=prepared)
                 if isinstance(route, Mapping) and route.get("recalled"):
                     recalled_any_block = True
                     continue
@@ -1079,79 +1078,22 @@ def prepare_core_reply_streaming_boundary(event):
     )
 
 
-def _group_under_concurrent_pressure(event):
-    from .core_reply_tracking import CORE_REPLY_TRACKING_EXTRA
-    tracking = event.get_extra(CORE_REPLY_TRACKING_EXTRA)
-    if not isinstance(tracking, dict):
-        return False
-    admission = tracking.get("admission")
-    checker = getattr(admission, "has_concurrent_or_newer_core_turn", None)
-    if not callable(checker):
-        return False
-    try:
-        return bool(checker(tracking.get("context"), tracking.get("event_id")))
-    except Exception:
-        return False
-
-
-class _GroupPartTimeline:
-    """Per-group cross-turn send serialization timeline."""
-
-    def __init__(self) -> None:
-        self.lock = asyncio.Lock()
-
-    async def wait_gap(self, gap: float) -> None:
-        if gap > 0:
-            await asyncio.sleep(gap)
-
-
-_GROUP_PART_TIMELINES: OrderedDict[tuple[int, str], _GroupPartTimeline] = OrderedDict()
-_MAX_GROUP_PART_TIMELINES = 256
-
-
-def _group_part_timeline(event) -> _GroupPartTimeline | None:
-    umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
-    if not umo:
-        return None
-    try:
-        loop_id = id(asyncio.get_running_loop())
-    except RuntimeError:
-        loop_id = 0
-    key = (loop_id, umo)
-    timeline = _GROUP_PART_TIMELINES.get(key)
-    if timeline is not None:
-        _GROUP_PART_TIMELINES.move_to_end(key)
-        return timeline
-    timeline = _GroupPartTimeline()
-    _GROUP_PART_TIMELINES[key] = timeline
-    while len(_GROUP_PART_TIMELINES) > _MAX_GROUP_PART_TIMELINES:
-        _GROUP_PART_TIMELINES.popitem(last=False)
-    return timeline
-
-
 @asynccontextmanager
-async def _part_pacing(event, core, state, part):
+async def _part_pacing(core, state, part):
     text = sent_core_text(part)
     if not state["sent"]:
         yield
         return
-    gap = (
-        0.0
-        if _group_under_concurrent_pressure(event)
-        else part_gap_seconds(state["settings"], text, (core["prepared"].get("event_id"), state["sent"]))
-    )
+    gap = part_gap_seconds(state["settings"], text, (core["prepared"].get("event_id"), state["sent"]))
     if core["prepared"].get("channel") == "group":
         receipt = core.get("_voice_text_receipt")
-        timeline = getattr(receipt, "timeline", None) if receipt is not None else None
-        if timeline is None:
-            timeline = _group_part_timeline(event)
-        if timeline is not None and text.strip():
-            async with timeline.lock:
+        if receipt is not None and text.strip():
+            async with receipt.timeline.lock:
                 if gap:
-                    await timeline.wait_gap(gap)
+                    await receipt.timeline.wait_gap(gap)
                 yield
             return
-    if gap:
+    elif gap:
         signal = core.get("_private_input_signal")
         if signal is None:
             await asyncio.sleep(gap)
@@ -1173,21 +1115,16 @@ async def _send_part(event, state, part, args=(), kwargs=None):
         return None
     try:
         from .core_reply import _message_has_media
-        async with _part_pacing(event, core, state, part):
+        async with _part_pacing(core, state, part):
             if private_reply_interrupted(core, has_media=_message_has_media(part)):
                 state["stopped"] = True
                 return None
             if not claim_steering_first_bubble(event):
                 state["stopped"] = True
                 return None
-            attempts = core["send_attempts"]
-            sent_before = state["sent"]
-            core["_memory_segment_handled_by_seg"] = True
-            try:
-                with managed_core_delivery(event):
-                    result = await state["send"](part, *args, **(kwargs or {}))
-            finally:
-                core.pop("_memory_segment_handled_by_seg", None)
+            returned = core["send_returns"]
+            with managed_core_delivery(event):
+                result = await state["send"](part, *args, **(kwargs or {}))
     except BaseException:
         # RespondStage catches send failures per component. A later component
         # must not continue after authorization denial or an unknown send.
@@ -1198,42 +1135,8 @@ async def _send_part(event, state, part, args=(), kwargs=None):
     if core.get("silent_suppressed") or core.get("reply_interrupted"):
         state["stopped"] = True
         return None
-    delivered = False
-    if core["send_attempts"] > attempts:
+    if core["send_returns"] > returned:
         state["sent"] += 1
-        delivered = True
-    elif state["sent"] == sent_before:
-        # Group streaming can send through the frozen transport without the
-        # outer tracking wrapper, so send_attempts may not move.  A confirmed
-        # return still advances the part counter and preserves the gap.
-        state["sent"] += 1
-        delivered = True
-    if delivered:
-        sent_text = sent_core_text(part).strip()
-        if sent_text:
-            from .core_reply_followup_guard import _event_display_name, event_sender_id
-            from .core_reply_outbound import record_memory_outgoing_segment
-            active_route = core.get("_multitarget_active_route")
-            if isinstance(active_route, Mapping):
-                target_sender = str(active_route.get("sender_id") or "") if active_route.get("valid") else ""
-                target_name = str(active_route.get("display_name") or "") if active_route.get("valid") else ""
-                quote_mid = str(active_route.get("quote_msg_id") or "") if active_route.get("valid") else ""
-            else:
-                prepared_ctx = core.get("prepared") if isinstance(core.get("prepared"), Mapping) else {}
-                captured = prepared_ctx.get("native_input")
-                target_sender = (
-                    str(getattr(getattr(captured, "principal", None), "native_account_id", "") or "")
-                    or event_sender_id(event)
-                )
-                target_name = _event_display_name(event, "")
-                quote_mid = str(prepared_ctx.get("event_id") or "")
-            record_memory_outgoing_segment(
-                event,
-                target_sender_id=target_sender,
-                target_sender_name=target_name,
-                quote_msg_id=quote_mid,
-                text=sent_text,
-            )
     return result
 
 
@@ -2215,15 +2118,15 @@ async def send_managed_core_stream(event, generator):
                     flushed = text_stream.finish()
                     if flushed:
                         await publish(flushed, final=False)
-                    text_stream = TextSegmentStream(policy)
-                    active_route = resolve_multitarget_route(multitarget_bundle, payload)
+                    text_stream = TextSegmentStream(text_stream.policy)
+                    active_route = resolve_multitarget_route(multitarget_bundle, payload, prepared=prepared)
                     if isinstance(active_route, Mapping) and active_route.get("recalled"):
                         recalled_any_slot = True
                 elif ev_kind == "target_close":
                     flushed = text_stream.finish()
                     if flushed:
                         await publish(flushed, final=False)
-                    text_stream = TextSegmentStream(policy)
+                    text_stream = TextSegmentStream(text_stream.policy)
                     active_route = resolve_multitarget_route(multitarget_bundle, None)
                 elif ev_kind == "text" and payload:
                     start_off = tracked_visible_cursor
@@ -2253,7 +2156,7 @@ async def send_managed_core_stream(event, generator):
                         if routed_tail:
                             await consume_routed(routed_tail)
                         await publish(text_stream.finish(), final=False)
-                        text_stream = TextSegmentStream(policy)
+                        text_stream = TextSegmentStream(text_stream.policy)
                         with managed_core_delivery(event):
                             await _send_part(event, state, MessageChain(chain=[component]))
             if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core) or is_steering_aborted(event)):

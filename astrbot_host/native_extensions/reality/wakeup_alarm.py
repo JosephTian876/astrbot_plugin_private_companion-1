@@ -872,6 +872,7 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
             "confirmation_command": "陪伴 现实触及 确认",
             "default_message": self._WAKEUP_DEFAULT_MESSAGE,
             "dynamic_message_hint": self._WAKEUP_DYNAMIC_MESSAGE_HINT,
+            "alarm_modes": {mode: dict(defaults) for mode, defaults in self._WAKEUP_MODES.items()},
             "audio_output": self._reality_touch_audio_snapshot(),
             "camera": self._reality_touch_camera_page_snapshot(),
             "configuration": configuration,
@@ -894,25 +895,41 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
         alarm_time = self._wakeup_parse_time(payload.get("time"))
         if not alarm_time:
             raise ValueError("请设置有效的起床时间")
-        enabled = bool(payload.get("enabled"))
+        previous = user.get("wakeup_alarm")
+        previous = previous if isinstance(previous, dict) else {}
+        enabled = payload.get("enabled", previous.get("enabled", False))
+        if type(enabled) is not bool:
+            raise ValueError("请选择是否开启早晨照料")
         if enabled and not self._reality_touch_audio_consented(user):
             raise ValueError("该用户尚未在私聊中完成现实触及知情确认")
-        days = self._wakeup_days(payload.get("days"))
-        if not days:
-            # Morning care no longer exposes a weekday grid; every day is the
-            # default unless an older client explicitly sends a subset.
-            days = list(range(7))
-        alarm = self._wakeup_alarm_for_user(user)
-        mode = _single_line(payload.get("mode"), 16).lower()
+        days = self._wakeup_days(payload.get("days", previous.get("days")))
+        if "days" in payload and not days:
+            raise ValueError("请至少选择一天")
+        days = days or list(range(7))
+        mode = _single_line(payload.get("mode", previous.get("mode")), 16).lower()
         if mode not in self._WAKEUP_MODES:
             mode = "normal"
         mode_defaults = self._WAKEUP_MODES[mode]
-        deadline = self._wakeup_parse_time(payload.get("deadline")) if _single_line(payload.get("deadline"), 8) else ""
+        # Switching modes intentionally changes its cadence and volume. Other
+        # fields are independent, including when saved by an older client.
+        if mode == previous.get("mode", "normal"):
+            mode_defaults = {key: previous.get(key, value) for key, value in mode_defaults.items()}
+        raw_deadline = _single_line(payload.get("deadline", previous.get("deadline")), 8)
+        deadline = self._wakeup_parse_time(raw_deadline) if raw_deadline else ""
+        if raw_deadline and not deadline:
+            raise ValueError("请设置有效的最晚时间")
         if deadline:
             start_minutes = int(alarm_time[:2]) * 60 + int(alarm_time[3:])
             end_minutes = int(deadline[:2]) * 60 + int(deadline[3:])
             if end_minutes <= start_minutes:
                 raise ValueError("最晚时间需要晚于起床时间")
+        acknowledgement = payload.get("require_acknowledgement", previous.get("require_acknowledgement", True))
+        if type(acknowledgement) is not bool:
+            raise ValueError("请选择是否需要确认")
+        delivery = _single_line(payload.get("delivery_mode", self._wakeup_delivery_mode(previous)), 32).lower()
+        if delivery not in self._WAKEUP_DELIVERY_MODES:
+            raise ValueError("请选择有效的送达方式")
+        alarm = self._wakeup_alarm_for_user(user)
         alarm.update(
             {
                 "enabled": enabled,
@@ -920,11 +937,11 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
                 "deadline": deadline,
                 "mode": mode,
                 "days": days,
-                "message": _single_line(payload.get("message"), 240),
+                "message": _single_line(payload.get("message", previous.get("message")), 240),
                 "repeat_count": _safe_int(payload.get("repeat_count"), mode_defaults["repeat_count"], 1, 6),
                 "repeat_interval_seconds": _safe_int(payload.get("repeat_interval_seconds"),
                                                     mode_defaults["repeat_interval_seconds"], 5, 300),
-                "require_acknowledgement": bool(payload.get("require_acknowledgement", True)),
+                "require_acknowledgement": acknowledgement,
                 "snooze_minutes": _safe_int(payload.get("snooze_minutes"), mode_defaults["snooze_minutes"], 1, 120),
                 "playback_volume": _safe_int(
                     payload.get("playback_volume"),
@@ -935,11 +952,7 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
                 "volume_step": _safe_int(payload.get("volume_step"), mode_defaults["volume_step"], 0, 30),
                 "max_volume": _safe_int(payload.get("max_volume"), mode_defaults["max_volume"], 0, 100),
                 "fade_in_ms": _safe_int(payload.get("fade_in_ms"), mode_defaults["fade_in_ms"], 0, 5000),
-                "delivery_mode": (
-                    _single_line(payload.get("delivery_mode"), 32).lower()
-                    if _single_line(payload.get("delivery_mode"), 32).lower() in self._WAKEUP_DELIVERY_MODES
-                    else "chat_on_failure"
-                ),
+                "delivery_mode": delivery,
             }
         )
         alarm["max_volume"] = max(

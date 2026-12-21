@@ -264,6 +264,49 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
     return description, parameters
 
 
+def _image_backend_empty_operations_info(session):
+    """Return diagnostic info when image output & actions are enabled yet backend.operations == ()."""
+    port = getattr(getattr(session, "application", None), "native_tool_port", None)
+    if port is None:
+        return None
+    checker = getattr(port, "_image_backend_empty_operations_info", None)
+    if callable(checker):
+        try:
+            return checker()
+        except Exception:
+            return None
+    enabled_map = getattr(port, "image_enabled", None)
+    if not isinstance(enabled_map, Mapping):
+        return None
+    enabled_actions = sorted(action for action, flag in enabled_map.items() if flag)
+    if not enabled_actions:
+        return None
+    api_getter = getattr(port, "image_extension_api", None)
+    api = api_getter() if callable(api_getter) else None
+    if api is None:
+        return None
+    try:
+        from .native_extensions.image_native.output_configuration import settings as image_output_settings
+        output_cfg = image_output_settings(api)
+    except Exception:
+        return None
+    if not isinstance(output_cfg, Mapping) or output_cfg.get("enabled") is not True:
+        return None
+    native_provider = (api.companion_v2_native()
+                       if callable(getattr(api, "companion_v2_native", None)) else None)
+    backend = getattr(getattr(native_provider, "owner", None), "backend", None)
+    if backend is None:
+        return None
+    if tuple(getattr(backend, "operations", ()) or ()):
+        return None
+    return {
+        "enabled_actions": enabled_actions,
+        "backend": str(output_cfg.get("backend") or "auto"),
+        "legacy_backend": str(output_cfg.get("legacy_backend") or ""),
+        "operation_routes": output_cfg.get("operation_routes") or {},
+    }
+
+
 def core_image_tools(session, offered):
     """Keep role-disabled image tools out of this request's private ToolSet."""
     present = [item.spec.action for item in offered if item.spec.action in IMAGE_ACTIONS]
@@ -283,9 +326,23 @@ def core_image_tools(session, offered):
             denial = image_request_denial(session.application.runtime, session.context, values)
         except Exception:
             denial = None
-        logger.debug("[CompanionV2][image] stage=catalog offered=%s image_actions=0 denial=%s scope=%s",
-                     len(offered), denial[0] if denial else "",
-                     getattr(getattr(session.context, "scope", None), "kind", None))
+        empty_image = _image_backend_empty_operations_info(session)
+        if empty_image is not None and denial is None:
+            logger.warning(
+                "[CompanionV2][image] stage=catalog offered=%s image_actions=0 operations=() "
+                "生图总开关与动作已启用但当前无可用生图路线（生图工具均被判为 unsupported） "
+                "backend=%s legacy_backend=%s routes=%s enabled_actions=%s scope=%s",
+                len(offered),
+                empty_image["backend"],
+                empty_image["legacy_backend"],
+                empty_image["operation_routes"],
+                empty_image["enabled_actions"],
+                getattr(getattr(session.context, "scope", None), "kind", None),
+            )
+        else:
+            logger.debug("[CompanionV2][image] stage=catalog offered=%s image_actions=0 denial=%s scope=%s",
+                         len(offered), denial[0] if denial else "",
+                         getattr(getattr(session.context, "scope", None), "kind", None))
         return offered, None
     try:
         values = effective_settings(session.application.runtime, session.context)

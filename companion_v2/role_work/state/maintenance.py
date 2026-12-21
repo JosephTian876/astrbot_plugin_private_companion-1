@@ -2437,152 +2437,6 @@ class StateMaintenance:
             return None
 
     _PERIODIC_FAILURE_BACKOFF_MINUTES = (5, 15, 30, 60)
-
-    @classmethod
-    def _coerce_state_candidate(cls, data, *, previous_values=None, at=None, mood_round=None):
-        """Leniently normalize minor LLM wire drift before strict ``validate_state()``.
-
-        Strips unknown redundant keys, gently bounds ``presence`` / text slots,
-        coerces numeric ``energy`` into ``0..100``, fills missing condition
-        ``expires_at`` with ``None`` while dropping single malformed condition
-        items, and falls back to previous values only for missing/malformed
-        optional or recoverable slots — still rejecting truly empty payloads
-        missing required core fields with no previous fallback.
-        """
-        if type(data) is not dict:
-            return data
-        prev = previous_values if isinstance(previous_values, Mapping) else None
-
-        unknown_keys = sorted(key for key in data if key not in PERSONA_STATE_FIELDS)
-        if unknown_keys:
-            for key in unknown_keys:
-                data.pop(key, None)
-            logger.debug("[CompanionV2] 状态维护忽略未知附加键 keys=%s", unknown_keys)
-
-        for field_name in REQUIRED_FIELDS:
-            if field_name not in data and prev is not None and field_name in prev:
-                data[field_name] = copy.deepcopy(prev[field_name])
-                logger.debug("[CompanionV2] 状态维护缺失字段沿用旧值 field=%s", field_name)
-
-        if "energy" in data:
-            coerced_energy = cls._coerce_energy(data["energy"])
-            if coerced_energy is None or (type(coerced_energy) is int and 0 <= coerced_energy <= 100):
-                data["energy"] = coerced_energy
-            elif prev is not None and "energy" in prev:
-                logger.debug("[CompanionV2] 状态维护无效 energy 回退旧值 raw=%r", data["energy"])
-                data["energy"] = prev["energy"]
-
-        if "presence" in data and type(data["presence"]) is str:
-            raw_presence = data["presence"]
-            bounded_presence = cls._truncate_presence(raw_presence, limit=8)
-            if bounded_presence != raw_presence:
-                logger.debug("[CompanionV2] 状态维护温和截断 presence original_len=%d new_len=%d",
-                             len(raw_presence), len(bounded_presence))
-            data["presence"] = bounded_presence
-
-        for text_field in ("hunger", "health", "sleep", "busy", "location"):
-            if text_field not in data or data[text_field] is None:
-                continue
-            val = data[text_field]
-            if type(val) is str:
-                if len(val) > 256:
-                    data[text_field] = val.strip()[:256]
-                    logger.debug("[CompanionV2] 状态维护温和截断超长文本 field=%s original_len=%d",
-                                 text_field, len(val))
-            elif prev is not None and text_field in prev:
-                logger.debug("[CompanionV2] 状态维护非文本字段回退旧值 field=%s", text_field)
-                data[text_field] = copy.deepcopy(prev[text_field])
-
-        if "online_mode" in data and data["online_mode"] is not None:
-            raw_mode = data["online_mode"]
-            if type(raw_mode) is str:
-                cleaned_mode = raw_mode.strip().lower().replace("-", "_").replace(" ", "_")
-                if not cleaned_mode or cleaned_mode in ("null", "none"):
-                    data["online_mode"] = None
-                else:
-                    mapped_mode = cls._ONLINE_MODE_ALIASES.get(cleaned_mode) or cls._ONLINE_MODE_ALIASES.get(raw_mode.strip())
-                    if mapped_mode in ONLINE_MODES:
-                        data["online_mode"] = mapped_mode
-                    else:
-                        logger.debug("[CompanionV2] 状态维护忽略未知 online_mode=%r", raw_mode)
-                        data["online_mode"] = prev.get("online_mode") if prev is not None else None
-            else:
-                data["online_mode"] = prev.get("online_mode") if prev is not None else None
-
-        if "cycle" in data and data["cycle"] is not None:
-            raw_cycle = data["cycle"]
-            if type(raw_cycle) is str and len(raw_cycle) > 256:
-                data["cycle"] = raw_cycle.strip()[:256]
-            elif type(raw_cycle) is dict:
-                coerced_cycle = {}
-                raw_app = raw_cycle.get("applicability")
-                if type(raw_app) is str:
-                    app_key = raw_app.strip().lower().replace(" ", "_")
-                    coerced_cycle["applicability"] = cls._CYCLE_APPLICABILITY_ALIASES.get(app_key, app_key)
-                else:
-                    coerced_cycle["applicability"] = raw_app
-                desc = raw_cycle.get("description")
-                if type(desc) is str and len(desc) > 256:
-                    desc = desc.strip()[:256]
-                coerced_cycle["description"] = desc if (desc is None or type(desc) is str) else None
-                if "feeling" in raw_cycle and raw_cycle["feeling"] is not None:
-                    try:
-                        cycle_feelings.validate_feeling(raw_cycle["feeling"])
-                        coerced_cycle["feeling"] = raw_cycle["feeling"]
-                    except TaskError:
-                        logger.debug("[CompanionV2] 状态维护丢弃畸形 cycle.feeling")
-                try:
-                    cycle.validate_assertion(coerced_cycle)
-                    data["cycle"] = coerced_cycle
-                except TaskError:
-                    if prev is not None and "cycle" in prev:
-                        logger.debug("[CompanionV2] 状态维护畸形 cycle 回退旧值")
-                        data["cycle"] = copy.deepcopy(prev["cycle"])
-                    else:
-                        data["cycle"] = coerced_cycle
-
-        if "conditions" in data:
-            raw_conditions = data["conditions"]
-            if raw_conditions is None:
-                data["conditions"] = []
-            elif type(raw_conditions) is list:
-                cleaned_conditions = []
-                dropped = 0
-                for item in raw_conditions:
-                    if type(item) is not dict:
-                        dropped += 1
-                        continue
-                    text = item.get("text")
-                    if type(text) is not str or not text.strip():
-                        dropped += 1
-                        continue
-                    text = text.strip()
-                    if len(text) > 512:
-                        text = text[:512]
-                    raw_kind = item.get("kind")
-                    kind = (
-                        raw_kind.strip().lower()
-                        if type(raw_kind) is str and raw_kind.strip().lower() in cls._CONDITION_KINDS
-                        else "other"
-                    )
-                    expires_at = cls._coerce_condition_expires(item.get("expires_at"), at=at)
-                    cleaned_conditions.append({"kind": kind, "text": text, "expires_at": expires_at})
-                    if len(cleaned_conditions) >= 16:
-                        break
-                if dropped:
-                    logger.debug("[CompanionV2] 状态维护剔除 %d 条畸形临时状态条件", dropped)
-                data["conditions"] = cleaned_conditions
-            elif prev is not None and isinstance(prev.get("conditions"), list):
-                logger.debug("[CompanionV2] 状态维护非列表 conditions 回退旧值")
-                data["conditions"] = copy.deepcopy(prev["conditions"])
-
-        if data.get("mood") is not None:
-            data["mood"] = cls._coerce_mood(
-                data["mood"], previous_mood=prev.get("mood") if prev is not None else None,
-                mood_round=mood_round,
-            )
-        return data
-
     _RETAIN_MOOD_DESCRIPTION_MAX_AGE = timedelta(hours=2)
 
     @classmethod
@@ -2700,6 +2554,155 @@ class StateMaintenance:
             result["description"] = None
 
         return result
+
+    @classmethod
+    def _coerce_state_candidate(cls, data, *, previous_values=None, at=None, mood_round=None):
+        """Leniently normalize minor LLM wire drift before strict ``validate_state()``.
+
+        Strips unknown redundant keys, gently bounds ``presence`` / text slots,
+        coerces numeric ``energy`` into ``0..100``, fills missing condition
+        ``expires_at`` with ``None`` while dropping single malformed condition
+        items, and falls back to previous values only for missing/malformed
+        optional or recoverable slots — still rejecting truly empty payloads
+        missing required core fields with no previous fallback.
+        """
+        if type(data) is not dict:
+            return data
+        prev = previous_values if isinstance(previous_values, Mapping) else None
+
+        unknown_keys = sorted(key for key in data if key not in PERSONA_STATE_FIELDS)
+        if unknown_keys:
+            for key in unknown_keys:
+                data.pop(key, None)
+            logger.debug("[CompanionV2] 状态维护忽略未知附加键 keys=%s", unknown_keys)
+
+        for field_name in REQUIRED_FIELDS:
+            if field_name not in data and prev is not None and field_name in prev:
+                data[field_name] = copy.deepcopy(prev[field_name])
+                logger.debug("[CompanionV2] 状态维护缺失字段沿用旧值 field=%s", field_name)
+
+        if "energy" in data:
+            coerced_energy = cls._coerce_energy(data["energy"])
+            if coerced_energy is None or (type(coerced_energy) is int and 0 <= coerced_energy <= 100):
+                data["energy"] = coerced_energy
+            elif prev is not None and "energy" in prev:
+                logger.debug("[CompanionV2] 状态维护无效 energy 回退旧值 raw=%r", data["energy"])
+                data["energy"] = prev["energy"]
+
+        if "presence" in data and type(data["presence"]) is str:
+            raw_presence = data["presence"]
+            bounded_presence = cls._truncate_presence(raw_presence, limit=8)
+            if bounded_presence != raw_presence:
+                logger.debug("[CompanionV2] 状态维护温和截断 presence original_len=%d new_len=%d",
+                             len(raw_presence), len(bounded_presence))
+            data["presence"] = bounded_presence
+
+        for text_field in ("hunger", "health", "sleep", "busy", "location"):
+            if text_field not in data or data[text_field] is None:
+                continue
+            val = data[text_field]
+            if type(val) is str:
+                if len(val) > 256:
+                    data[text_field] = val.strip()[:256]
+                    logger.debug("[CompanionV2] 状态维护温和截断超长文本 field=%s original_len=%d",
+                                 text_field, len(val))
+            elif prev is not None and text_field in prev:
+                logger.debug("[CompanionV2] 状态维护非文本字段回退旧值 field=%s", text_field)
+                data[text_field] = copy.deepcopy(prev[text_field])
+
+        if "mood" in data and data["mood"] is not None:
+            prev_mood = prev.get("mood") if prev is not None else None
+            data["mood"] = cls._coerce_mood(
+                data["mood"],
+                previous_mood=prev_mood,
+                mood_round=mood_round,
+            )
+
+        if "online_mode" in data and data["online_mode"] is not None:
+            raw_mode = data["online_mode"]
+            if type(raw_mode) is str:
+                cleaned_mode = raw_mode.strip().lower().replace("-", "_").replace(" ", "_")
+                if not cleaned_mode or cleaned_mode in ("null", "none"):
+                    data["online_mode"] = None
+                else:
+                    mapped_mode = cls._ONLINE_MODE_ALIASES.get(cleaned_mode) or cls._ONLINE_MODE_ALIASES.get(raw_mode.strip())
+                    if mapped_mode in ONLINE_MODES:
+                        data["online_mode"] = mapped_mode
+                    else:
+                        logger.debug("[CompanionV2] 状态维护忽略未知 online_mode=%r", raw_mode)
+                        data["online_mode"] = prev.get("online_mode") if prev is not None else None
+            else:
+                data["online_mode"] = prev.get("online_mode") if prev is not None else None
+
+        if "cycle" in data and data["cycle"] is not None:
+            raw_cycle = data["cycle"]
+            if type(raw_cycle) is str and len(raw_cycle) > 256:
+                data["cycle"] = raw_cycle.strip()[:256]
+            elif type(raw_cycle) is dict:
+                coerced_cycle = {}
+                raw_app = raw_cycle.get("applicability")
+                if type(raw_app) is str:
+                    app_key = raw_app.strip().lower().replace(" ", "_")
+                    coerced_cycle["applicability"] = cls._CYCLE_APPLICABILITY_ALIASES.get(app_key, app_key)
+                else:
+                    coerced_cycle["applicability"] = raw_app
+                desc = raw_cycle.get("description")
+                if type(desc) is str and len(desc) > 256:
+                    desc = desc.strip()[:256]
+                coerced_cycle["description"] = desc if (desc is None or type(desc) is str) else None
+                if "feeling" in raw_cycle and raw_cycle["feeling"] is not None:
+                    try:
+                        cycle_feelings.validate_feeling(raw_cycle["feeling"])
+                        coerced_cycle["feeling"] = raw_cycle["feeling"]
+                    except TaskError:
+                        logger.debug("[CompanionV2] 状态维护丢弃畸形 cycle.feeling")
+                try:
+                    cycle.validate_assertion(coerced_cycle)
+                    data["cycle"] = coerced_cycle
+                except TaskError:
+                    if prev is not None and "cycle" in prev:
+                        logger.debug("[CompanionV2] 状态维护畸形 cycle 回退旧值")
+                        data["cycle"] = copy.deepcopy(prev["cycle"])
+                    else:
+                        data["cycle"] = coerced_cycle
+
+        if "conditions" in data:
+            raw_conditions = data["conditions"]
+            if raw_conditions is None:
+                data["conditions"] = []
+            elif type(raw_conditions) is list:
+                cleaned_conditions = []
+                dropped = 0
+                for item in raw_conditions:
+                    if type(item) is not dict:
+                        dropped += 1
+                        continue
+                    text = item.get("text")
+                    if type(text) is not str or not text.strip():
+                        dropped += 1
+                        continue
+                    text = text.strip()
+                    if len(text) > 512:
+                        text = text[:512]
+                    raw_kind = item.get("kind")
+                    kind = (
+                        raw_kind.strip().lower()
+                        if type(raw_kind) is str and raw_kind.strip().lower() in cls._CONDITION_KINDS
+                        else "other"
+                    )
+                    expires_at = cls._coerce_condition_expires(item.get("expires_at"), at=at)
+                    cleaned_conditions.append({"kind": kind, "text": text, "expires_at": expires_at})
+                    if len(cleaned_conditions) >= 16:
+                        break
+                if dropped:
+                    logger.debug("[CompanionV2] 状态维护剔除 %d 条畸形临时状态条件", dropped)
+                data["conditions"] = cleaned_conditions
+            elif prev is not None and isinstance(prev.get("conditions"), list):
+                logger.debug("[CompanionV2] 状态维护非列表 conditions 回退旧值")
+                data["conditions"] = copy.deepcopy(prev["conditions"])
+
+        return data
+
     @classmethod
     def _sanitize_status_levels(cls, data):
         """Normalize optional LLM status levels and drop malformed ones without failing the round."""
@@ -3049,7 +3052,12 @@ class StateMaintenance:
                     if isinstance(job.get("record"), Mapping)
                     else None
                 )
-                self._coerce_state_candidate(candidate, previous_values=previous_values, at=job["at"], mood_round=job.get("mood_round"))
+                self._coerce_state_candidate(
+                    candidate,
+                    previous_values=previous_values,
+                    at=job["at"],
+                    mood_round=job.get("mood_round"),
+                )
                 self._sanitize_status_levels(candidate)
                 attempt_mood_error = self._retain_previous_mood(job, candidate)
                 try:
@@ -3087,7 +3095,12 @@ class StateMaintenance:
                         if isinstance(job.get("record"), Mapping)
                         else None
                     )
-                    self._coerce_state_candidate(data, previous_values=previous_values, at=job["at"], mood_round=job.get("mood_round"))
+                    self._coerce_state_candidate(
+                        data,
+                        previous_values=previous_values,
+                        at=job["at"],
+                        mood_round=job.get("mood_round"),
+                    )
                     self._sanitize_status_levels(data)
                     mood_error = self._retain_previous_mood(job, data)
                 run.begin_effect()
@@ -3552,6 +3565,23 @@ class StateMaintenance:
             self.requeue_reaped_workers(updates)
             raise
 
+    def _settle_idle(self, context, row, settings, idle_reason, now):
+        skipped = {"state": "skipped", "reason": idle_reason, "checked_at": stamp(now)}
+        next_due = self._next_periodic_due(context, settings["maintenance_minutes"], now)
+        with self.runtime.transaction() as connection:
+            updated = connection.execute("""UPDATE role_state_schedules
+                SET next_at = ?, result_json = ?
+                WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
+                (stamp(next_due),
+                 encode(skipped), row["context_key"], row["next_at"], row["revision"]))
+        if not updated.rowcount:
+            return
+        self._watchdog.settle_idle(row["context_key"], through=now)
+        self._periodic_failure_counts.pop(row["context_key"], None)
+        self.results[context.key] = skipped
+        logger.debug("[CompanionV2] 状态维护无变化跳过模型调用 schedule=%s reason=%s next_at=%s",
+                     row["context_key"][:12], idle_reason, stamp(next_due))
+
     def advance(self):
         if self.closed:
             return
@@ -3648,18 +3678,7 @@ class StateMaintenance:
                     else None
                 )
                 if idle_reason is not None:
-                    skipped = {"state": "skipped", "reason": idle_reason, "checked_at": stamp(now)}
-                    next_due = self._next_periodic_due(context, settings["maintenance_minutes"], now)
-                    with self.runtime.transaction() as connection:
-                        connection.execute("""UPDATE role_state_schedules
-                            SET next_at = ?, result_json = ?
-                            WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
-                            (stamp(next_due),
-                             encode(skipped), row["context_key"], row["next_at"], row["revision"]))
-                    self._periodic_failure_counts.pop(row["context_key"], None)
-                    self.results[context.key] = skipped
-                    logger.debug("[CompanionV2] 状态维护无变化跳过模型调用 schedule=%s reason=%s next_at=%s",
-                                 row["context_key"][:12], idle_reason, stamp(next_due))
+                    self._settle_idle(context, row, settings, idle_reason, now)
                     continue
                 stage = "budget"
                 deferred = self.gateway.ledger.background_deferral(context, KIND, at=now)

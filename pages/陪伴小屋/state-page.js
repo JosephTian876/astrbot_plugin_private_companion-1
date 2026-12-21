@@ -720,6 +720,8 @@ window.CompanionStatePage = (() => {
   }
   function findStateField(field) {
     if(!root||!field)return null;
+    if(field==="planning_weekly_schedule")
+      return root.querySelector('#state-weekly-term_start, #state-weekly-json, [data-weekly-action="add"]');
     const safe=globalThis.CSS?.escape?.(field)||String(field).replace(/["\\]/g,"\\$&");
     const direct=root.querySelector(`[data-state-field="${safe}"]`);
     if(direct)return direct;
@@ -739,7 +741,9 @@ window.CompanionStatePage = (() => {
   /* 全局搜索的落地钩子：搜索命中 role.state 的某个字段时，先切到对应图块，
      再打开它的编辑表单（支持冷启动加载中排队、home 弹窗及 cycle 阶段子视图自动切换），
      最后展开祖先折叠块、居中滚动、聚焦并施加搜索目标脉冲高亮。 */
+  let searchIntent=0;
   function openEditor(kind, field) {
+    const intent=++searchIntent;
     const targetKind=resolveStateKind(kind,field);
     if(!targetKind)return false;
     if(!root?.isConnected||section!=="state"||!data?.status||data.loading){
@@ -751,6 +755,7 @@ window.CompanionStatePage = (() => {
       notifyStateToast("当前状态编辑器有未保存改动，请先保存或放弃后再跳转。");
       return false;
     }
+    const nested=targetKind==="planning"&&window.CompanionStateMaintenance?.planningSearchTarget?.(data.status.settings,field);
     if(targetKind==="home"){
       if(!settingsOpen){settingsReturnFeature=activeFeature;settingsReturnFocus=document.activeElement;}
       settingsOpen=true;activeFeature=null;
@@ -765,7 +770,7 @@ window.CompanionStatePage = (() => {
       const feature=Object.keys(featureEditors).find(name=>featureEditors[name]===targetKind)
         ||(Object.hasOwn(featureInfo,targetKind)?targetKind:null);
       if(feature)activeFeature=feature;
-      withSuppressedEditorEmit(()=>editor?.open(targetKind));
+      withSuppressedEditorEmit(()=>editor?.open(targetKind,undefined,{weeklyDay:nested?.day}));
       if(targetKind==="cycle"&&field){
         const phaseMatch=CYCLE_PHASE_FIELD_RE.exec(field);
         if(phaseMatch){
@@ -781,8 +786,10 @@ window.CompanionStatePage = (() => {
     render();schedule();
     if(!field)return true;
     const attempt=(tries=0)=>{
-      const input=findStateField(field);
+      if(intent!==searchIntent||!root?.isConnected)return;
+      const input=nested?.selector?root.querySelector(nested.selector):findStateField(field);
       if(input){
+        if(nested?.hint)notifyStateToast(nested.hint);
         expandStateDetails(input);
         const reduced=Boolean(document.body?.classList?.contains("reduce-motion")
           ||["low","off"].includes(document.documentElement?.dataset?.motion)
@@ -800,8 +807,20 @@ window.CompanionStatePage = (() => {
           input.scrollIntoView?.({block:"center",behavior:reduced?"instant":"smooth"});
           if(hostDialog)hostDialog.scrollTop=0;
         }
-        input.focus?.({preventScroll:true});
-        highlightStateTarget(input.closest?.("label, .state-field, .state-edit-field, .state-setting-row")||input);
+        const row=input.closest?.("label, .state-field, .state-edit-field, .state-setting-row")||input;
+        const disabled=input.matches?.(":disabled");
+        if(disabled){
+          row.tabIndex=-1;
+          if(row.dataset){
+            row.dataset.searchKey=field;
+            if(input.closest?.("[data-cycle-discomfort-fields]"))row.dataset.searchPrerequisite="cycle_discomfort_enabled";
+          }
+          notifyStateToast(input.closest?.("[data-cycle-discomfort-fields]")
+            ?"请先启用「允许模拟不适感受」再编辑，此次跳转未修改设置。"
+            :"当前设置暂不可编辑，请核对作用范围。");
+        }
+        (disabled?row:input).focus?.({preventScroll:true});
+        highlightStateTarget(row);
         return;
       }
       if(tries<25)requestAnimationFrame(()=>attempt(tries+1));
@@ -1329,7 +1348,7 @@ window.CompanionStatePage = (() => {
       setChrome(true);await directory();
     } catch(error) { if(live(ticket)){failure(error);data.loading=false;render();} }
   }
-  function unmount() { rememberState();++version;stopTimer();clearRefreshNoticeTimer();clearTimeout(settingsCloseTimer);settingsCloseTimer=null;backgroundLoading=false;pendingEditor=null;(settingsDialogHost||root?.querySelector("#state-home-settings"))?.close?.();settingsOpen=false;settingsReturnFeature=settingsReturnFocus=null;lastPaintedFeature=null;suppressEditorEmit=false;mainSlot=null;settingsDialogHost=null;settingsDialogHeader=null;settingsDialogBody=null;lastSettingsHeaderHtml="";editor?.destroy();editor=null;calendarEditor=null;root?.removeEventListener("click",click);root?.removeEventListener("keydown",keydown);root?.removeEventListener("change",change);root?.removeEventListener("input",input);root?.removeEventListener("submit",submit);root=null;data=null;bridge=null;activeFeature=null;stateScopeKey="";syncSettingsButton();setChrome(false); }
+  function unmount() { rememberState();++searchIntent;++version;stopTimer();clearRefreshNoticeTimer();clearTimeout(settingsCloseTimer);settingsCloseTimer=null;backgroundLoading=false;pendingEditor=null;(settingsDialogHost||root?.querySelector("#state-home-settings"))?.close?.();settingsOpen=false;settingsReturnFeature=settingsReturnFocus=null;lastPaintedFeature=null;suppressEditorEmit=false;mainSlot=null;settingsDialogHost=null;settingsDialogHeader=null;settingsDialogBody=null;lastSettingsHeaderHtml="";editor?.destroy();editor=null;calendarEditor=null;root?.removeEventListener("click",click);root?.removeEventListener("keydown",keydown);root?.removeEventListener("change",change);root?.removeEventListener("input",input);root?.removeEventListener("submit",submit);root=null;data=null;bridge=null;activeFeature=null;stateScopeKey="";syncSettingsButton();setChrome(false); }
   document.addEventListener("visibilitychange",()=>{if(!data?.ready)return;if(document.hidden)stopTimer();else if(!data.loading&&!backgroundLoading&&!editor?.interacting)load(data.cursor,{silent:true});});
   window.addEventListener?.("beforeunload",event=>{if(editor?.dirty){event.preventDefault();event.returnValue="";}});
   return {mount,unmount,openSettings,openEditor,openFeature,currentFeature:()=>activeFeature,

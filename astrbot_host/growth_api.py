@@ -51,6 +51,8 @@ class GrowthWebAPI:
                 (PREFIX + "/command", self.command, ["POST"], "Explicitly manage role growth"),
                 (PREFIX + "/progress", self.progress, ["GET"], "Read pending growth progress reviews"),
                 (PREFIX + "/progress/command", self.progress_command, ["POST"], "Decide a growth progress review"),
+                (PREFIX + "/progress/failures", self.progress_failures, ["GET"], "List failed growth progress attempts"),
+                (PREFIX + "/progress/failures/retry", self.progress_failures_retry, ["POST"], "Explicitly retry settled failed growth progress attempts"),
                 (PREFIX + "/self-review", self.self_review, ["GET"], "Read role self-review candidates"),
                 (PREFIX + "/self-review/settings", self.self_review_settings, ["GET"], "Read the self-review switch"),
                 (PREFIX + "/self-review/settings/command", self.self_review_settings_command, ["POST"], "Enable or disable self-review"),
@@ -88,7 +90,7 @@ class GrowthWebAPI:
                 # the same reason.
                 result = await asyncio.to_thread(getattr(manager, method), operator=operator,
                     context=session.profile.target, **arguments)
-                if result.is_success and method not in ("list", "evidence", "settings"):
+                if result.is_success and method not in ("list", "evidence", "settings", "list_failures"):
                     from .core_reply_context import invalidate_daily_pin_cache
                     if self_review_request and method == "settings_command":
                         invalidate_daily_pin_cache(session.application, section="self_review")
@@ -214,6 +216,61 @@ class GrowthWebAPI:
         except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
             return outcome_response(Outcome.failed("growth_progress_command_invalid", "invalid UTF-8 review command"))
         return await self._run(data, method="progress_command")
+
+    async def progress_failures(self):
+        from .web_api import outcome_response
+        query = request.query
+        if set(query.keys()) - {"limit", "after_id"} or any(len(query.getlist(key)) != 1 for key in query.keys()):
+            return outcome_response(Outcome.failed("growth_progress_query_invalid", "unknown or repeated query fields"))
+        try:
+            limit = int(query.get("limit", "20"))
+        except (TypeError, ValueError):
+            return outcome_response(Outcome.failed("growth_progress_query_invalid", "invalid page size"))
+        return await self._run(dict(limit=limit, after_id=query.get("after_id") or None),
+                               method="progress_list_failures")
+
+    async def progress_failures_retry(self):
+        from .web_api import outcome_response
+        controller = self.controller
+        try:
+            raw = await request.body()
+            if len(raw) > 100000:
+                raise ValueError("command too large")
+            def unique(pairs):
+                values = {}
+                for key, value in pairs:
+                    if key in values:
+                        raise ValueError("duplicate field")
+                    values[key] = value
+                return values
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+            if type(data) is not dict or set(data) != {"items", "operation_key"}:
+                raise ValueError("unexpected batch retry fields")
+        except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
+            return outcome_response(Outcome.failed("growth_progress_command_invalid", "invalid UTF-8 batch retry command"))
+        try:
+            async with controller._control_lock:
+                if controller._terminated:
+                    raise TaskError("staging_host_terminated", "the plugin has stopped")
+                username = request.username
+                if type(username) is not str or not username.strip():
+                    raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+                session = controller.session or controller.last_session
+                if session is None or controller.runtime is None:
+                    raise TaskError("staging_not_initialized", "load an initialized V2 profile first")
+                operator = dashboard_operator(controller.runtime, username, at=controller.now())
+                manager = GrowthProgressManagement(session.application)
+                target_ctx = session.profile.target
+            # Release _control_lock during async LLM retry so stop/permissions remain responsive.
+            result = await manager.retry_failures(
+                operator=operator,
+                context=target_ctx,
+                items=data["items"],
+                operation_key=data["operation_key"],
+            )
+            return outcome_response(result)
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
 
     async def self_review(self):
         from .web_api import outcome_response

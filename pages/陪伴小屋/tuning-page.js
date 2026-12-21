@@ -240,7 +240,7 @@ window.CompanionTuningPage = (() => {
       control = `<div class="tuning-enum-group" role="radiogroup" aria-label="${text(spec.label)}">${
         (spec.options || []).map(opt => {
           const active = String(displayValue) === String(opt.value);
-          return `<button type="button" class="tuning-enum-btn${active ? " is-active" : ""}" role="radio" aria-checked="${active}" data-tuning-enum-key="${text(spec.key)}" data-tuning-enum-val="${text(opt.value)}"${state.busy ? " disabled" : ""}>${text(opt.label)}</button>`;
+          return `<button type="button" class="tuning-enum-btn${active ? " is-active" : ""}" role="radio" aria-checked="${active}" data-tuning-enum-key="${text(spec.key)}" data-search-key="performance.overrides.${text(spec.key)}" data-tuning-enum-val="${text(opt.value)}"${state.busy ? " disabled" : ""}>${text(opt.label)}</button>`;
         }).join("")
       }</div>`;
     } else {
@@ -248,9 +248,9 @@ window.CompanionTuningPage = (() => {
       const max = spec.maximum ?? 100;
       const step = spec.step ?? 1;
       control = `<div class="tuning-field-control">
-        <input class="tuning-range" type="range" min="${min}" max="${max}" step="${step}" value="${text(displayValue)}" data-tuning-input="${text(spec.key)}" data-tuning-range="${text(spec.key)}" aria-label="${text(spec.label)} 滑块"${state.busy ? " disabled" : ""}>
+        <input class="tuning-range" type="range" min="${min}" max="${max}" step="${step}" value="${text(displayValue)}" data-tuning-input="${text(spec.key)}" data-search-key="performance.overrides.${text(spec.key)}" data-tuning-range="${text(spec.key)}" aria-label="${text(spec.label)} 滑块"${state.busy ? " disabled" : ""}>
         <label class="tuning-number-wrap">
-          <input type="number" min="${min}" max="${max}" step="${step}" value="${text(displayValue)}" data-tuning-input="${text(spec.key)}" data-tuning-number="${text(spec.key)}" aria-label="${text(spec.label)} 数值"${state.busy ? " disabled" : ""}>
+          <input type="number" min="${min}" max="${max}" step="${step}" value="${text(displayValue)}" data-tuning-input="${text(spec.key)}" data-search-key="performance.overrides.${text(spec.key)}" data-tuning-number="${text(spec.key)}" aria-label="${text(spec.label)} 数值"${state.busy ? " disabled" : ""}>
           ${spec.unit ? `<span class="tuning-unit">${text(spec.unit)}</span>` : ""}
         </label>
         <span class="tuning-field-baseline">档位默认 ${text(baseline[spec.key])}${spec.unit ? ` ${text(spec.unit)}` : ""}</span>
@@ -402,7 +402,7 @@ window.CompanionTuningPage = (() => {
 
       <section class="tuning-advanced-panel${state.advancedOpen ? " is-open" : ""}" data-tuning-advanced>
         <div class="tuning-advanced-header">
-          <button type="button" class="tuning-advanced-toggle" aria-expanded="${state.advancedOpen}" data-tuning-advanced-toggle>
+          <button type="button" class="tuning-advanced-toggle" aria-expanded="${state.advancedOpen}" data-search-key="performance.overrides" data-tuning-advanced-toggle>
             <span class="tuning-chevron" aria-hidden="true">▸</span>
             <span data-tuning-advanced-label>${state.advancedOpen ? "收起高级性能微调" : "展开高级性能微调"}</span>
           </button>

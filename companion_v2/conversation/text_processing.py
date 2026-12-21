@@ -37,6 +37,34 @@ def strip_legacy_room_label(text: str) -> str:
     return _LEGACY_ROOM_LABEL.sub("", text, count=1)
 
 
+def room_history_text(message, role: str, text: str) -> str:
+    """Decode old visual wrappers only with explicit evidence of a room event."""
+    if role not in ("user", "assistant") or not text.startswith("【"):
+        return text
+    body = strip_legacy_room_label(text) if role == "assistant" else text
+    if not isinstance(message, dict):
+        return body
+    metadata = message.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    if (message.get("execution_path") != "together_room" and metadata.get("execution_path") != "together_room"
+            and metadata.get("owner") not in ("conversation.together_input", "conversation.together_assistant")):
+        return body
+    if role == "user":
+        # The user can quote a second copy of the label. Remove only the
+        # generated first line rather than matching an arbitrary bracketed prefix.
+        label, separator, speech = text.partition("\n")
+        if separator and not strip_legacy_room_label(label + separator):
+            body = speech
+        if body.startswith(("【画面简述】", "【共同观影画面上下文】", "【屏幕协作画面上下文】", "【视频通话视觉上下文】")):
+            _, separator, speech = body.partition("\n")
+            if separator and speech.startswith("用户："):
+                return speech.removeprefix("用户：")
+    elif body == text and body.startswith("【画面简述】") and "\n" in body:
+        return body.partition("\n")[2]
+    return body
+
+
 MAX_TEXT = 65536
 MAX_STYLE_PROMPT = 4000
 REGEX_SECONDS = 0.5

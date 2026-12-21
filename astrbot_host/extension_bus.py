@@ -1043,25 +1043,27 @@ class ContextProviderRegistry:
         scope_str = "group" if is_group else "private"
         call_ctx = _enrich_provider_request_ctx(request_ctx, scope_str)
 
-        async def _poll_one(entry: ContextProviderEntry) -> dict[str, Any] | None:
+        from .extension_signals import polled_signals
+
+        async def _poll_one(entry: ContextProviderEntry) -> list[dict[str, Any]]:
             cb = entry.poll_proactive
             if cb is None:
-                return None
+                return []
             try:
                 kwargs = _provider_scope_kwargs(cb, scope_str)
                 args = (call_ctx,) if _positional_arity(cb) >= 1 else ()
                 raw = await _invoke_with_timeout(cb, *args, timeout_seconds=entry.timeout_seconds, **kwargs)
             except Exception:
-                return None
+                return []
             if raw in (None, "", [], {}):
-                return None
+                return []
             clean = desensitize_for_group(raw) if is_group else raw
             if clean in (None, "", [], {}):
-                return None
-            return {"provider_id": entry.provider_id, "signal": clean}
+                return []
+            return polled_signals(entry.provider_id, clean, call_ctx)
 
         results = await asyncio.gather(*(_poll_one(entry) for entry in active), return_exceptions=False)
-        return [item for item in results if item is not None]
+        return [item for events in results for item in events]
 
     def close(self) -> None:
         with self._lock:
@@ -1401,8 +1403,8 @@ class ExtensionEventBus:
         timeout = _validate_timeout(timeout_seconds)
 
         async def _deliver(entry: EventSubscription) -> dict[str, Any] | None:
-            event_payload = deepcopy(payload) if isinstance(payload, (dict, list)) else payload
             try:
+                event_payload = deepcopy(payload) if isinstance(payload, (dict, list)) else payload
                 arity = _event_callback_arity(entry.callback)
                 if arity >= 2:
                     returned = await _invoke_with_timeout(
@@ -1446,6 +1448,7 @@ class ExtensionEventBus:
         payload: Any = None,
         *,
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+        _only_tokens: frozenset[str] | None = None,
     ) -> None:
         """Schedule async emission if a loop is running, or dispatch cross-thread / sync; O(1) if idle."""
         if not self.has_subscribers(topic):
@@ -1455,7 +1458,7 @@ class ExtensionEventBus:
         if loop is not None and not loop.is_closed():
             if self._schedule_coro(
                 loop,
-                self.emit(topic, payload, timeout_seconds=timeout),
+                self.emit(topic, payload, timeout_seconds=timeout, _only_tokens=_only_tokens),
                 same_thread=True,
             ):
                 return
@@ -1464,12 +1467,14 @@ class ExtensionEventBus:
             self._flush_deferred_events(saved_loop, same_thread=False)
             if self._schedule_coro(
                 saved_loop,
-                self.emit(topic, payload, timeout_seconds=timeout),
+                self.emit(topic, payload, timeout_seconds=timeout, _only_tokens=_only_tokens),
                 same_thread=False,
             ):
                 return
         deferred_async_tokens: list[str] = []
         for entry in self._active_subscribers(topic):
+            if _only_tokens is not None and entry.token not in _only_tokens:
+                continue
             if inspect.iscoroutinefunction(entry.callback) or inspect.iscoroutinefunction(
                 getattr(entry.callback, "__call__", None)
             ):
@@ -1539,6 +1544,7 @@ class GatewayExtensionEntry:
     feature_key: str = ""
     is_active: Callable[[], Any] | None = None
     mobile_manifest: dict[str, Any] = field(default_factory=dict)
+    plugin: Any = field(default=None, repr=False, compare=False)
 
 
 class GatewayExtensionRegistry:
@@ -1563,6 +1569,7 @@ class GatewayExtensionRegistry:
         feature_key: str | None = None,
         is_active: Callable[[], Any] | None = None,
         mobile_manifest: Mapping[str, Any] | None = None,
+        plugin: Any = None,
     ) -> str:
         if not isinstance(namespace, str) or not _NAMESPACE_RE.fullmatch(namespace):
             raise ValueError("namespace must match ^[A-Za-z][A-Za-z0-9_-]{0,63}$")
@@ -1594,6 +1601,7 @@ class GatewayExtensionRegistry:
                 feature_key=feat_key,
                 is_active=is_active,
                 mobile_manifest=_normalize_mobile_manifest(mobile_manifest),
+                plugin=plugin,
             )
             return token
 
@@ -2632,6 +2640,7 @@ class TogetherTool:
     description: str
     parameters_json: str
     handler: Callable[..., Any] = field(repr=False)
+    read_only: bool = False
 
     @classmethod
     def from_spec(cls, spec):
@@ -2653,7 +2662,8 @@ class TogetherTool:
 
         validator_for(parameters).check_schema(parameters)
         schema = json.dumps(parameters, ensure_ascii=False, allow_nan=False)
-        return cls("room_tool_" + name, description.strip(), schema, handler)
+        return cls("room_tool_" + name, description.strip(), schema, handler,
+                   read_only=spec.get("read_only") is True)
 
 
 @dataclass(frozen=True)
@@ -3032,7 +3042,11 @@ class ExtensionRegistry:
             return any(entry.enabled and entry.together_tools for entry in self._entries.values())
 
     def together_tools_for(self, *, user_id: str, role_id: str, window_ids: tuple[str, ...]):
-        """Only explicitly scoped grants may offer tools, with ambiguous names omitted."""
+        offers = self.together_tool_offers_for(user_id=user_id, role_id=role_id, window_ids=window_ids)
+        return {name: offer[0] for name, offer in offers.items()}
+
+    def together_tool_offers_for(self, *, user_id: str, role_id: str, window_ids: tuple[str, ...]):
+        """Bind an unambiguous, read-only tool to its exact registration and grant."""
         with self._lock:
             offers = [entry for entry in self._entries.values() if entry.together_tools]
         tools = {}
@@ -3054,10 +3068,12 @@ class ExtensionRegistry:
             if not allowed or self.get_grant(entry.extension_id) is not grant:
                 continue
             for tool in entry.together_tools:
+                if not tool.read_only:
+                    continue
                 if tool.name in tools:
                     duplicates.add(tool.name)
-                tools[tool.name] = tool
-        return {name: tool for name, tool in tools.items() if name not in duplicates}
+                tools[tool.name] = (tool, entry, grant)
+        return {name: offer for name, offer in tools.items() if name not in duplicates}
 
     def get_grant(self, extension_id: str) -> ExtensionAccountGrant | None:
         if not isinstance(extension_id, str) or not extension_id.strip():
@@ -3432,6 +3448,7 @@ class ExternalStateEntry:
     expires_at: float
     owner_extension_id: str = ""
     window_id: str = ""
+    owner_active: Callable[[], bool] | None = None
 
 
 class ExternalStateRegistry:
@@ -3481,6 +3498,7 @@ class ExternalStateRegistry:
         priority: int = 50,
         token: str | None = None,
         owner_extension_id: str = "",
+        owner_active: Callable[[], bool] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         if not isinstance(namespace, str) or not _STATE_NS_RE.fullmatch(namespace.strip()):
@@ -3546,6 +3564,8 @@ class ExternalStateRegistry:
                 raise PermissionError("account_not_authorized")
             if previous is not None and clean_token and previous.token != clean_token:
                 raise PermissionError("external_state_token_owner_mismatch")
+            if window_id and previous and explicit_rev is not None and explicit_rev < previous.revision:
+                raise PermissionError("revision_conflict")
             resolved_token = clean_token or (previous.token if previous is not None else f"extstate:{clean_ns}:{uuid4().hex}")
             revision = (
                 int(explicit_rev)
@@ -3554,6 +3574,7 @@ class ExternalStateRegistry:
             )
             entry = ExternalStateEntry(
                 token=resolved_token,
+                owner_active=owner_active,
                 namespace=clean_ns,
                 slot=clean_slot,
                 scope=clean_scope,
@@ -3641,6 +3662,8 @@ class ExternalStateRegistry:
         with self._lock:
             self._prune_locked(now_ts)
             for key, entry in tuple(self._entries.items()):
+                if entry.window_id != window_id:
+                    continue
                 if clean_token:
                     if entry.token != clean_token:
                         continue
@@ -3725,6 +3748,8 @@ class ExternalStateRegistry:
 
         out: list[dict[str, Any]] = []
         for entry in snapshot:
+            if entry.window_id and (entry.window_id != window_id or not _check_is_active(entry.owner_active)):
+                continue
             if clean_ns and entry.namespace != clean_ns:
                 continue
             if clean_role and entry.role_id and entry.role_id != clean_role:
@@ -3785,6 +3810,8 @@ class ExternalStateRegistry:
                 return False
             self._prune_locked(now_ts)
             for entry in self._entries.values():
+                if entry.window_id and (entry.window_id != window_id or not _check_is_active(entry.owner_active)):
+                    continue
                 if entry.busy_hint != "hard":
                     continue
                 if clean_role and entry.role_id and entry.role_id != clean_role:
@@ -4812,12 +4839,13 @@ class ProactiveSignalLedger:
         user_id: str,
         source_plugin: str,
         idempotency_key: str,
+        origin_key: str = "",
         now: float | None = None,
     ) -> str | None:
         now_ts = float(now if now is not None else time.time())
         with self._lock:
             self._prune_locked(now_ts)
-            existing = self._idem.get((user_id, source_plugin, idempotency_key))
+            existing = self._idem.get((origin_key or user_id, source_plugin, idempotency_key))
             if existing is not None and existing[1] > now_ts:
                 return existing[0]
         return None
@@ -4839,7 +4867,7 @@ class ProactiveSignalLedger:
         expires_at = now_ts + float(ttl_seconds)
         with self._lock:
             self._prune_locked(now_ts)
-            self._idem[(user_id, source_plugin, idempotency_key)] = (contact_id, expires_at)
+            self._idem[(origin_key or user_id, source_plugin, idempotency_key)] = (contact_id, expires_at)
             self._by_contact[contact_id] = {
                 "contact_id": contact_id,
                 "origin_key": origin_key,
@@ -5084,6 +5112,7 @@ class CompanionExtensionBus:
         feature_key: str | None = None,
         is_active: Callable[[], Any] | None = None,
         mobile_manifest: Mapping[str, Any] | None = None,
+        plugin: Any = None,
     ) -> str:
         return self.gateway_extensions.register(
             namespace,
@@ -5096,6 +5125,7 @@ class CompanionExtensionBus:
             feature_key=feature_key,
             is_active=is_active,
             mobile_manifest=mobile_manifest,
+            plugin=plugin,
         )
 
     def unregister_gateway_extension(self, token_or_namespace: str) -> bool:
@@ -5432,6 +5462,7 @@ class CompanionExtensionBus:
         priority: int = 50,
         token: str | None = None,
         owner_extension_id: str = "",
+        owner_active: Callable[[], bool] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         return self.external_states.put(
@@ -5446,6 +5477,7 @@ class CompanionExtensionBus:
             priority=priority,
             token=token,
             owner_extension_id=owner_extension_id,
+            owner_active=owner_active,
             now=now,
         )
 
@@ -5698,6 +5730,7 @@ class CompanionExtensionBus:
         *,
         user_id: str = "",
         role_id: str = "",
+        window_id: str = "",
         scope: str = "private",
         action: str | list[str] | tuple[str, ...] | None = None,
         now: float | None = None,
@@ -5708,6 +5741,7 @@ class CompanionExtensionBus:
         states = self.list_external_states(
             user_id=user_id,
             role_id=role_id,
+            window_id=window_id,
             scope=scope,
             action=action,
             now=now,
@@ -5780,8 +5814,10 @@ class CompanionExtensionBus:
         chunks: list[str] = []
 
         if has_states:
+            context = request_ctx.get("context") if isinstance(request_ctx, Mapping) else None
             states = self.list_external_states(
                 user_id=user_id,
+                window_id=getattr(context, "key", ""),
                 role_id=role_id,
                 scope=scope,
                 action=list(action_tags) if action_tags else None,

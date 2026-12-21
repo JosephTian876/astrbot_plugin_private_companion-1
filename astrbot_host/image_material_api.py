@@ -173,7 +173,7 @@ class ImageMaterialsWebAPI:
                 if action in {"preview_album_purge", "purge_album", "album_storage_audit",
                               "preview_album_orphans", "cleanup_album_orphans"}:
                     from companion_v2.storage.album_gc import discover_native_image_dir
-                    from .native_extensions.image_album_maintenance import NativeAlbumMaintenance
+                    from .native_extensions.image_native.album_maintenance import NativeAlbumMaintenance
 
                     directory = discover_native_image_dir(runtime.data_root)
                     native = NativeAlbumMaintenance(directory) if directory else None

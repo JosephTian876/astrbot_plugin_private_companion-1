@@ -235,6 +235,7 @@ class TuningWebAPI:
         return next_profile, next_overrides
 
     async def status(self):
+        from .http_etag import conditional_response
         from .web_api import outcome_response
         controller = self.controller
         try:
@@ -247,7 +248,10 @@ class TuningWebAPI:
                         raise TaskError("staging_host_terminated", "plugin is stopped")
                     config_copy = deepcopy(dict(controller.config)) if isinstance(controller.config, dict) else {}
                 plan = await asyncio.to_thread(resolve_performance_plan, config_copy)
-                return {"status": "ok", "data": self._payload(plan)}
+                async with controller._control_lock:
+                    self._operator()
+                    data = self._payload(plan)
+                return conditional_response({"status": "ok", "data": data}, req=request)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except ValueError:

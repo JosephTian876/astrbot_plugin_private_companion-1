@@ -14,33 +14,10 @@ from .types import BackendResult, NativeImageError, inspect_image, normalize_cha
 
 logger = logging.getLogger(__name__)
 PLUGIN_NAME = "astrbot_plugin_nai_image"
-_NAI_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b|\bhttp_(\d{3})\b", re.IGNORECASE)
-_NAI_SECRET_RE = re.compile(
-    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{6,}|(?:sk|pk|pst|key|token)[_-][A-Za-z0-9._-]{8,}|https?://\S+)",
-    re.IGNORECASE,
-)
-_NAI_NOTE_PREFIXES = ("🚫", "❌", "⏱", "📭", "🖼", "💥", "🔥", "⚠️", "❓", "NAI ", "提示词为空", "图片已生成但保存失败")
-_MAYBE_BILLED_MARKERS = ("可能计费", "可能已计费", "可能已扣费")
+_FAILURE_STAGES = frozenset(("prepare", "connect", "submit", "response", "decode", "persist"))
 _UPSTREAM_POLICY_REASONS = frozenset({
-    "http_402",
-    "policy_blocked",
-    "quota_exceeded",
-    "insufficient_balance",
-    "anlas_disabled",
-    "billing_restricted",
+    "http_402", "policy_blocked", "quota_exceeded", "insufficient_balance", "anlas_disabled", "billing_restricted",
 })
-_UPSTREAM_POLICY_MARKERS = (
-    "anlas",
-    "禁止消耗",
-    "收费参考图",
-    "余额不足",
-    "点数不足",
-    "额度不足",
-    "insufficient balance",
-    "payment required",
-    "quota exceeded",
-    "insufficient credit",
-)
 _SUBJECT_MODES = frozenset(("character", "scene_only", "edit_preserve"))
 
 
@@ -240,29 +217,44 @@ class NAIImageBackend:
                 result = await api.generate_for_companion(self, request)
             except asyncio.CancelledError:
                 raise
-            except TimeoutError:
-                raise NativeImageError("nai_generation_timed_out", diagnostics=self._diagnostic(
-                    "nai_generation_timed_out")) from None
-            except Exception:
-                raise NativeImageError("nai_generation_failed", diagnostics=self._diagnostic(
-                    "nai_generation_failed")) from None
+            except Exception as error:
+                timed_out = isinstance(error, TimeoutError)
+                connecting = isinstance(error, ConnectionError) or type(error).__name__ == "ClientConnectorError"
+                code = ("nai_generation_timed_out" if timed_out else
+                        "nai_connect_failed" if connecting else "nai_generation_failed")
+                raise NativeImageError(code, diagnostics=self._diagnostic(
+                    code, stage="connect" if connecting else "submit", error_type=type(error).__name__,
+                    retryable=False)) from None
         if isinstance(result, dict) and result.get("handled") is False and result.get("reason") == "disabled":
-            raise NativeImageError("nai_plugin_unavailable", unconfirmed=False,
-                                   diagnostics=self._diagnostic("nai_plugin_unavailable", confirmed=True))
+            # This legacy capability refusal never enters generation. A newer
+            # port can explicitly contradict that guarantee.
+            unknown = None if invocation.envelope.get("extension_request") else False
+            safe = result.get("submitted", unknown) is False and result.get("may_be_billed", unknown) is False
+            raise NativeImageError("nai_plugin_unavailable", unconfirmed=not safe,
+                                   diagnostics=self._diagnostic("nai_plugin_unavailable", confirmed=safe,
+                                                                stage="prepare", retryable=False))
         if not isinstance(result, dict) or result.get("handled") is not True or not result.get("image_path"):
             code, status, detail, confirmed, retryable = self._classify_failure(result)
-            raise NativeImageError(
-                code,
-                unconfirmed=not confirmed,
-                diagnostics=self._diagnostic(
-                    code, confirmed=confirmed, status=status, detail=detail, retryable=retryable,
-                ),
-            )
-        path = Path(result["image_path"])
-        if not path.is_file() or not 0 < path.stat().st_size <= 50 * 1024 * 1024:
-            raise NativeImageError("nai_output_unavailable", diagnostics=self._diagnostic("nai_output_unavailable"))
-        image = await asyncio.to_thread(path.read_bytes)
-        await asyncio.to_thread(inspect_image, image)
+            fields = result if isinstance(result, dict) else {}
+            raise NativeImageError(code, unconfirmed=not confirmed, diagnostics=self._diagnostic(
+                code, confirmed=confirmed, status=status, detail=detail, retryable=retryable,
+                stage=fields.get("failure_stage"), submitted=fields.get("submitted"),
+                may_be_billed=fields.get("may_be_billed"), error_type=fields.get("error_type")))
+        try:
+            path = Path(result["image_path"])
+            if not path.is_file() or not 0 < path.stat().st_size <= 50 * 1024 * 1024:
+                raise ValueError("invalid image path")
+            image = await asyncio.to_thread(path.read_bytes)
+        except (TypeError, ValueError, OSError) as error:
+            raise NativeImageError("nai_output_unavailable", diagnostics=self._diagnostic(
+                "nai_output_unavailable", stage="persist", submitted=True, may_be_billed=True,
+                retryable=False, error_type=type(error).__name__)) from None
+        try:
+            await asyncio.to_thread(inspect_image, image)
+        except (ValueError, OSError) as error:
+            raise NativeImageError("nai_output_invalid", diagnostics=self._diagnostic(
+                "nai_output_invalid", stage="decode", submitted=True, may_be_billed=True,
+                retryable=False, error_type=type(error).__name__)) from None
         result_meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
         effective_negative = result_meta.get("effective_negative")
         receipt_negative = effective_negative if isinstance(effective_negative, str) else negative
@@ -303,109 +295,62 @@ class NAIImageBackend:
         return prompt
 
     @staticmethod
-    def _sanitize_note(note):
-        if not isinstance(note, str):
-            return ""
-        cleaned = _NAI_SECRET_RE.sub("[redacted]", note)
-        cleaned = " ".join(cleaned.split()).strip()
-        return cleaned[:200]
-
-    @classmethod
-    def _classify_failure(cls, result):
-        """Map structured NAI failure fields and recognized notes while keeping opaque text sealed."""
+    def _classify_failure(result):
+        """Keep failure cause separate from proof that a paid job was never submitted."""
         if not isinstance(result, dict):
-            return "nai_generation_unconfirmed", 0, "", False, None
-        raw_reason = str(result.get("reason") or "").strip()
-        raw_note = str(result.get("note") or "").strip()
-        raw_status = result.get("http_status")
-        explicit_status = raw_status if type(raw_status) is int and 100 <= raw_status <= 599 else 0
-        raw_retryable = result.get("retryable")
-        explicit_retryable = raw_retryable if type(raw_retryable) is bool else None
-
-        recognized = (
-            bool(raw_reason)
-            or explicit_status > 0
-            or explicit_retryable is not None
-            or raw_note.startswith(_NAI_NOTE_PREFIXES)
-        )
-        if not recognized:
-            return "nai_generation_unconfirmed", 0, "", False, None
-        detail = cls._sanitize_note(raw_note)
-        status_match = _NAI_HTTP_STATUS_RE.search(f"{raw_reason} {raw_note}")
-        status = explicit_status or (
-            int(status_match.group(1) or status_match.group(2)) if status_match else 0
-        )
-
-        if (
-            raw_reason in {"no_token", "no_session", "openai_not_configured", "openai_key_missing"}
-            or (raw_note.startswith("❌") and any(k in raw_note for k in ("未配置", "未初始化")))
-            or explicit_status in (401, 403)
-            or raw_reason.startswith(("http_401", "http_403"))
-        ):
-            return "nai_plugin_unavailable", status, detail, True, False
-
-        if raw_reason == "timeout" or raw_note.startswith("⏱"):
-            return "nai_generation_timed_out", status, detail, False, explicit_retryable
-
-        # Partial-billing guard (e.g., multi-reference Vibe encoding that may
-        # already have billed earlier steps before a 429/503 failure): never
-        # classify as confirmed-unbilled or retryable.
-        if any(marker in raw_note for marker in _MAYBE_BILLED_MARKERS):
-            return "nai_generation_unconfirmed", status, detail, False, False
-
-        if explicit_retryable is not False and (
-            status == 429 or raw_reason in {"rate_limited", "http_429"} or raw_reason.startswith("http_429")
-        ):
-            return "backend_rate_limited", 429, detail, True, True
-
-        # Definitive pre-billing rejections: empty prompt, missing reference,
-        # unsupported reference/director mode, upstream billing/policy blocks,
-        # or confirmed HTTP 400/402/422 refusal.
-        is_policy_reason = (
-            status == 402
-            or raw_reason in _UPSTREAM_POLICY_REASONS
-            or raw_reason.startswith("http_402")
-        )
-        is_confirmed_rejection = (
-            is_policy_reason
-            or raw_reason == "no_reference_image"
-            or raw_reason.startswith(("reference_model_unsupported", "director_ref_rejected", "http_400", "http_422"))
-            or "提示词为空，未发起生图" in raw_note
-            or "需要输入一张源图片" in raw_note
-            or "精准参考（director）被上游拒绝" in raw_note
-            or ("参考" in raw_note and "不支持" in raw_note and raw_note.startswith("🚫"))
-            or (status in (400, 422) and (raw_note.startswith("🚫") or explicit_status in (400, 422)))
-        )
-        if is_confirmed_rejection:
-            folded = f"{raw_reason} {raw_note}".casefold()
-            if is_policy_reason or any(marker in folded for marker in _UPSTREAM_POLICY_MARKERS):
-                return "nai_upstream_policy_blocked", status or 400, detail, True, False
-            return "nai_request_rejected", status or 400, detail, True, False
-
-        # Confirmed transient upstream errors (HTTP 502/503/504, gateway/network
-        # failures, or explicit retryable=True non-timeout errors): NAI finished
-        # a synchronous exchange with a definite failure rather than timing out,
-        # so nothing was committed and the turn can end cleanly instead of
-        # locking in an unconfirmed wait state.  Respect explicit retryable=False
-        # (for example partially-billed failures) by leaving them unconfirmed.
-        if explicit_retryable is not False and (
-            status in (502, 503, 504)
-            or raw_reason in {
-                "upstream_unavailable", "bad_gateway", "service_unavailable",
-                "gateway_timeout", "network_error", "connection_error",
-                "http_502", "http_503", "http_504",
-            }
-            or raw_reason.startswith(("http_502", "http_503", "http_504"))
-            or explicit_retryable is True
-        ):
-            return "nai_upstream_unavailable", status, detail, True, True
-
-        return "nai_generation_unconfirmed", status, detail, False, explicit_retryable
+            return "nai_generation_unconfirmed", 0, "", False, False
+        reason = str(result.get("reason") or "").strip()
+        stage = result.get("failure_stage")
+        status = result.get("http_status")
+        if type(status) is not int or not 100 <= status <= 599:
+            status = int(reason[5:]) if re.fullmatch(r"http_[1-5][0-9]{2}", reason) else 0
+        # A response status or retry hint says nothing about a preceding
+        # reference-encoding charge. Older ports without both flags stay pending.
+        safe = result.get("submitted") is False and result.get("may_be_billed") is False
+        if stage in ("decode", "persist"):
+            code = "nai_output_invalid" if stage == "decode" else "nai_output_unavailable"
+            return code, status, "未取得可用的图片。", False, False
+        if stage == "connect" or reason == "connection_error":
+            code, detail = "nai_connect_failed", "生图服务连接失败。"
+        elif reason == "timeout":
+            code, detail = "nai_generation_timed_out", "生图请求超时。"
+        elif reason in {"no_token", "no_session", "openai_not_configured", "openai_key_missing"} or status in (401, 403):
+            code, detail = "nai_plugin_unavailable", "生图服务未配置或授权不可用。"
+        elif status == 429 or reason == "rate_limited":
+            code, detail = "backend_rate_limited", "上游限流。"
+        elif status == 402 or reason in _UPSTREAM_POLICY_REASONS:
+            code = "nai_upstream_policy_blocked"
+            detail = "暂时禁止消耗 Anlas。" if reason == "anlas_disabled" else "上游额度或策略限制。"
+        elif status in (400, 422) or reason in {"no_reference_image", "empty_prompt",
+                                                "reference_model_unsupported", "director_ref_rejected"}:
+            code, detail = "nai_request_rejected", "上游请求失败，参数不被接受。"
+        elif status >= 500 or reason in {"upstream_unavailable", "bad_gateway", "service_unavailable",
+                                         "gateway_timeout", "network_error"}:
+            code, detail = "nai_upstream_unavailable", "上游生图服务暂不可用。"
+        else:
+            code, detail = "nai_generation_unconfirmed", ""
+        retryable = safe and result.get("retryable") is True and code in {
+            "nai_connect_failed", "nai_upstream_unavailable", "backend_rate_limited",
+        }
+        return code, status, detail, safe, retryable
 
     @staticmethod
-    def _diagnostic(code, *, confirmed=False, status=0, detail="", retryable=None):
+    def _diagnostic(code, *, confirmed=False, status=0, detail="", retryable=False,
+                    stage=None, submitted=None, may_be_billed=None, error_type=None):
         entry = {"endpoint_id": "nai", "status": status, "reason": code, "detail": detail,
-                 "scope": "endpoint" if confirmed else "unconfirmed", "retry_after": ""}
-        if type(retryable) is bool:
-            entry["retryable"] = retryable
+                 "scope": "endpoint" if confirmed else "unconfirmed", "retry_after": "",
+                 "retryable": confirmed and retryable is True}
+        if isinstance(stage, str) and stage in _FAILURE_STAGES:
+            entry["failure_stage"] = stage
+        elif status:
+            entry["failure_stage"] = "response"
+        if confirmed:
+            entry.update(submitted=False, may_be_billed=False)
+        else:
+            if type(submitted) is bool:
+                entry["submitted"] = submitted
+            if type(may_be_billed) is bool:
+                entry["may_be_billed"] = may_be_billed
+        if isinstance(error_type, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", error_type):
+            entry["error_type"] = error_type
         return (entry,)

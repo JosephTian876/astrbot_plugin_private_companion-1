@@ -138,9 +138,27 @@ def _transport(controller, route):
     return api
 
 
-async def _dispatch_guard(controller, event, captured):
-    route, happened_at = captured
-    await _authorize(controller, route, datetime.fromtimestamp(happened_at, timezone.utc))
+async def _verify_target(controller, application, context, instruction):
+    """Recheck the original binding without creating a new actor or reselecting a role."""
+    session = controller.session
+    if (controller._terminated or session is None or session.application is not application
+            or not controller.poke_policy.enabled):
+        raise TaskError("host_poke_route_changed", "the original session is no longer active")
+    await session.bridge.verify_role(context.scope, context.role_binding, instruction)
+    if controller.session is not session or controller._terminated:
+        raise TaskError("host_poke_route_changed", "the original session was replaced")
+    if hasattr(controller.settings, "targets"):
+        session.authorize(context)
+    else:
+        session.require_delivery_authorization()
+        if not context.same_window(session.profile.target):
+            raise TaskError("host_poke_route_changed", "the original role binding changed")
+        require(application.tasks.check_context_access(context, action="conversation.reply", observed_at=controller.now()))
+
+
+async def _dispatch_guard(controller, event, captured, target):
+    route, _ = captured
+    await _verify_target(controller, *target)
     if capture_poke(controller, event) != captured:
         raise TaskError("host_poke_route_changed", "poke native route changed before dispatch")
     return _transport(controller, route)
@@ -211,7 +229,7 @@ def _record_poke_reply(runtime, context, *, text: str, sent_at: datetime, source
     try:
         with runtime.transaction() as connection:
             items = _read_poke_replies(runtime, context)
-            items.append({"sent_at": stamp(sent_at), "text": clean, "source": source})
+            items.append({"sent_at": stamp(sent_at), "text": clean, "source": source, "target": context.key})
             connection.execute(
                 """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
@@ -368,10 +386,10 @@ def _spawn_context_stream(controller, route, context, instruction, event_key, ha
         previous = pending.get(group_key)
         if previous is not None and not previous.done():
             previous.cancel()
-            logger.info("[CompanionV2][poke-context] 合并同群连续戳一戳，取消较早等待中的流B group=%s", route.peer)
+            logger.info("[CompanionV2][poke-context] 合并同群连续戳一戳，取消较早等待中的流B")
     logger.info("[CompanionV2][poke-context] 流B 已启动，延迟 %d 秒", policy.context_delay_seconds)
     task = asyncio.create_task(_poke_context_stream(controller, route, context, instruction,
-        event_key + ":context", happened_at, policy.context_delay_seconds, poker_label, group_key, pending))
+        event_key + ":context", happened_at, policy.context_delay_seconds, poker_label, application, group_key, pending))
     if pending is not None:
         pending[group_key] = task
 
@@ -397,7 +415,7 @@ def _group_poke_sleep_mute(runtime, context, now):
 
 
 async def _poke_context_stream(controller, route, context, instruction, event_key, happened_at,
-                               delay, poker_label, group_key=None, pending=None):
+                               delay, poker_label, application, group_key=None, pending=None):
     try:
         await asyncio.sleep(delay)
         # Detach from the debounce map as soon as the delay finishes so later
@@ -406,7 +424,7 @@ async def _poke_context_stream(controller, route, context, instruction, event_ke
             current_task = asyncio.current_task()
             if pending.get(group_key) is current_task:
                 pending.pop(group_key, None)
-        application = controller.session.application
+        await _verify_target(controller, application, context, instruction)
         key = group_key or (route.platform_id, route.login, route.peer)
         async with _group_context_lock(application, key):
             if (controller._terminated or application.state != "running"
@@ -418,12 +436,12 @@ async def _poke_context_stream(controller, route, context, instruction, event_ke
                 sleep_mute = await asyncio.to_thread(_group_poke_sleep_mute, controller.session.runtime, context, now)
                 if sleep_mute["muted"]:
                     logger.info(
-                        "[CompanionV2][poke-context] 角色睡眠中，群戳一戳流B静默跳过 group=%s source=%s",
-                        route.peer, sleep_mute.get("sleep_source") or "sleep",
+                        "[CompanionV2][poke-context] 角色睡眠中，群戳一戳流B静默跳过 source=%s",
+                        sleep_mute.get("sleep_source") or "sleep",
                     )
                     return
             if _has_conflicting_core_reply(controller, context, instruction, observed_at, now):
-                logger.info("[CompanionV2][poke-context] 检测到主群聊回复正在处理或刚完成，跳过流B group=%s", route.peer)
+                logger.info("[CompanionV2][poke-context] 检测到主群聊回复正在处理或刚完成，跳过流B")
                 return
             # Reuse the poke-time context verbatim: the task ledger rejects a
             # re-authorized context whose authority inputs changed during the
@@ -433,53 +451,67 @@ async def _poke_context_stream(controller, route, context, instruction, event_ke
                 observed_at=observed_at, poker_id=route.sender, poker_label=poker_label,
             )
             if not recent_lines:
-                logger.info("[CompanionV2][poke-context] 近期窗口内无未回复新消息，跳过流B模型调用 group=%s", route.peer)
+                logger.info("[CompanionV2][poke-context] 近期窗口内无未回复新消息，跳过流B模型调用")
                 return
             gate_join, gate_source = await _gate_context_stream(
                 controller, context, route=route, recent_lines=recent_lines,
                 poker_label=poker_label, at=now,
             )
+            if controller.session is None or controller.session.application is not application:
+                return
             if not gate_join:
-                _write_context_watermark(controller.session.runtime, context, **watermark_meta)
-                logger.info("[CompanionV2][poke-context] 前置门控判断无需接话，跳过流B生成模型 source=%s group=%s",
-                            gate_source, route.peer)
+                _write_context_watermark(application.runtime, context, **watermark_meta)
+                logger.info("[CompanionV2][poke-context] 前置门控判断无需接话，跳过流B生成模型 source=%s",
+                            gate_source)
                 return
             generated = await application.poke_reply_model.reply(
                 context, instruction, event_key, mode="context",
-                recent_context=recent_lines, poker_label=poker_label)
+                recent_context=recent_lines, poker_label=poker_label,
+                recent_count=_track_recent_poke_count(application, context, now, record=False))
+            await _verify_target(controller, application, context, instruction)
+            if not controller.poke_policy.context_reply_enabled:
+                return
             if not generated or not generated.strip():
-                _write_context_watermark(controller.session.runtime, context, **watermark_meta)
+                _write_context_watermark(application.runtime, context, **watermark_meta)
                 logger.info("[CompanionV2][poke-context] 模型判断无需接话（[SKIP]），保持安静")
                 return
             if _has_conflicting_core_reply(controller, context, instruction, observed_at, controller.now()):
-                _write_context_watermark(controller.session.runtime, context, **watermark_meta)
-                logger.info("[CompanionV2][poke-context] 模型生成期间主群聊已接管回复，放弃发送流B group=%s", route.peer)
+                _write_context_watermark(application.runtime, context, **watermark_meta)
+                logger.info("[CompanionV2][poke-context] 模型生成期间主群聊已接管回复，放弃发送流B")
+                return
+            current, latest = _bounded_recent_lines(
+                controller, context, instruction, controller.now(), observed_at=observed_at,
+                poker_id=route.sender, poker_label=poker_label)
+            if not current or not set(watermark_meta["event_ids"]).issubset(latest["event_ids"]):
                 return
             api = _transport(controller, route)
             clean_reply = generated.strip()
             try:
-                await asyncio.wait_for(
+                ack = await asyncio.wait_for(
                     api.call_action("send_group_msg", self_id=route.login,
                         **{"group_id": int(route.peer)},
                         message=[{"type": "text", "data": {"text": clean_reply}}]),
                     timeout=ONEBOT_ACTION_TIMEOUT_SECONDS,
                 )
-                _record_poke_reply(controller.session.runtime, context,
-                                   text=clean_reply, sent_at=controller.now(), source="poke_b")
-                _write_context_watermark(controller.session.runtime, context, **watermark_meta)
-                logger.info("[CompanionV2][poke-context] 已发送接话回复: %s", clean_reply[:60])
-            except Exception as send_error:
-                logger.warning("[CompanionV2][poke-context] 发送失败: %s", send_error)
+                message_number(ack.get("message_id") if isinstance(ack, Mapping) else None,
+                               error_code="host_poke_ack_invalid")
+            except Exception as error:
+                # Keep the consumed input separate from confirmed delivery. Do
+                # not replay an uncertain send when another poke arrives.
+                _write_context_watermark(application.runtime, context, **watermark_meta)
+                logger.warning("[CompanionV2][poke-context] 发送结果待核对 error_type=%s", type(error).__name__)
                 return
+            sent_at = controller.now()
+            application.poke_reply_model.confirm_delivery(context, clean_reply, at=sent_at)
+            _record_poke_reply(application.runtime, context, text=clean_reply, sent_at=sent_at, source="poke_b")
+            _write_context_watermark(application.runtime, context, **watermark_meta)
+            logger.info("[CompanionV2][poke-context] 已发送接话回复")
     except asyncio.CancelledError:
-        return
-    except TaskError as stream_error:
-        logger.warning("[CompanionV2][poke-context] 流B 未完成 code=%s reason=%s",
-                       stream_error.code, stream_error)
-        return
-    except Exception:
-        logger.warning("[CompanionV2][poke-context] 流B 异常退出", exc_info=True)
-        return
+        raise
+    except TaskError as error:
+        logger.warning("[CompanionV2][poke-context] 流B 未完成 code=%s", error.code)
+    except Exception as error:
+        logger.warning("[CompanionV2][poke-context] 流B 异常退出 error_type=%s", type(error).__name__)
 
 
 def _format_clock(moment: datetime) -> str:
@@ -560,7 +592,7 @@ def _bounded_recent_lines(controller, context, instruction, at, *,
     for entry in poke_replies[-4:]:
         sent = parse_moment(entry.get("sent_at"))
         body = str(entry.get("text", "")).strip()[:160]
-        if sent is not None and body and window_start <= sent <= window_end:
+        if entry.get("target") == context.key and sent is not None and body and window_start <= sent <= window_end:
             tag = "我(刚回应了戳一戳)" if entry.get("source") == "poke_a" else "我"
             timeline.append((sent, 1, f"[{_format_clock(sent)}] {tag}: {body}"))
 
@@ -642,8 +674,8 @@ def _resolve_relationship_tier(application, context, route, *, at: datetime, pok
     return "acquaintance" if route.kind is ScopeKind.PRIVATE else "stranger"
 
 
-def _track_recent_poke_count(application, route, at: datetime, *, record: bool = True) -> int:
-    """Count (and optionally record) recent pokes from this sender in this scope."""
+def _track_recent_poke_count(application, context, at: datetime, *, record: bool = True) -> int:
+    """Count (and optionally record) recent pokes from this context within the 10-minute window."""
     bucket = getattr(application, "_poke_recent_timestamps", None)
     if not isinstance(bucket, dict):
         bucket = {}
@@ -651,7 +683,7 @@ def _track_recent_poke_count(application, route, at: datetime, *, record: bool =
             setattr(application, "_poke_recent_timestamps", bucket)
         except Exception:
             return 1 if record else 0
-    scope_key = (route.platform_id, route.login, route.kind.value, route.peer, route.sender)
+    scope_key = context.key
     now_ts = at.timestamp() if isinstance(at, datetime) else datetime.now(timezone.utc).timestamp()
     cutoff = now_ts - RECENT_POKE_WINDOW_SECONDS
     history = [ts for ts in bucket.get(scope_key, ()) if ts >= cutoff]
@@ -1033,7 +1065,7 @@ async def _gate_context_stream(controller, context, *, route, recent_lines: str,
     if engine == "rules_only":
         return True, "rules_only"
     application = controller.session.application
-    recent_count = _track_recent_poke_count(application, route, at, record=False)
+    recent_count = _track_recent_poke_count(application, context, at, record=False)
     facts = {
         "scope_kind": "group",
         "poker_is_core": _poker_is_core(application, context),
@@ -1091,7 +1123,7 @@ def _playful_burst_limiter(application) -> SuperPokeRateLimiter:
     return limiter
 
 
-async def _execute_poke_back(controller, event, captured, route, *, times: int,
+async def _execute_poke_back(controller, event, captured, route, *, target, times: int,
                              interval_seconds: float | None = None,
                              pacing_min_ms: int = DEFAULT_POKE_PACING_MIN_MS,
                              pacing_max_ms: int = DEFAULT_POKE_PACING_MAX_MS) -> tuple[bool | str, int]:
@@ -1107,7 +1139,7 @@ async def _execute_poke_back(controller, event, captured, route, *, times: int,
             if delay > 0:
                 await asyncio.sleep(delay)
         try:
-            api = await _dispatch_guard(controller, event, captured)
+            api = await _dispatch_guard(controller, event, captured, target)
         except (TaskError, ValueError, TypeError, AttributeError, KeyError):
             return ("partial" if back_count else False), back_count
         try:
@@ -1177,16 +1209,17 @@ async def receive_poke(controller, event):
                 return Outcome.success({"state": "replayed", "replayed": True})
             observed_at = datetime.fromtimestamp(happened_at, timezone.utc)
             context, instruction = await _authorize(controller, route, observed_at)
+            target = (application, context, instruction)
             poker_label = _poker_identity(route, event)
-            recent_poke_count = _track_recent_poke_count(application, route, now, record=True)
+            recent_poke_count = _track_recent_poke_count(application, context, now, record=True)
             scope_rate_key = f"{route.platform_id}:{route.login}:{route.kind.value}:{route.peer}"
             recent_scope_poke_count = _track_recent_scope_poke_count(application, scope_rate_key, now, record=True)
             if route.kind is ScopeKind.GROUP:
                 sleep_mute = await asyncio.to_thread(_group_poke_sleep_mute, controller.session.runtime, context, now)
                 if sleep_mute["muted"]:
                     logger.info(
-                        "[CompanionV2] 角色睡眠中，群戳一戳静默记录不回应 group=%s sender=%s source=%s",
-                        route.peer, route.sender, sleep_mute.get("sleep_source") or "sleep",
+                        "[CompanionV2] 角色睡眠中，群戳一戳静默记录不回应 source=%s",
+                        sleep_mute.get("sleep_source") or "sleep",
                     )
                     return Outcome.success({
                         "state": "skipped",
@@ -1298,6 +1331,8 @@ async def receive_poke(controller, event):
             pacing_min_ms = getattr(policy, "poke_pacing_min_ms", DEFAULT_POKE_PACING_MIN_MS)
             pacing_max_ms = getattr(policy, "poke_pacing_max_ms", DEFAULT_POKE_PACING_MAX_MS)
             # Only spawn context stream B when not explicitly ignored by Laya/LLM semantic judgment.
+            if controller.session is not session or controller._terminated:
+                raise TaskError("host_poke_route_changed", "the original session was replaced")
             if not (decision.action == "ignore" and decision.source != "rules"):
                 _spawn_context_stream(controller, route, context, instruction, key, happened_at, poker_label)
             if not decision.should_reply and not decision.should_poke_back:
@@ -1311,7 +1346,7 @@ async def receive_poke(controller, event):
                 })
             if not decision.should_reply and decision.should_poke_back:
                 poke_back_status, back_count = await _execute_poke_back(
-                    controller, event, captured, route, times=poke_back_times,
+                    controller, event, captured, route, target=target, times=poke_back_times,
                     pacing_min_ms=pacing_min_ms, pacing_max_ms=pacing_max_ms,
                 )
                 return Outcome.success({
@@ -1321,11 +1356,12 @@ async def receive_poke(controller, event):
                     "poke_back_count": back_count,
                     "poke_back_intensity": effective_intensity,
                     "response_kind": "poke_back_only",
+                    **({"super_poke": True} if super_poke_triggered else {}),
                     "poke_action": decision.action,
                     "decision_source": decision.source,
                 })
 
-            reply = policy.pick_super_poke_reply(key) if super_poke_triggered else policy.pick_reply(key)
+            reply = policy.pick_super_poke_reply(key) if super_poke_triggered and poke_back_times == 5 else policy.pick_reply(key)
             response_kind = "super_poke_preset" if super_poke_triggered else "preset"
             if policy.use_model_reply(key):
                 try:
@@ -1340,12 +1376,12 @@ async def receive_poke(controller, event):
                 except (TaskError, ValueError, TypeError, AttributeError, KeyError) as error:
                     logger.warning("[CompanionV2] 戳一戳模型回复未完成，使用预设短句 error_type=%s code=%s",
                                    type(error).__name__, getattr(error, "code", ""))
-            api = await _dispatch_guard(controller, event, captured)
+            api = await _dispatch_guard(controller, event, captured, target)
             action = "send_group_msg" if route.kind is ScopeKind.GROUP else "send_private_msg"
-            target = {"group_id" if route.kind is ScopeKind.GROUP else "user_id": int(route.peer)}
+            recipient = {"group_id" if route.kind is ScopeKind.GROUP else "user_id": int(route.peer)}
             try:
                 result = await asyncio.wait_for(
-                    api.call_action(action, self_id=route.login, **target,
+                    api.call_action(action, self_id=route.login, **recipient,
                         message=[{"type": "text", "data": {"text": reply}}]),
                     timeout=ONEBOT_ACTION_TIMEOUT_SECONDS,
                 )
@@ -1381,7 +1417,7 @@ async def receive_poke(controller, event):
                                         "poke_back_intensity": effective_intensity,
                                         "decision_source": decision.source})
             poke_back_status, back_count = await _execute_poke_back(
-                controller, event, captured, route, times=poke_back_times,
+                controller, event, captured, route, target=target, times=poke_back_times,
                 pacing_min_ms=pacing_min_ms, pacing_max_ms=pacing_max_ms,
             )
             return Outcome.success({"state": "delivered", "replayed": False,

@@ -45,7 +45,7 @@ from .voice import NativeVoiceReply
 from .weather_settings import configured_weather_ports
 from .files.parsing import parser_availability
 from .service_balance import configured_balance_port
-from .news import configured_news_port, configured_search_port
+from .news import ChatSearchPortFactory, configured_news_port, configured_search_port
 from .solar_terms import configured_solar_term_port
 from .qzone_client import QzoneHttpClient
 from .qzone_transport import build_qzone_transport
@@ -96,7 +96,7 @@ class AstrBotStagingController:
         self.context = context
         self.config = config
         self.data_root = Path(data_root).resolve()
-        self.native_types = native_types or installed_native_types()
+        self.native_types = native_types or installed_native_types(context)
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.runtime: StorageRuntime | None = None
         self.bootstrap: AstrBotStagingBootstrap | None = None
@@ -486,6 +486,13 @@ class AstrBotStagingController:
     async def _load_session(self, *, review_only=False) -> object:
         if self.bootstrap is None:
             raise HostControlError("staging_not_initialized", "initialize the staging profile first")
+        # load_existing can rebuild an initialized but unstarted session.
+        # Its semantic readers and subscriptions belong to that session.
+        if self.session is not None and self.session.application.state == "new":
+            report = await self.session.close()
+            if report.state != "stopped":
+                raise TaskError("host_must_stop", "the previous session is still closing")
+            self.session = None
         if self.native_extensions is not None:
             await self.native_extensions.aclose()
         bundled_extensions, bundled_issues = create_bundled_extensions(self.runtime.data_root, now=self.now, context=self.context, controller=self)
@@ -506,11 +513,7 @@ class AstrBotStagingController:
         from .relay_tools import RelayToolPort
         search_settings = SearchSettingsStore(self.data_root)
         search_provider_resolver = search_settings.selected_provider_id
-        def search_port_factory(context, query, result_count):
-            return configured_search_port(self.context, query=query, result_count=result_count,
-                task_context=context, topic="general",
-                deepseek_provider_resolver=search_provider_resolver,
-                source_priority=search_settings.source_priority())
+        search_port_factory = ChatSearchPortFactory(self.context, search_settings)
         auto_provider = live_global_auto_provider(
             self.context,
             config_reader=lambda: self.config,

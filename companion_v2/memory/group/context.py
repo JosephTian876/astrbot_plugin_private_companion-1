@@ -4,7 +4,7 @@ from dataclasses import replace
 import json
 
 from companion_v2.conversation.foreground import ContextContribution, ContributionState, PromptMaterial
-from companion_v2.execution.models import TaskError, encode
+from companion_v2.execution.models import TaskError, encode, encode_prompt
 from .service import KIND, OWNER
 from .access import owner_key
 
@@ -131,7 +131,7 @@ class GroupMemoryContext:
             payload = json.loads(material.payload)
             items = [item for item in payload["items"] if item["id"] not in slang_changed]
             if items:
-                expected_slang.append(replace(material, payload=encode({**payload, "items": items})))
+                expected_slang.append(replace(material, payload=encode_prompt({**payload, "items": items})))
         if tuple(m for m in request.context.materials if m.purpose == "contextual_word_meanings") != tuple(expected_slang):
             return False
         visible = [{"call_id": row["tool_call_id"], "action": row["action"], "result":

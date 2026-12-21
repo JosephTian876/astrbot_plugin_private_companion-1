@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 import json
 import logging
 from time import perf_counter
 
-from companion_v2.execution.models import ProviderBinding, TaskContext, TaskError, TaskRecord, TaskResult, TaskSpec, digest, encode, require, stamp
+from companion_v2.execution.models import TaskContext, TaskError, TaskRecord, TaskResult, TaskSpec, digest, encode, require, stamp
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, VersionRef, ScopeKind
 from companion_v2.storage.models import OperationState
@@ -272,9 +274,28 @@ class LocalConversationDelivery:
                                                 next_state=state, observed_at=self.tasks.now()))
 
     async def deliver(self, run):
-        envelope = self._dispatch(run)
+        dispatched: list[tuple[object, str]] = []
+
+        def _prepare_dispatch():
+            env = self._dispatch(run)
+            bid = self._part(env.part_id)["batch_id"]
+            dispatched.append((env, bid))
+            return env, bid
+
+        loop = asyncio.get_running_loop()
+        prep_ctx = copy_context()
+        prep_fut = loop.run_in_executor(None, partial(prep_ctx.run, _prepare_dispatch))
+        try:
+            envelope, batch_id = await asyncio.shield(prep_fut)
+        except asyncio.CancelledError:
+            try:
+                await prep_fut
+            except BaseException:
+                pass
+            if dispatched:
+                await asyncio.to_thread(self._unknown, dispatched[0][0].part_id)
+            raise
         started = perf_counter()
-        batch_id = self._part(envelope.part_id)["batch_id"]
         logger.info("[CompanionV2] 回复分段开始投递 batch=%s part=%s sequence=%d",
                     batch_id, envelope.part_id, envelope.sequence)
         try:
@@ -285,29 +306,48 @@ class LocalConversationDelivery:
                 raise TaskError("message_receipt_mismatch", "sender returned another dispatch's receipt")
             # A callback may arrive after cancellation. Account for the original effect
             # without reviving its task, reading its sources, or scheduling another part.
-            require(self.record_receipt(receipt))
+            receipt_ctx = copy_context()
+            receipt_fut = loop.run_in_executor(
+                None, partial(receipt_ctx.run, lambda: require(self.record_receipt(receipt)))
+            )
+            try:
+                await asyncio.shield(receipt_fut)
+            except asyncio.CancelledError:
+                try:
+                    await receipt_fut
+                except BaseException:
+                    pass
+                raise
             logger.info("[CompanionV2] 回复分段投递回执 batch=%s part=%s status=%s elapsed_ms=%d",
                         batch_id, envelope.part_id, receipt.status,
                         round((perf_counter() - started) * 1000))
         except asyncio.CancelledError:
-            self._unknown(envelope.part_id)
+            await asyncio.to_thread(self._unknown, envelope.part_id)
             raise
         except Exception as error:
-            self._unknown(envelope.part_id)
             logger.warning("[CompanionV2] 回复分段投递结果未知 batch=%s part=%s reason=%s elapsed_ms=%d",
                            batch_id, envelope.part_id,
                            error.code if isinstance(error, TaskError) else type(error).__name__,
                            round((perf_counter() - started) * 1000))
-            return self._result(self._part(envelope.part_id))
+
+            def _mark_unknown_and_result():
+                self._unknown(envelope.part_id)
+                return self._result(self._part(envelope.part_id))
+
+            return await asyncio.to_thread(_mark_unknown_and_result)
         # The image was deliberately kept out of the group. Its separate private
         # delivery is queued only after the group receipt, so a reviewed image is
         # never sent anywhere the reviewer did not authorize.
-        if self.messages.image_fallback is not None:
-            try:
-                self.enqueue_fallback(self._part(envelope.part_id), deadline_at=run.task.spec.deadline_at)
-            except TaskError:
-                pass  # A missing private route keeps the original blocked; it never reopens the group.
-        return self._result(self._part(envelope.part_id))
+        def _finish_delivery():
+            part = self._part(envelope.part_id)
+            if self.messages.image_fallback is not None:
+                try:
+                    self.enqueue_fallback(part, deadline_at=run.task.spec.deadline_at)
+                except TaskError:
+                    pass  # A missing private route keeps the original blocked; it never reopens the group.
+            return self._result(self._part(envelope.part_id))
+
+        return await asyncio.to_thread(_finish_delivery)
 
     @outcome
     def record_receipt(self, receipt: DeliveryReceipt):

@@ -22,6 +22,7 @@ from .model_api import (
     PREFIX as MODEL_PREFIX,
     _document,
     _document_optional,
+    model_defaults_request,
     read_global_model_defaults,
     save_global_model_defaults,
 )
@@ -347,8 +348,7 @@ class GroupModelWebAPI:
 
     async def save_defaults(self):
         try:
-            data = _document_optional(await request.body(), {"provider_id"},
-                optional=("fallback_provider_id", "fallback_provider_ids"), limit=32768)
+            data = model_defaults_request(await request.body())
             operator, manager, _ = await self._prepare("role")
 
             def _allowed():

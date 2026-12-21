@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import hashlib
@@ -1716,6 +1717,21 @@ class LayaDecisionClient:
         self.foreground_max_concurrency = fg_limit
         self.last_trace = {}
 
+    @staticmethod
+    def question_limit(values: dict, context=None) -> int | None:
+        """Respect advertised limits. The 16-head default is specific to NeoHorse Jev."""
+        model = values.get("remote_model") or ""
+        if values.get("mode") == "astrbot":
+            provider = resolve_astrbot_decision_provider(context, values.get("astrbot_provider_id") or None)
+            config = getattr(provider, "provider_config", None)
+            config = config if isinstance(config, Mapping) else {}
+            capacity = getattr(provider, "max_questions", None) or config.get("max_questions")
+            if type(capacity) is int and capacity > 0:
+                return capacity
+            model = config.get("model") or getattr(provider, "model", "") or getattr(provider, "model_name", "")
+        name = str(model).rsplit("/", 1)[-1].casefold()
+        return 16 if name == "neohorse-jev-4b" else None
+
     @property
     def supports_multimodal_images(self) -> bool:
         """Whether the configured transport natively evaluates inline base64 images."""
@@ -1929,7 +1945,7 @@ class LayaDecisionClient:
     ) -> float:
         """Resolve per-call timeout without clamping an explicit child to a shorter parent.
 
-        Honors the explicit-child-timeout-first rule across all lanes (realtime foreground and background):
+        Honors the #198 rule across all lanes (realtime foreground and background):
         - ``parent=6.0, child=8.0 -> 8.0`` (never clamped by shorter parent)
         - ``parent=6.0, child=1.5 -> 1.5`` (shorter explicit/soft timeout respected)
         - ``parent=6.0, child=None -> 6.0`` (inherits parent timeout)

@@ -12,7 +12,7 @@ from companion_v2.identity_policy.models import AuthenticatedHostPrincipal
 from companion_v2.sharing.models import ShareMaterial, ShareMaterialKind
 from companion_v2.sources.dependencies import key, link
 from companion_v2.sources.models import AssetRecord, GovernanceState, SourceRecord
-from companion_v2.storage.image_payloads import PURGED_MARKER_PREFIX, is_purged_marker, store_image
+from companion_v2.storage.image_payloads import is_purged_marker, store_image
 
 from .models import (
     CapturedImage, ImageDescriptor, PromptImage, check_manifest, fits_budget,
@@ -311,7 +311,7 @@ class GeneratedImages:
                     continue
                 reference = self.reference(row, context)
                 payload_rows = self.runtime.read_all(
-                    """SELECT p.position, substr(p.content, 1, ?) AS content FROM conversation_image_payloads p
+                    """SELECT p.position, p.content FROM conversation_image_payloads p
                        JOIN sources ps
                          ON ps.source_id = p.parent_id
                         AND ps.lineage_id = p.parent_lineage
@@ -328,7 +328,7 @@ class GeneratedImages:
                         AND a.asset_revision = p.asset_revision
                         AND a.state = 'active'
                        WHERE p.parent_id = ? AND p.parent_lineage = ? AND p.parent_revision = ?""",
-                    (len(PURGED_MARKER_PREFIX), *key(reference)),
+                    key(reference),
                 )
                 for payload_row in payload_rows:
                     if is_purged_marker(payload_row["content"]):

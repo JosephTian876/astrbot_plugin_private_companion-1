@@ -32,7 +32,7 @@ from companion_v2.conversation.history_legality import (
     ToolPairingRepair,
     repair_tool_call_pairing,
 )
-from companion_v2.conversation.text_processing import strip_legacy_room_label
+from companion_v2.conversation.text_processing import room_history_text
 from companion_v2.conversation.voice_markup import (
     extract_pc_instructions,
     strip_pc_instructions,
@@ -188,15 +188,13 @@ def _trim_assistant_reasoning(message, *, trim_signed=False):
     return replacement, removed_chars, True
 
 
-def _trim_history_reasoning(messages, event, *, where, current_prompt=None, trim_signed=False):
+def _trim_history_reasoning(messages, event, *, where, current_prompt=None):
     if not isinstance(messages, list):
         return
     current_turn_start = _current_turn_start(messages, current_prompt)
     trimmed = saved_chars = 0
     for index, message in enumerate(messages[:current_turn_start]):
-        updated, removed_chars, changed = _trim_assistant_reasoning(
-            message, trim_signed=trim_signed and current_turn_start < len(messages),
-        )
+        updated, removed_chars, changed = _trim_assistant_reasoning(message)
         if changed:
             messages[index] = updated
             trimmed += 1
@@ -212,29 +210,27 @@ def _strip_legacy_room_labels(messages):
     if not isinstance(messages, list):
         return
     for index, message in enumerate(messages):
-        if _value(message, "role") != "assistant":
+        role = _value(message, "role")
+        if role not in ("assistant", "user"):
             continue
         content = _value(message, "content")
         if isinstance(content, str):
-            cleaned = strip_legacy_room_label(content)
+            cleaned = room_history_text(message, role, content)
             if cleaned != content:
                 messages[index] = _copy_with(message, "content", cleaned)
         elif isinstance(content, list):
-            updated = content.copy()
-            changed = False
             for pos, part in enumerate(content):
                 if _value(part, "type") != "text":
                     continue
                 text = _value(part, "text")
                 if not isinstance(text, str):
                     continue
-                cleaned = strip_legacy_room_label(text)
+                cleaned = room_history_text(message, role, text)
                 if cleaned != text:
+                    updated = content.copy()
                     updated[pos] = _copy_with(part, "text", cleaned)
-                    changed = True
-                    break
-            if changed:
-                messages[index] = _copy_with(message, "content", updated)
+                    messages[index] = _copy_with(message, "content", updated)
+                break
 
 
 def _normalize_history_pc_instructions(messages, event, *, where):
@@ -320,7 +316,6 @@ def repair_request_history(event: Any, req: Any) -> ToolPairingRepair:
 
 def repair_run_context_history(
     event: Any, run_context: Any, *, trim_historical_reasoning: bool = True,
-    trim_signed_historical_reasoning: bool = False,
 ) -> ToolPairingRepair:
     """Repair the messages the runner will actually send, if a hook got there first."""
     if not _is_companion_turn(event):
@@ -335,7 +330,6 @@ def repair_run_context_history(
     if trim_historical_reasoning:
         _trim_history_reasoning(
             messages, event, where="run_context", current_prompt=getattr(request, "prompt", None),
-            trim_signed=trim_signed_historical_reasoning,
         )
     _strip_legacy_room_labels(messages)
     _normalize_history_pc_instructions(messages, event, where="run_context")

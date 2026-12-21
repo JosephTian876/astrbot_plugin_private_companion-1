@@ -648,9 +648,11 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     service = None
     facts = None
     at = getattr(prepared.get("native_input"), "at", None) or (now or (lambda: datetime.now(timezone.utc)))()
-    prior = (prepared.get("group_admission") or {}).get("semantic_review")
+    admission = prepared.get("group_admission") or {}
+    natural_view = admission.get("reason") in {"natural_view", "silent_view"}
+    prior = admission.get("semantic_review")
     bundled_decision = prepared.get("_laya_bundle_decision")
-    if not isinstance(prior, dict) and isinstance(bundled_decision, dict):
+    if (not isinstance(prior, dict) or prior.get("status") != "ok") and isinstance(bundled_decision, dict):
         prior = bundled_decision
         service = prepared.get("_laya_bundle_service")
     reused_presealed = isinstance(presealed, Mapping) and isinstance(presealed.get("result"), dict)
@@ -660,8 +662,8 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     else:
         result = dict(prior) if isinstance(prior, dict) else {"status": "skipped", "reason": "laya_resolver_unavailable"}
         bundle_already_failed = (
-            prepared.get("_laya_bundle_outcome") == "bundle_failed"
-            and bool(prepared.get("_laya_bundle_included_group_decision"))
+            prepared.get("_laya_bundle_outcome") in {"bundle_failed", "ok"}
+            and (natural_view or bool(prepared.get("_laya_bundle_included_group_decision")))
         )
         try:
             if not isinstance(prior, dict) and bundle_already_failed:
@@ -705,7 +707,7 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             merged_enabled = {**(result.get("enabled_fields") or {}), **{name: True for name in presealed_style}}
             result = {**result, "decision": merged_decision, "enabled_fields": merged_enabled}
     reply_to_bot = is_reply_to_bot_turn(prepared, facts)
-    if (prepared.get("channel") == "group" and not reply_to_bot
+    if (prepared.get("channel") == "group" and not reply_to_bot and not natural_view
             and result.get("status") != "ok"
             and result.get("reason") in _PRE_GATE_FALLBACK_REASONS):
         gate_result = await run_lightweight_group_pre_gate(
@@ -714,7 +716,13 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
         if gate_result is not None:
             result = gate_result
     active, instruction = decision_advice(result)
-    admission = prepared.get("group_admission") if isinstance(prepared.get("group_admission"), Mapping) else {}
+    if (natural_view and not reply_to_bot and admission.get("natural_view_fallback") is not True
+            and active.get("action") not in SETTLED_GROUP_REPLY_ACTIONS | {"wait", "silent"}):
+        # A candidate only won permission to look. An absent or invalid decision
+        # must not promote it to a paid reply or call tools on a stranger's behalf.
+        active, instruction = {"action": "silent"}, ""
+        result = {**result, "natural_view_unjudged": True,
+                  "reason": result.get("reason") or "natural_view_action_missing"}
     if (prepared.get("channel") == "group" and not reply_to_bot
             and result.get("status") != "ok"
             and active.get("action") not in SETTLED_GROUP_REPLY_ACTIONS | {"wait", "silent"}):
@@ -753,7 +761,7 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
         and active.get("action") == "wait"
     )
     suppress_reply = (not reply_to_bot) and active.get("action") in ("wait", "silent")
-    if suppress_reply and prepared.get("channel") == "group":
+    if suppress_reply and prepared.get("channel") == "group" and not natural_view:
         from companion_v2.conversation.media.output_settings import is_rule_image_request
         native = prepared.get("native_input")
         user_text = str(

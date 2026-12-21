@@ -292,6 +292,33 @@ class RealityHostDelivery:
             await self.record(user_id, text, source="reality_chat", operation_key=operation_key)
         return returned is True
 
+    async def record_mobile_input(self, *, session_token, moment_id, window_id, caption, transcript, media_kind):
+        """Use the real paired route and the same observation owner as other private inputs."""
+        user_id = self.contexts.targets._mobile_user(session_token)
+        original = self.contexts.target(user_id)
+        await self.contexts.verified_persona(original, user_id)
+        session, application, context, _ = original
+        if window_id != context.key:
+            raise TaskError("mobile_session_invalid", "the paired window has changed")
+        queue = getattr(session, "core_reply_observations", None)
+        if queue is None:
+            return {"recorded": False, "reason": "mobile_history_unavailable"}
+        identifier = "mobile-input-" + digest([context.key, moment_id])
+
+        def observe():
+            if self.contexts.targets._mobile_user(session_token) != user_id:
+                raise TaskError("mobile_session_invalid", "the paired participant has changed")
+            self.contexts.recheck(original, user_id)
+            return queue.owner.capture_mobile_input(
+                context, observation_id=identifier, caption=caption, transcript=transcript,
+                media_kind=media_kind, at=application.tasks.now(),
+            )
+
+        pending = queue.submit(observe)
+        if pending is None or await asyncio.shield(pending) is None:
+            return {"recorded": False, "reason": "mobile_history_unavailable"}
+        return {"recorded": True, "source_id": identifier}
+
     async def record(self, user_id, text, *, source="reality_touch_audio", delivered_at=None, operation_key=None):
         original = self.contexts.target(user_id)
         await self.contexts.verified_persona(original, user_id)

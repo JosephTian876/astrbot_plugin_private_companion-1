@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import dataclass
 import logging
 from pathlib import Path
 
@@ -15,6 +16,82 @@ from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 
 logger = logging.getLogger(__name__)
 _MAX_FALLBACK_IMAGES_HARD_CAP = 20
+
+
+@dataclass
+class AutoImageReceipt:
+    status: str = "pending"
+    returned: int = 0
+    message_id: str = ""
+
+    def payload(self):
+        return {
+            "delivery_status": self.status,
+            "delivered": None if self.status == "unknown" else self.status == "returned",
+            "delivered_image_count": self.returned,
+            **({"message_id": self.message_id} if self.message_id else {}),
+        }
+
+
+def claim_auto_image(session, action, call_id, result):
+    """Claim a stable invocation before delivery. Never match by prompt or pixels."""
+    receipts = session.state.setdefault("_auto_image_receipts", {})
+    keys = [(action, "call", call_id)]
+    for field in ("invocation_id", "operation_id"):
+        if value := result.get(field):
+            keys.append((action, field, value))
+    previous = next((receipts[key] for key in keys if key in receipts), None)
+    if previous is not None:
+        return previous, False
+    receipt = AutoImageReceipt()
+    for key in keys:
+        receipts[key] = receipt
+    return receipt, True
+
+
+def queue_bundled_images(session, images, artifact_ids, receipt):
+    principal = getattr(session.prepared.get("native_input"), "principal", None)
+    target = str(getattr(principal, "native_account_id", "") or "")
+    pending = session.state.setdefault("_pending_auto_send_images", [])
+    for index, component in enumerate(images):
+        artifact = artifact_ids[index] if len(artifact_ids) == len(images) else None
+        pending.append((target, component, artifact, receipt))
+    if _is_private_single_recipient(session.context):
+        _delivery_for_session(session)["bundled"] = True
+
+
+def attach_bundled_images(core, route):
+    """Keep a pending image with its requester if the first bubble addresses someone else."""
+    target = str(route.get("sender_id") or "") if isinstance(route, Mapping) else None
+    pending = core.get("_pending_auto_send_images") or ()
+    attach, waiting = [], []
+    for item in pending:
+        sender, component, artifact, receipt = item
+        if target is not None and target != sender:
+            waiting.append(item)
+            continue
+        attach.append(component)
+        core.setdefault("_bundled_image_parts", {})[id(component)] = (component, artifact, receipt)
+    core["_pending_auto_send_images"] = waiting
+    return attach
+
+
+def observe_bundled_images(core, part, outcome, *, message_id=""):
+    attached = core.get("_bundled_image_parts")
+    if not attached:
+        return
+    for component in part if isinstance(part, list) else getattr(part, "chain", ()):
+        record = attached.pop(id(component), None)
+        if record is None:
+            continue
+        _, artifact, receipt = record
+        if outcome == "returned":
+            receipt.returned += 1
+            receipt.message_id = message_id
+            delivery = core.get("_generated_image_delivery")
+            if artifact and delivery and delivery.get("bundled"):
+                delivery["returned_artifacts"].add(artifact)
+        receipt.status = outcome
 
 
 def _is_private_single_recipient(context, *, allow_missing_audience: bool = False) -> bool:
@@ -377,6 +454,7 @@ async def remember_returned_generated_images(event):
                         "artifact_id": str(artifact_id),
                         "caption": str(caption or "")[:200],
                         "context_key": getattr(ctx, "key", ""),
+                        "window_id": getattr(ctx, "key", ""),
                         "scope_kind": scope_kind,
                         "role_id": role_id,
                     }
@@ -556,7 +634,7 @@ async def _try_auto_fallback_pending_images(event, core, delivery, *, event_ref:
 
     record_qq = core.get("_record_qq_send")
     if callable(record_qq):
-        record_qq(had_record=False)
+        record_qq(send_result, had_record=False)
     record_core_reply_delivery(event, outbound)
     if "send_returns" in core:
         core["send_returns"] += 1
@@ -590,7 +668,8 @@ async def complete_generated_image_delivery(event, response, *, runner):
         return
     delivery["caption"] = strip_internal_expression_protocol(str(getattr(response, "completion_text", "") or "")).strip()
     await remember_returned_generated_images(event)
-    if delivery.get("reported") or delivery.get("publication_attempted") or delivery.get("returned_artifacts"):
+    if (delivery.get("reported") or delivery.get("publication_attempted")
+            or delivery.get("returned_artifacts") or delivery.get("bundled")):
         return
     result = getattr(response, "result_chain", None)
     if any(isinstance(part, Image) for part in getattr(result, "chain", ())):

@@ -352,6 +352,10 @@ def _core_sample(record, laya_events=()):
         "started_at": item.get("started_at"), "finished_at": item.get("finished_at"),
         "elapsed_ms": item.get("latency_ms"), "ttft_ms": item.get("ttft_ms"), "provider": item.get("provider", ""),
         "tokens": (item.get("usage") or {}).get("tokens"),
+        **{key: item.get(key) for key in ("request_id", "attempt_id", "provider_model", "candidate_tools", "sent_tools")},
+        **{key: (item.get("usage") or {}).get(key)
+           for key in ("reported_input", "reported_output", "reported_total", "estimated_output")},
+        "usage_source": (item.get("usage") or {}).get("source", "unknown"),
         "input_tokens": (item.get("usage") or {}).get("input_tokens"),
         "output_tokens": (item.get("usage") or {}).get("output_tokens"),
         "cached_input_tokens": (item.get("usage") or {}).get("cached_input_tokens"),

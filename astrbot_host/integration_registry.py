@@ -12,8 +12,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-logger = logging.getLogger(__name__)
-
 from companion_v2.product import CORE_COMPONENTS, PRODUCT_DISPLAY_NAME, PRODUCT_ID, PRODUCT_VERSION
 from companion_v2.capabilities.models import CapabilityDesiredState
 from companion_v2.capabilities.repositories import CapabilityRepository
@@ -29,15 +27,17 @@ from companion_v2.diagnostics.extension_readonly import (
 )
 from companion_v2.diagnostics.readonly_status import read_p6_readonly_status
 from companion_v2.relationships.emotion_event_bridge import (
-    EMOTION_EVENT_CONTRACT_FINGERPRINT,
-    EMOTION_EVENT_SCHEMA_VERSION,
+    EMOTION_EVENT_CONTRACT_FINGERPRINT as EMOTION_EVENT_CONTRACT_FINGERPRINT,
+    EMOTION_EVENT_SCHEMA_VERSION as EMOTION_EVENT_SCHEMA_VERSION,
     shared_emotion_event_bridge,
 )
 from .content_access import CONTENT_EXTENSION, content_authorization_status
 from .extension_access import (
     WindowGrants,
+    bound_persona,
     plugin_active,
     read_cottage_ui_theme,
+    window_subscription,
 )
 from companion_v2.execution.models import TaskError
 from .extension_bus import (
@@ -60,6 +60,7 @@ from .extension_bus import (
     EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
     EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
     EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,
+    EXTENSION_CAPABILITY_ROLE_CONTEXT_READ,
     EXTENSION_CAPABILITY_ROOM_SYNC,
     EXTERNAL_PROACTIVE_PROTOCOL_VERSION,
     EXTERNAL_STATE_PROTOCOL_VERSION,
@@ -73,7 +74,10 @@ from .extension_bus import (
 )
 from .memory_page_api import MemoryPageAPI
 from .integration_catalog import BUNDLED_EXTENSIONS, EXTERNAL_PROVIDERS
+from .public_avatar import public_avatar
 from .turn_semantics_bus import TurnSemanticsBus, get_turn_semantics, turn_semantics_bus_for
+
+logger = logging.getLogger(__name__)
 
 # Deprecated import surface for older host tests/extensions. It contains only
 # genuine external providers; bundled modules are never placed here.
@@ -451,9 +455,11 @@ class UnifiedCompanionExtensionAPI:
     external_proactive_api_version = EXTERNAL_PROACTIVE_PROTOCOL_VERSION
     game_session_api_version = GAME_SESSION_PROTOCOL_VERSION
     artifact_read_api_version = EXTENSION_ARTIFACT_PROTOCOL_VERSION
+    role_activity_api_version = "companion.role_activities.v1"
 
     def __init__(self, controller, *, claim=False, host_grant_authority=None):
         self.controller = controller
+        self._scene_replies = {}
         self._memory_page = MemoryPageAPI(controller)
         from .mobile_together import MobileTogetherBridge
         self._mobile_together = MobileTogetherBridge(controller)
@@ -521,6 +527,22 @@ class UnifiedCompanionExtensionAPI:
         )
         if claim:
             self._sync_host_configured_extension_grants(authority)
+        if self._extension_bus.owner is self.controller:
+            self._extension_bus.proactive_window = self._proactive_window
+
+    def _proactive_window(self, plugin_id, window_id, version=""):
+        """Return a managed grant version, an empty legacy marker, or None when denied."""
+        entry = self._extension_bus.extensions.get(plugin_id)
+        if entry is None or entry.plugin is None:
+            return None if version else ""
+        live, _ = self._extension_bus.extensions._active_entry(plugin_id)
+        if live is not entry or not window_id:
+            return None
+        try:
+            _, grant = WindowGrants(self).resolve(entry, window_id=window_id, version=version)
+        except TaskError:
+            return None
+        return grant["authorization_version"] if "proactive.signal" in grant["capabilities"] else None
 
     def _sync_host_configured_extension_grants(self, authority: Any) -> None:
         """Apply optional host-configured CEP v2 account grants owned by the controller."""
@@ -651,7 +673,7 @@ class UnifiedCompanionExtensionAPI:
             raise ValueError("extension host is stopped")
         return self._extension_bus.subscribe_event(
             topic,
-            callback,
+            window_subscription(self, topic, subscriber_id, callback),
             subscriber_id=subscriber_id,
             is_active=is_active,
         )
@@ -678,9 +700,19 @@ class UnifiedCompanionExtensionAPI:
         feature_key=None,
         is_active=None,
         mobile_manifest=None,
+        plugin=None,
     ):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
+        if plugin is not None:
+            if not plugin_active(self.controller, plugin_id, plugin):
+                raise PermissionError("extension_instance_mismatch")
+            from .extension_bus import _check_is_active
+            active = is_active
+
+            def is_active():
+                return plugin_active(self.controller, plugin_id, plugin) and _check_is_active(active)
+
         return self._extension_bus.register_gateway_extension(
             namespace,
             prefix=prefix,
@@ -692,6 +724,7 @@ class UnifiedCompanionExtensionAPI:
             feature_key=feature_key,
             is_active=is_active,
             mobile_manifest=mobile_manifest,
+            plugin=plugin,
         )
 
     def unregister_gateway_extension(self, token_or_namespace):
@@ -846,7 +879,59 @@ class UnifiedCompanionExtensionAPI:
         broadcaster = getattr(reality, "_mobile_broadcast_event", None) if reality is not None else None
         if not callable(broadcaster):
             return 0
-        return int(broadcaster(user_id, f"ext.{ns}.{ev}", dict(data)))
+        try:
+            return int(broadcaster(user_id, f"ext.{ns}.{ev}", dict(data)))
+        except Exception:
+            return 0
+
+    def push_extension_mobile_event(
+        self, *, event_type: str, payload, extension_id: str, extension_token: str,
+        user_id: str, account_id: str, role_id: str, window_id: str, authorization_version: str,
+    ) -> dict[str, Any]:
+        """Push a minimal invalidation notice only to sessions still authorized for this window."""
+        def denied(reason):
+            return {"ok": False, "accepted": False, "scheduled": 0, "reason": reason}
+
+        if getattr(self.controller, "_terminated", False):
+            return denied("host_stopped")
+        if not authorization_version:
+            return denied("authorization_changed")
+        auth = dict(extension_id=extension_id, extension_token=extension_token,
+                    user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
+                    authorization_version=authorization_version, capability=EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE)
+        target, error = self._resolve_cep_v2_target(**auth)
+        if not target:
+            return denied(error)
+        mounts = self._extension_bus.gateway_extensions.active_extensions()
+        if not any(m.plugin_id == extension_id and event_type == f"ext.{m.namespace}.{m.namespace}_changed"
+                   for m in mounts):
+            return denied("event_namespace_denied")
+        fields = {"event_id", "revision", "world_id", "role_id", "scope", "kind"}
+        if (type(payload) is not dict or set(payload) != fields or payload["scope"] != "private"
+                or payload["role_id"] != target["role_id"] or not window_id
+                or payload["kind"] not in ("presence", "album", "memory", "schedule", "layout", "world")
+                or type(payload["revision"]) is not int or payload["revision"] < 0
+                or any(not self._clean_cep_v2_id(payload[k])[0] for k in ("world_id", "event_id"))):
+            return denied("invalid_mobile_event")
+        reality = self._active_reality_service(target["application"])
+        broadcast = getattr(reality, "_mobile_broadcast_event", None)
+        if not callable(broadcast):
+            return denied("mobile_unavailable")
+        try:
+            scheduled = int(broadcast(
+                target["user_id"],
+                event_type,
+                dict(payload),
+                window_id=target["window_id"],
+                authorized=lambda: (
+                    not getattr(self.controller, "_terminated", False)
+                    and self._resolve_cep_v2_target(**auth)[0] is not None
+                ),
+            ))
+        except Exception:
+            return denied("mobile_unavailable")
+        return {"ok": True, "accepted": bool(scheduled), "scheduled": scheduled,
+                "reason": "scheduled" if scheduled else "no_active_session"}
 
     # CEP v2: Extension identity credentials & host-granted account scopes
     def register_extension(
@@ -880,7 +965,7 @@ class UnifiedCompanionExtensionAPI:
             def is_active():
                 return plugin_active(self.controller, plugin_id, plugin) and _check_is_active(active)
 
-        return self._extension_bus.register_extension(
+        token = self._extension_bus.register_extension(
             extension_id,
             capabilities=capabilities,
             together_tools=together_tools,
@@ -894,6 +979,7 @@ class UnifiedCompanionExtensionAPI:
             extension_token=extension_token,
             grant_authority=host_grant_authority,
         )
+        return token
 
     def unregister_extension(
         self,
@@ -1019,6 +1105,50 @@ class UnifiedCompanionExtensionAPI:
         if getattr(self.controller, "_terminated", False):
             return []
         return self._extension_bus.list_extensions()
+
+    def get_extension_target(
+        self, *, extension_id: str, extension_token: str, user_id="", account_id="",
+        role_id="", window_id="",
+    ) -> dict[str, Any]:
+        """Return one unambiguous host-authorized private identity and its exact permissions."""
+        entry, error = self._extension_bus.extensions.authenticate(
+            extension_id, extension_token=extension_token,
+        )
+        if entry is not None:
+            try:
+                _, receipt = WindowGrants(self).resolve(
+                    entry, user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
+                )
+                return {"ok": True, **receipt}
+            except TaskError as exc:
+                error = exc.code
+        return {"ok": False, "error": error, "reason": error}
+
+    def authorize_extension_memory_target(self, payload) -> bool:
+        """Boolean proof for a receiving provider. Does not issue a grant or return an identity."""
+        try:
+            return WindowGrants(self).permits_memory_sync(payload)
+        except TaskError:
+            return False
+
+    def get_extension_role_snapshot(
+        self, *, extension_id: str, extension_token: str, authorization_version: str,
+        user_id: str, account_id: str, role_id: str, window_id: str,
+    ) -> dict[str, Any]:
+        """Read a private role's life and calendar projections under their own permission."""
+        auth = dict(extension_id=extension_id, extension_token=extension_token,
+                    authorization_version=authorization_version, user_id=user_id, account_id=account_id,
+                    role_id=role_id, window_id=window_id, capability=EXTENSION_CAPABILITY_ROLE_CONTEXT_READ)
+        resolved, err = self._resolve_cep_v2_target(**auth)
+        if resolved is None:
+            return {"ok": False, "reason": err, "error": err}
+        calendar = {}
+        snapshot = self.get_companion_snapshot(context=resolved["context"], _calendar_status=calendar)
+        # Query results belong only to the identity that authorized the read.
+        _, err = self._resolve_cep_v2_target(**auth)
+        if err:
+            return {"ok": False, "reason": err, "error": err}
+        return {"ok": True, **snapshot, **calendar}
 
     @staticmethod
     def _clean_cep_v2_id(value: Any, *, max_len: int = 160) -> tuple[str, bool]:
@@ -1287,16 +1417,14 @@ class UnifiedCompanionExtensionAPI:
             ctx_skey = self._context_scope_key(context)
             ctx_acct = self._context_account_id(context)
             ctx_plat = self._context_platform_id(context)
-            exists_in_host = any(
-                (ctx_win and self._context_window_id(c) == ctx_win)
-                or (
-                    ctx_user
-                    and self._context_user_id(c) == ctx_user
-                    and (not ctx_role or self._context_role_id(c) == ctx_role)
-                )
+            matches = [
+                c
                 for c in candidates
-            )
-            if not exists_in_host:
+                if ctx_win and self._context_window_id(c) == ctx_win
+                and self._context_user_id(c) == ctx_user and self._context_role_id(c) == ctx_role
+                and self._context_scope_key(c) == ctx_skey
+            ]
+            if len(matches) != 1:
                 return None, "target_not_found"
             if req_user and ctx_user != req_user:
                 return None, "target_not_found"
@@ -1308,7 +1436,7 @@ class UnifiedCompanionExtensionAPI:
                 return None, "target_not_found"
             if req_role and ctx_role != req_role:
                 return None, "role_not_found"
-            target_ctx = context
+            target_ctx = matches[0]
         elif candidates:
             effective_user = req_user
             if not effective_user and not req_account and not req_window and not req_role:
@@ -1438,6 +1566,7 @@ class UnifiedCompanionExtensionAPI:
             "unregistered_extension",
             "extension_credential_required",
             "extension_credential_mismatch",
+            "authorization_changed",
             "host_account_grant_required",
             "capability_denied",
             "account_not_authorized",
@@ -1482,6 +1611,12 @@ class UnifiedCompanionExtensionAPI:
         )
         if err is not None or resolved is None:
             return {"ok": False, "error": err or "target_not_found", "reason": err or "target_not_found"}
+        entry = resolved["entry"]
+
+        def active():
+            current, _ = self._extension_bus.extensions._active_entry(entry.extension_id)
+            return current is entry
+
         try:
             return self._extension_bus.put_external_state(
                 namespace,
@@ -1490,6 +1625,7 @@ class UnifiedCompanionExtensionAPI:
                 user_id=resolved["user_id"],
                 role_id=resolved["role_id"],
                 window_id=resolved.get("window_id", ""),
+                owner_active=active if authorization_version else None,
                 scope=resolved["scope"],
                 ttl_seconds=ttl_seconds,
                 priority=priority,
@@ -1549,6 +1685,8 @@ class UnifiedCompanionExtensionAPI:
             resolved_user = resolved["user_id"]
             resolved_role = resolved["role_id"]
             resolved_window = resolved.get("window_id", "")
+            if authorization_version:
+                granted_accounts = frozenset({resolved_user})
         elif not granted_accounts:
             self._raise_cep_v2_error("account_not_authorized")
         return self._extension_bus.clear_external_state(
@@ -1928,7 +2066,7 @@ class UnifiedCompanionExtensionAPI:
         )
 
     # CEP v2: companion.extension-artifact.v1
-    def _resolve_native_image_store(self, application: Any):
+    def _resolve_native_image_owner(self, application: Any):
         candidates = []
         native_ext = getattr(self.controller, "native_extensions", None)
         if native_ext is not None:
@@ -1948,111 +2086,99 @@ class UnifiedCompanionExtensionAPI:
                     continue
                 if svc is None:
                     continue
+                provider = getattr(svc, "companion_v2_native", None)
+                if callable(provider):
+                    svc = provider()
                 owner = getattr(svc, "owner", None) or svc
                 store = getattr(owner, "store", None) or getattr(svc, "store", None)
                 if store is not None and callable(getattr(store, "artifact", None)):
-                    return store
+                    return owner
         return None
 
-    role_activity_api_version = "companion.role_activities.v1"
+    def _resolve_native_image_store(self, application: Any):
+        return getattr(self._resolve_native_image_owner(application), "store", None)
 
-    @staticmethod
-    def _role_activity_sources(runtime, activity):
-        """Use persisted dispatch provenance, never descriptions or private chat text."""
-        work = activity.work
-        if work is None:
-            return "unknown", "unknown"
-        request = work.request_id
-        if work.kind == "sleep":
-            if request.startswith(("daily-sleep-", "daily-nap-")):
-                return "system", "unknown"
-            if request.startswith("life-command-"):
-                return "user", "unknown"
-        if work.kind == "reading":
-            if request.startswith("scheduled-read-"):
-                return "system", "unknown"
-            if request.startswith("life-command-"):
-                return "user", "user"
-            if request.startswith("native-tool-"):
-                import json
-                from companion_v2.conversation.external_tools import CORE_TOOL_KIND_PREFIX
-                receipt = runtime.read_one("""SELECT json_extract(value, '$.arguments_json') AS args
-                    FROM runtime_metadata WHERE key = ? AND json_extract(value, '$.origin_key') = ?
-                    AND json_extract(value, '$.action') = 'role.bookshelf.start'
-                    AND json_extract(value, '$.state') = 'succeeded'""",
-                    (CORE_TOOL_KIND_PREFIX + request, work.context_key))
-                if receipt:
-                    args = json.loads(receipt["args"])
-                    if args.get("activity_id") == activity.activity_id:
-                        return args.get("schedule_source", "unknown"), args.get("selection_source", "unknown")
-        return "unknown", "unknown"
+    async def submit_extension_image(
+        self, payload, *, extension_id: str, extension_token: str, authorization_version: str,
+        user_id: str, account_id: str, role_id: str, window_id: str,
+    ) -> dict[str, Any]:
+        from .extension_images import ExtensionImageJob
+        job = ExtensionImageJob(self, extension_id, extension_token, authorization_version,
+                                user_id, account_id, role_id, window_id)
+        return await job.submit(payload)
+
+    async def get_extension_image_status(
+        self, *, request_id: str, attempt: int, extension_id: str, extension_token: str,
+        authorization_version: str, user_id: str, account_id: str, role_id: str, window_id: str,
+    ) -> dict[str, Any]:
+        from .extension_images import ExtensionImageJob
+        job = ExtensionImageJob(self, extension_id, extension_token, authorization_version,
+                                user_id, account_id, role_id, window_id)
+        return await job.status(request_id, attempt)
+
+    def list_extension_artifacts(
+        self, *, extension_id: str, extension_token: str, authorization_version: str,
+        user_id: str, account_id: str, role_id: str, window_id: str, limit: int = 32,
+    ) -> dict[str, Any]:
+        """Only finished generated images with receipts for this window, newest first."""
+        from .extension_images import generated_artifact, native_scope
+
+        def denied(code):
+            return {"ok": False, "schema": self.artifact_read_api_version, "error": code, "reason": code}
+
+        if type(limit) is not int or not 1 <= limit <= 100:
+            return denied("invalid_limit")
+        auth = dict(extension_id=extension_id, extension_token=extension_token,
+                    authorization_version=authorization_version, capability=EXTENSION_CAPABILITY_ARTIFACTS_READ,
+                    user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id)
+        resolved, error = self._resolve_cep_v2_target(**auth)
+        if not resolved:
+            return denied(error)
+        store = self._resolve_native_image_store(resolved["application"])
+        if not callable(getattr(store, "completed_artifacts", None)):
+            return denied("artifact_store_unavailable")
+        try:
+            rows = store.completed_artifacts(native_scope(resolved["context"]),
+                                             origin_key=resolved["window_id"], limit=limit)
+            items = [generated_artifact(row, resolved) for row in rows]
+        except (ValueError, KeyError, TypeError):
+            return denied("artifact_receipt_invalid")
+        _, error = self._resolve_cep_v2_target(**auth)
+        if error:
+            return denied(error)
+        return {"ok": True, "schema": self.artifact_read_api_version, "artifacts": items}
 
     def list_role_activities(
         self, *, extension_id: str, extension_token: str = "", authorization_version: str = "",
         user_id: str = "", account_id: str = "", role_id: str = "", window_id: str = "", limit: int = 32,
     ) -> dict[str, Any]:
-        """Current activity metadata for a single authorized private window (CEP v2)."""
-        from companion_v2.execution.models import TaskError
+        """Observe activities of one private window without reading descriptions or source content."""
+        from companion_v2.role_work.life.activity_metadata import activity_metadata
 
-        schema = self.role_activity_api_version
+        def denied(reason):
+            return {"ok": False, "schema": self.role_activity_api_version, "error": reason, "reason": reason}
+
         if type(limit) is not int or not 1 <= limit <= 100:
-            return {"ok": False, "schema": schema, "error": "invalid_limit", "reason": "invalid_limit"}
-        resolved, error = self._resolve_cep_v2_target(
-            extension_id=extension_id, extension_token=extension_token,
-            authorization_version=authorization_version,
-            capability=EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,
-            user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
-            scope="private", allow_group=False,
-        )
+            return denied("invalid_limit")
+        auth = dict(extension_id=extension_id, extension_token=extension_token,
+                    authorization_version=authorization_version, capability=EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ,
+                    user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
+                    scope="private", allow_group=False)
+        resolved, error = self._resolve_cep_v2_target(**auth)
         if error or not resolved or resolved.get("context") is None:
-            code = error or "target_not_found"
-            return {"ok": False, "schema": schema, "error": code, "reason": code}
-        context = resolved["context"]
+            return denied(error or "target_not_found")
         reader = getattr(resolved["application"], "life_context", None)
         if reader is None:
-            return {"ok": False, "schema": schema, "error": "activity_reader_unavailable"}
+            return denied("activity_reader_unavailable")
         try:
-            at = reader.tasks.now()
-            with reader.runtime.read_snapshot():
-                reader.authorize(context, at)
-                owner = reader.owner(context)
-                activities = reader.life.context_activities(owner, context.scope, observed_at=at, limit=limit)
-                items = []
-                for activity in activities:
-                    work = activity.work
-                    if activity.scope != context.scope or activity.owner != owner:
-                        continue
-                    if work and work.context_key != context.key:
-                        continue
-                    source = activity.reading.source if activity.reading else work.source if work else None
-                    withdrawn = False
-                    if source:
-                        check = reader.journal.sources.validate_reference_for_audience(
-                            source, recipient=context.actor.subject, observed_at=at,
-                            expected_content_hash=work.content_hash if work else activity.reading.content_hash,
-                        )
-                        if check.failure and check.failure.code != "source_revoked":
-                            continue
-                        withdrawn = not check.is_success
-                    kind = work.kind if work else "reading" if activity.reading else "unknown"
-                    if activity.is_video_watch:
-                        kind = "video_watch"
-                    schedule, selection = self._role_activity_sources(reader.runtime, activity)
-                    items.append({
-                        "activity_id": activity.activity_id, "revision": activity.revision,
-                        "started_at": activity.started_at.isoformat(),
-                        "updated_at": activity.updated_at.isoformat(),
-                        "kind": kind, "state": activity.state.value,
-                        "schedule_source": schedule, "selection_source": selection,
-                        "source_id": source.source_id if source and not withdrawn else None,
-                        "withdrawn": withdrawn,
-                    })
+            items = activity_metadata(reader, resolved["context"], limit)
         except TaskError as exc:
-            return {"ok": False, "schema": schema, "error": exc.code}
-        return {
-            "ok": True, "schema": schema, "role_id": resolved["role_id"],
-            "window_id": resolved["window_id"], "activities": items,
-        }
+            return denied(exc.code)
+        current, error = self._resolve_cep_v2_target(**auth)
+        if not current or current["window_id"] != resolved["window_id"]:
+            return denied(error or "authorization_changed")
+        return {"ok": True, "schema": self.role_activity_api_version, "role_id": resolved["role_id"],
+                "window_id": resolved["window_id"], "activities": items}
 
     def read_extension_artifact(
         self,
@@ -2104,7 +2230,7 @@ class UnifiedCompanionExtensionAPI:
         scope_key = str(getattr(getattr(target_ctx, "scope", None), "key", "") or "").strip()
 
         # 1. External album artifacts (external-image:<origin8>:<hash16>)
-        if aid.startswith("external-image:") and runtime is not None:
+        if not authorization_version and aid.startswith("external-image:") and runtime is not None:
             try:
                 from companion_v2.conversation.media.external_generated_album import (
                     allowed_origin_keys,
@@ -2140,10 +2266,13 @@ class UnifiedCompanionExtensionAPI:
             except Exception:
                 pass
 
-        # 2. Native image store artifacts (scoped strictly to target_ctx.scope.key & origin_key)
+        # A managed grant reads only verified native results in this exact window.
         store = self._resolve_native_image_store(application)
         if store is not None and scope_key:
             try:
+                if authorization_version:
+                    from .extension_images import generated_artifact, native_scope
+                    scope_key = native_scope(target_ctx)
                 metadata, raw_bytes = store.artifact(scope_key, aid, load_content=True)
                 if not isinstance(metadata, dict) or not isinstance(raw_bytes, (bytes, bytearray)):
                     return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
@@ -2152,6 +2281,16 @@ class UnifiedCompanionExtensionAPI:
                 if (origin_key and art_origin and art_origin != origin_key) or (art_scope and art_scope != scope_key):
                     return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
                 raw = bytes(raw_bytes)
+                if authorization_version:
+                    item = generated_artifact(metadata, resolved)
+                    _, changed = self._resolve_cep_v2_target(
+                        extension_id=extension_id, extension_token=extension_token,
+                        authorization_version=authorization_version, capability=EXTENSION_CAPABILITY_ARTIFACTS_READ,
+                        user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
+                    )
+                    if changed:
+                        return {"ok": False, "reason": changed, "error": changed}
+                    return {"ok": True, "schema": self.artifact_read_api_version, **item, "content": raw}
                 return {
                     "ok": True,
                     "schema": self.artifact_read_api_version,
@@ -2393,6 +2532,7 @@ class UnifiedCompanionExtensionAPI:
         # 4. Idempotency deduplication before invoking any gate or schedule write.
         prev_cid = self._extension_bus.proactive_signals.lookup_duplicate(
             user_id=req_user,
+            origin_key=origin_key,
             source_plugin=src_plugin,
             idempotency_key=idem,
             now=now_ts,
@@ -2421,7 +2561,8 @@ class UnifiedCompanionExtensionAPI:
             except Exception:
                 pass
 
-        if self._extension_bus.is_external_busy(user_id=req_user, role_id=resolved_role_id, now=now_ts):
+        if self._extension_bus.is_external_busy(user_id=req_user, role_id=resolved_role_id,
+                                                window_id=origin_key, now=now_ts):
             return _deny("external_activity_busy")
 
         try:
@@ -2489,6 +2630,16 @@ class UnifiedCompanionExtensionAPI:
         }
         if req_contact:
             signal_doc["reply_to_contact_id"] = req_contact
+        if authorization_version:
+            if self._proactive_window(extension_id, origin_key, authorization_version) != authorization_version:
+                return _deny("authorization_changed")
+            signal_doc["_authorization_version"] = authorization_version
+        previous = self._extension_bus.proactive_signals.lookup_duplicate(
+            user_id=req_user, origin_key=origin_key, source_plugin=src_plugin,
+            idempotency_key=idem, now=now_ts,
+        )
+        if previous is not None:
+            return _deny("duplicate_idempotency_key", deduplicated=True, contact_id=previous)
         queued = bool(enqueue_fn(signal_doc, context=context, now=now))
         if not queued:
             return _deny("duplicate_or_rejected")
@@ -2521,7 +2672,7 @@ class UnifiedCompanionExtensionAPI:
             "user_explicit": False,
         }
 
-    # CEP v2: companion.game-session.v1
+    # CEP v2: companion.role-public-identity.v1
     async def get_role_public_identity(
         self,
         user_id: str = "",
@@ -2550,7 +2701,7 @@ class UnifiedCompanionExtensionAPI:
                 "avatar_url": "",
             }
 
-        resolved, err = self._resolve_cep_v2_target(
+        request = dict(
             extension_id=extension_id,
             extension_token=extension_token,
             authorization_version=authorization_version,
@@ -2562,6 +2713,7 @@ class UnifiedCompanionExtensionAPI:
             platform_id=platform_id,
             scope="private",
         )
+        resolved, err = self._resolve_cep_v2_target(**request)
         if err is not None or resolved is None or resolved.get("context") is None:
             return _empty(err or "target_not_found")
 
@@ -2578,7 +2730,11 @@ class UnifiedCompanionExtensionAPI:
             persona_name = persona_ids[0] if persona_ids else display_name
 
             avatar_url = ""
-            if runtime is not None:
+            avatar = {}
+            if resolved.get("authorization_version"):
+                avatar = public_avatar(runtime, target)
+            elif runtime is not None:
+                # The legacy URL is keyed by role alone and cannot identify a managed window.
                 try:
                     row = runtime.read_one(
                         "SELECT value FROM runtime_metadata WHERE key = ?",
@@ -2599,15 +2755,43 @@ class UnifiedCompanionExtensionAPI:
                 "persona_name": str(persona_name)[:80],
                 "avatar_url": avatar_url,
                 "ui_theme": read_cottage_ui_theme(self.controller),
+                **avatar,
             }
 
         out = await asyncio.to_thread(_resolve_sync)
-        return out if isinstance(out, dict) else _empty("target_not_found")
+        current, err = self._resolve_cep_v2_target(**request)
+        if err is not None or current is None:
+            return _empty(err or "authorization_changed")
+        keys = ("user_id", "account_id", "role_id", "window_id", "scope_key", "authorization_version")
+        if current["runtime"] is not runtime or any(current.get(key) != resolved.get(key) for key in keys):
+            return _empty("authorization_changed")
+        return out
 
     def close_extensions(self):
+        self._scene_replies.clear()
         self._extension_bus.close()
 
+    async def extension_scene_whisper(
+        self, *, text: str, request_id: str, scene_hint: str = "", scope: str = "private",
+        sync_to_chat: bool = False, extra=None, extension_id: str, extension_token: str,
+        authorization_version: str, user_id: str, account_id: str, role_id: str, window_id: str,
+    ):
+        """A CEP client can narrow the target, never supply a persona, model, or delivery route."""
+        from .extension_chat import ExtensionSceneChat
+
+        auth = dict(extension_id=extension_id, extension_token=extension_token,
+                    authorization_version=authorization_version, user_id=user_id,
+                    account_id=account_id, role_id=role_id, window_id=window_id)
+        return await ExtensionSceneChat(self, auth, sync=sync_to_chat).reply(request_id, text, scene_hint, scope)
+
     async def companion_whisper(
+        self, *, user_id: str = "", text: str = "", scene_hint: str = "", scope: str = "private",
+        sync_to_chat: bool = False, role_id: str = "", extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self._whisper(user_id=user_id, text=text, scene_hint=scene_hint, scope=scope,
+                                   sync_to_chat=sync_to_chat, role_id=role_id, extra=extra)
+
+    async def _whisper(
         self,
         *,
         user_id: str = "",
@@ -2617,6 +2801,7 @@ class UnifiedCompanionExtensionAPI:
         sync_to_chat: bool = False,
         role_id: str = "",
         extra: dict[str, Any] | None = None,
+        authorized=None,
     ) -> dict[str, Any]:
         """Generic persona-preserving whisper entrypoint independent of optional modules."""
         import asyncio
@@ -2735,7 +2920,10 @@ class UnifiedCompanionExtensionAPI:
             resolved_session = None
             resolved_app = None
             resolved_ctx = None
-            if normalized_user:
+            if authorized is not None:
+                bound = authorized()
+                resolved_session, resolved_app, resolved_ctx = bound["session"], bound["application"], bound["context"]
+            elif normalized_user:
                 try:
                     resolved = self._mobile_together._target_context(normalized_user)
                 except Exception:
@@ -2748,7 +2936,8 @@ class UnifiedCompanionExtensionAPI:
                 candidate_target = getattr(getattr(candidate_session, "profile", None), "target", None)
                 if candidate_app is not None and candidate_target is not None:
                     target_role = getattr(getattr(getattr(candidate_target, "role_binding", None), "role", None), "subject_id", "")
-                    if not normalized_role or target_role == normalized_role:
+                    if ((not normalized_role or target_role == normalized_role)
+                            and (not normalized_user or self._context_user_id(candidate_target) == normalized_user)):
                         resolved_session, resolved_app, resolved_ctx = candidate_session, candidate_app, candidate_target
             if resolved_ctx is None or resolved_app is None:
                 return None
@@ -2817,6 +3006,8 @@ class UnifiedCompanionExtensionAPI:
                 if isinstance(guarded, dict):
                     persona_prompt = str(guarded.get("prompt") or "").strip()
             except Exception:
+                if authorized is not None:
+                    return {**empty_result, "reason": "authorization_changed"}
                 persona_prompt = ""
         if not persona_prompt:
             persona_prompt = fallback_persona
@@ -2835,6 +3026,8 @@ class UnifiedCompanionExtensionAPI:
                 origin = ""
         if not origin and platform and session_id:
             origin = f"{platform}:FriendMessage:{session_id}"
+        if authorized is not None:
+            origin = authorized()["session_id"]
 
         provider = extra_map.get("provider")
         if provider is None and host is not None:
@@ -2881,6 +3074,8 @@ class UnifiedCompanionExtensionAPI:
             sections.append("场景提示：" + clean_hint)
         system_prompt = "\n\n".join(part for part in sections if part)
 
+        if authorized is not None:
+            authorized()
         try:
             call_result = text_chat(prompt=clean_text, system_prompt=system_prompt, contexts=[])
             if inspect.isawaitable(call_result):
@@ -3158,6 +3353,54 @@ class UnifiedCompanionExtensionAPI:
     async def record_reality_touch_output(self, user_id, text, **kwargs):
         return await self._reality_delivery.record(user_id, text, **kwargs)
 
+    async def record_mobile_input(self, **kwargs):
+        return await self._reality_delivery.record_mobile_input(**kwargs)
+
+    async def publish_mobile_moment(self, payload):
+        """Only a registered, currently authorised subscriber may see a requested map pin."""
+        if (getattr(self.controller, "_terminated", False)
+                or not isinstance(payload, dict)
+                or payload.get("pin_to_map") is not True
+                or not payload.get("window_id")):
+            return {"results": [], "merged": {}}
+        tokens = self._mobile_subscribers("moment.created", payload, EXTENSION_CAPABILITY_ARTIFACTS_READ)
+        if not tokens:
+            return {"results": [], "merged": {}}
+        return await self._extension_bus.events.emit("moment.created", payload, _only_tokens=tokens)
+
+    def publish_mobile_device_context(self, payload):
+        if getattr(self.controller, "_terminated", False) or not isinstance(payload, dict):
+            return
+        topic = "device.context_updated"
+        tokens = self._mobile_subscribers(topic, payload, EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ)
+        if tokens:
+            self._extension_bus.events.emit_nowait(topic, payload, _only_tokens=tokens)
+
+    def _mobile_subscribers(self, topic, payload, permission):
+        if getattr(self.controller, "_terminated", False) or not isinstance(payload, dict):
+            return frozenset()
+        scope = payload.get("scope")
+        scope_kind = payload.get("scope_kind")
+        if (scope not in (None, "", "private")) or (scope_kind not in (None, "", "private")):
+            return frozenset()
+        window_id = payload.get("window_id")
+        user_id = payload.get("user_id")
+        if not isinstance(window_id, str) or not window_id or not isinstance(user_id, str) or not user_id:
+            return frozenset()
+        bus = self._extension_bus
+        tokens = set()
+        for sub in bus.events._active_subscribers(topic):
+            entry, _ = bus.extensions._active_entry(sub.subscriber_id)
+            if entry is None or entry.plugin is None:
+                continue
+            try:
+                _, grant = WindowGrants(self).resolve(entry, window_id=window_id, user_id=user_id)
+            except TaskError:
+                continue
+            if permission in grant["capabilities"] and grant.get("window_id") == window_id:
+                tokens.add(sub.token)
+        return frozenset(tokens)
+
     def get_reality_touch_cron_manager(self):
         return self._reality_context.cron()
 
@@ -3176,6 +3419,14 @@ class UnifiedCompanionExtensionAPI:
 
     def mobile_target_context(self, user_id):
         return self._mobile_together._target_context(user_id)
+
+    def mobile_memory_summary_state(self):
+        from .memory_linkage import mobile_summary_state
+        return mobile_summary_state(self.controller)
+
+    async def mobile_memory_summary(self, session_token):
+        from .memory_linkage import mobile_summary
+        return await mobile_summary(self, session_token)
 
     def mobile_pairing_candidates(self):
         return self._mobile_together.pairing_candidates()
@@ -3224,6 +3475,9 @@ class UnifiedCompanionExtensionAPI:
         return {
             "schema": "companion.reality-mobile-context.v1",
             "user_id": user_id.strip(),
+            "role_id": self._context_role_id(context),
+            "account_id": scope.account_id,
+            "persona_id": bound_persona(self, _session, scope.bot_id, self._context_role_id(context)),
             "context_key": getattr(context, "key", ""),
             "scope_key": getattr(scope, "key", ""),
             "subject_ref": f"{getattr(subject.kind, 'value', 'subject')}:{subject.subject_id}",
@@ -3317,6 +3571,10 @@ class UnifiedCompanionExtensionAPI:
         """Publish the formal memory-page descriptor without host internals."""
         return self._memory_page.capabilities()
 
+    def get_memory_page_local_date(self, *, target_plugin_id):
+        """Return the memory calendar's current day without exporting a snapshot."""
+        return self._memory_page.local_date(target_plugin_id=target_plugin_id)
+
     async def export_memory_page_snapshot(self, *, target_plugin_id="", selected_date=""):
         return await self._memory_page.export_snapshot(
             target_plugin_id=target_plugin_id, selected_date=selected_date)
@@ -3383,6 +3641,10 @@ class UnifiedCompanionExtensionAPI:
                 reality = getattr(self.controller, "reality_extension", None)
             snap_fn = getattr(reality, "mobile_device_context_snapshot", None)
             if callable(snap_fn):
+                if authorization_version:
+                    active = getattr(reality, "_mobile_has_active_session_for_user", None)
+                    if callable(active) and not active(resolved_uid, window_id=resolved["window_id"]):
+                        return _deny("no_active_device")
                 res = snap_fn(user_id=resolved_uid)
                 if isinstance(res, dict):
                     if res.get("available"):
@@ -3406,6 +3668,7 @@ class UnifiedCompanionExtensionAPI:
             "external_proactive": self.external_proactive_api_version,
             "game_session": self.game_session_api_version,
             "artifact_read": self.artifact_read_api_version,
+            "role_activities": self.role_activity_api_version,
         }
         legacy_primitives = [
             "context_providers",
@@ -3435,16 +3698,30 @@ class UnifiedCompanionExtensionAPI:
                 "register_rollback_extras",
                 "context_provider_stability",
                 "register_extension",
+                "get_extension_target",
+                "push_extension_mobile_event",
+                "authorize_extension_memory_target",
+                "get_extension_role_snapshot",
+                "extension_scene_whisper",
+                "list_role_activities",
+                "unregister_extension",
                 "negotiate_cep",
                 "record_external_album_image",
                 "submit_extension_media_moment",
+                "dispatch_extension_media_moment",
                 "sync_room_state",
                 "put_external_state",
+                "clear_external_state",
+                "list_external_states",
                 "begin_activity_lease",
                 "record_external_afterglow",
                 "read_extension_artifact",
+                "list_extension_artifacts",
+                "submit_extension_image",
+                "get_extension_image_status",
                 "get_device_context",
                 "submit_proactive_signal",
+                "get_proactive_contact_status",
                 "register_proactive_ability",
                 "get_role_public_identity",
             ],
@@ -3524,7 +3801,8 @@ class UnifiedCompanionExtensionAPI:
                 raw_bytes = base64.b64decode(b64, validate=True)
             except Exception:
                 return {"ok": False, "error": "invalid_image_base64", "reason": "invalid_image_base64"}
-        if raw_bytes is None and isinstance(payload.get("image_path"), str) and payload["image_path"].strip():
+        if (raw_bytes is None and not authorization_version
+                and isinstance(payload.get("image_path"), str) and payload["image_path"].strip()):
             try:
                 img_path = Path(payload["image_path"].strip())
                 if img_path.is_file() and img_path.stat().st_size <= 20 * 1024 * 1024:
@@ -3538,7 +3816,7 @@ class UnifiedCompanionExtensionAPI:
         if not origin_key or ":" in origin_key:
             return {"ok": False, "error": "invalid_origin_key", "reason": "invalid_origin_key"}
         try:
-            extra_keys = allowed_origin_keys(runtime, target_ctx)
+            extra_keys = () if authorization_version else allowed_origin_keys(runtime, target_ctx)
         except Exception:
             extra_keys = ()
         try:
@@ -3554,10 +3832,17 @@ class UnifiedCompanionExtensionAPI:
                 source_plugin=src_plugin,
                 extra_origin_keys=extra_keys,
             )
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "invalid_image", "reason": "invalid_image"}
         except Exception as error:
-            msg = str(error)[:160]
-            return {"ok": False, "error": msg, "reason": msg}
-        return {"ok": True, **result}
+            logger.warning("[CEP v2] Album save failed (%s)", type(error).__name__)
+            return {"ok": False, "error": "album_unavailable", "reason": "album_unavailable"}
+        recorded = result["status"] == "recorded"
+        duplicate = result["status"] == "duplicate"
+        if authorization_version:
+            result.pop("key", None)
+        return {"ok": recorded or duplicate, "recorded": recorded,
+                "deduplicated": duplicate, **result}
 
     def _prepare_media_moment(
         self,
@@ -3857,12 +4142,11 @@ class UnifiedCompanionExtensionAPI:
             return {"ok": False, "error": code, "reason": code}
         app = resolved["application"]
         runtime = resolved["runtime"]
-        target_ctx = resolved["context"]
-
         target_role_id = resolved["role_id"]
         if not target_role_id:
             return {"ok": False, "error": "role_not_found", "reason": "role_not_found"}
-        meta_key = f"extension.room-sync.v1:{target_role_id}"
+        meta_key = (f"extension.room-sync.window.v1:{resolved['window_id']}" if authorization_version
+                    else f"extension.room-sync.v1:{target_role_id}")
         current: dict[str, Any] = {
             "schema": "companion.room-sync.v1",
             "role_id": target_role_id,
@@ -3892,7 +4176,9 @@ class UnifiedCompanionExtensionAPI:
         if src_err is not None:
             return {"ok": False, "error": src_err, "reason": src_err}
         expected_rev = payload.get("expected_revision")
-        if expected_rev is not None and (type(expected_rev) is not int or expected_rev != current.get("revision", 0)):
+        if (authorization_version or expected_rev is not None) and (
+            type(expected_rev) is not int or expected_rev != current.get("revision", 0)
+        ):
             return {"ok": False, "error": "revision_conflict", "reason": "revision_conflict", "state": current}
 
         now = (
@@ -3923,6 +4209,17 @@ class UnifiedCompanionExtensionAPI:
         if len(encoded.encode("utf-8")) > 65536:
             return {"ok": False, "error": "room_state_too_large", "reason": "room_state_too_large"}
         with runtime.transaction() as conn:
+            stored = conn.execute("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,)).fetchone()
+            if (stored["value"] if stored else None) != (row["value"] if row else None):
+                return {"ok": False, "error": "revision_conflict", "reason": "revision_conflict"}
+            if authorization_version:
+                _, error = self._resolve_cep_v2_target(
+                    extension_id=extension_id, extension_token=extension_token,
+                    authorization_version=authorization_version, capability=EXTENSION_CAPABILITY_ROOM_SYNC,
+                    user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id,
+                )
+                if error:
+                    return {"ok": False, "error": error, "reason": error}
             conn.execute(
                 "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -3930,6 +4227,9 @@ class UnifiedCompanionExtensionAPI:
             )
         self.emit_event_nowait(
             "room.state_synced",
+            {"revision": updated["revision"], "source_plugin": src_plugin,
+             "scope": "private", "window_id": resolved["window_id"]}
+            if authorization_version else
             {
                 "role_id": target_role_id,
                 "revision": updated["revision"],
@@ -4144,11 +4444,12 @@ class UnifiedCompanionExtensionAPI:
             return resolved_session, resolved_app, resolved_runtime, candidates[0]
         return resolved_session, resolved_app, resolved_runtime, None
 
-    def get_companion_snapshot(self, user_id="", role_id="", *, context=None, now=None):
+    def get_companion_snapshot(self, user_id="", role_id="", *, context=None, now=None, _calendar_status=None):
         """Expose read-only neutral companion life snapshot for optional CEP v1 extensions."""
         from datetime import datetime, timezone
         from companion_v2.role_work.state.continuity import continuity_snapshot
         from companion_v2.role_work.state.snapshot_projection import (
+            read_active_sleep_execution_projection,
             read_body_clock_projection,
             read_daily_outfit_projection,
             read_last_dream_projection,
@@ -4165,6 +4466,7 @@ class UnifiedCompanionExtensionAPI:
             "api_version": api_version,
             "lifecycle_state": "stopped" if terminated else "ready",
             "available": False,
+            "window_id": None,
             "role_id": None,
             "role_name": None,
             "ui_theme": None,
@@ -4175,6 +4477,11 @@ class UnifiedCompanionExtensionAPI:
             "weather": None,
             "daily_outfit": None,
             "body_clock": None,
+            "active_sleep_execution": None,
+            "is_sleeping": None,
+            "sleep_confirmed": False,
+            "sleep_status": None,
+            "planned_wake_at": None,
             "last_dream": None,
             "life_lease": None,
             "active_episode": None,
@@ -4209,6 +4516,7 @@ class UnifiedCompanionExtensionAPI:
             runtime,
             target_ctx,
             now=observed_at,
+            status=_calendar_status,
         )
         weather = read_local_weather_projection(
             app,
@@ -4219,14 +4527,22 @@ class UnifiedCompanionExtensionAPI:
         )
         daily_outfit = read_daily_outfit_projection(app, runtime, target_ctx, now=observed_at)
         body_clock = read_body_clock_projection(app, runtime, target_ctx, now=observed_at)
+        active_sleep_execution = read_active_sleep_execution_projection(app, runtime, target_ctx, now=observed_at)
+        sleep_confirmed = bool(active_sleep_execution.get("sleep_confirmed")) if active_sleep_execution is not None else False
+        is_sleeping = active_sleep_execution.get("resting") if sleep_confirmed else None
+        sleep_status = active_sleep_execution.get("state") if active_sleep_execution is not None else None
+        planned_wake_at = active_sleep_execution.get("planned_wake_at") if active_sleep_execution is not None else None
         last_dream = read_last_dream_projection(app, runtime, target_ctx, now=observed_at)
         timezone_policy = read_timezone_policy_projection(app, runtime, target_ctx)
         canonical_role_id = self._context_role_id(target_ctx) or None
+        canonical_window_id = self._context_window_id(target_ctx) or None
         role_name = self._resolve_role_display_name(runtime, target_ctx)
         ui_theme = read_cottage_ui_theme(self.controller)
 
         has_data = bool(
-            continuity.get("life_lease") is not None
+            # An authorized, complete empty day is an actionable calendar snapshot.
+            (_calendar_status is not None and _calendar_status.get("calendar_complete") is True)
+            or continuity.get("life_lease") is not None
             or continuity.get("active_episode") is not None
             or role_state is not None
             or active_calendar_item is not None
@@ -4234,6 +4550,7 @@ class UnifiedCompanionExtensionAPI:
             or weather is not None
             or daily_outfit is not None
             or body_clock is not None
+            or active_sleep_execution is not None
             or last_dream is not None
         )
         return {
@@ -4241,6 +4558,7 @@ class UnifiedCompanionExtensionAPI:
             "api_version": api_version,
             "lifecycle_state": "ready",
             "available": has_data,
+            "window_id": canonical_window_id,
             "role_id": canonical_role_id,
             "role_name": role_name,
             "ui_theme": ui_theme,
@@ -4251,6 +4569,11 @@ class UnifiedCompanionExtensionAPI:
             "weather": weather,
             "daily_outfit": daily_outfit,
             "body_clock": body_clock,
+            "active_sleep_execution": active_sleep_execution,
+            "is_sleeping": is_sleeping,
+            "sleep_confirmed": sleep_confirmed,
+            "sleep_status": sleep_status,
+            "planned_wake_at": planned_wake_at,
             "last_dream": last_dream,
             **continuity,
             "life_lease": continuity.get("life_lease"),

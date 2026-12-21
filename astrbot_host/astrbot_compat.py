@@ -473,7 +473,7 @@ class SessionOverridesCompat:
         return cls.PERSONA_ASTRBOT_PATH
 
     @classmethod
-    def decode_binding_or_legacy(cls, umo: str, raw: Any) -> dict[str, Any]:
+    def decode_binding_or_legacy(cls, umo: str, raw: Any, *, context: Any = None) -> dict[str, Any]:
         """Normalize either a 4.30 ``config_binding`` record or a 4.29 flat dict."""
         if raw is None:
             return {}
@@ -483,11 +483,11 @@ class SessionOverridesCompat:
             overrides = raw.get("overrides")
             if not isinstance(overrides, Mapping):
                 return {}
-            return cls.overrides_to_services(umo, overrides)
+            return cls.overrides_to_services(umo, overrides, context=context)
         return dict(raw)
 
     @classmethod
-    def overrides_to_services(cls, umo: str, overrides: Mapping[str, Any]) -> dict[str, Any]:
+    def overrides_to_services(cls, umo: str, overrides: Mapping[str, Any], *, context: Any = None) -> dict[str, Any]:
         services: dict[str, Any] = {}
         llm = overrides.get(cls.LLM_ENABLE_PATH)
         if type(llm) is bool:
@@ -499,9 +499,13 @@ class SessionOverridesCompat:
         if isinstance(blacklist, (list, tuple)):
             normalized = {str(item).strip() for item in blacklist if isinstance(item, str) and item.strip()}
             services["session_enabled"] = umo not in normalized
-        persona = overrides.get(cls.PERSONA_ASTRBOT_PATH)
-        if not (isinstance(persona, str) and persona):
-            persona = overrides.get(cls.PERSONA_EXTERNAL_PATH)
+        persona = None
+        if cls.PERSONA_ASTRBOT_PATH in overrides or cls.PERSONA_EXTERNAL_PATH in overrides:
+            if context is not None:
+                persona = overrides.get(cls.persona_override_path(context, umo))
+            else:
+                # Older callers may only supply the binding document.
+                persona = overrides.get(cls.PERSONA_ASTRBOT_PATH) or overrides.get(cls.PERSONA_EXTERNAL_PATH)
         if isinstance(persona, str) and persona:
             services["persona_id"] = persona
         return services
@@ -540,18 +544,20 @@ class SessionOverridesCompat:
         cls,
         umo: str,
         *,
+        context: Any = None,
         sp_client: Any = None,
         host_version: str | None = None,
     ) -> dict[str, Any]:
         sp_obj = sp_client if sp_client is not None else _host_sp()
         key = cls.binding_key() if cls.uses_config_binding(host_version=host_version) else cls.LEGACY_KEY
         raw = await sp_obj.get_async(scope="umo", scope_id=umo, key=key, default={})
-        return cls.decode_binding_or_legacy(umo, raw)
+        return cls.decode_binding_or_legacy(umo, raw, context=context)
 
     @classmethod
     async def warm_all(
         cls,
         *,
+        context: Any = None,
         sp_client: Any = None,
         host_version: str | None = None,
     ) -> list[tuple[str, dict[str, Any]]]:
@@ -566,7 +572,7 @@ class SessionOverridesCompat:
             if type(umo) is not str or not umo or not isinstance(val, Mapping):
                 continue
             try:
-                services = cls.decode_binding_or_legacy(umo, val)
+                services = cls.decode_binding_or_legacy(umo, val, context=context)
             except ValueError:
                 continue
             loaded.append((umo, services))
@@ -616,18 +622,8 @@ class SessionOverridesCompat:
             override_changes[cls.TTS_ENABLE_PATH] = bool(changes["tts_enabled"])
         if "persona_id" in changes:
             persona_path = cls.persona_override_path(context, umo)
-            other_path = (
-                cls.PERSONA_EXTERNAL_PATH
-                if persona_path == cls.PERSONA_ASTRBOT_PATH
-                else cls.PERSONA_ASTRBOT_PATH
-            )
-            if changes["persona_id"]:
-                override_changes[persona_path] = changes["persona_id"]
-                if other_path in existing_overrides:
-                    override_changes[other_path] = None
-            else:
-                override_changes[persona_path] = None
-                override_changes[other_path] = None
+            # Keep dormant overrides for a different engine untouched.
+            override_changes[persona_path] = changes["persona_id"] or None
         if "session_enabled" in changes:
             base_bl = cls._base_blacklist(context, umo)
             current_bl_raw = existing_overrides.get(cls.BLACKLIST_PATH)
@@ -673,7 +669,7 @@ class SessionOverridesCompat:
                 else:
                     await sp_obj.put_async(scope="umo", scope_id=umo, key=bkey, value=binding)
 
-        return cls.overrides_to_services(umo, updated_overrides)
+        return cls.overrides_to_services(umo, updated_overrides, context=context)
 
     @classmethod
     async def is_tts_enabled(

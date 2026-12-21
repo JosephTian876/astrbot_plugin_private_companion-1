@@ -80,7 +80,7 @@ def _dotted(mapping: Any, dotted: str) -> Any:
     return node
 
 
-def _locate_memory_companion(astrbot_context: Any) -> Any:
+def locate_memory_companion(astrbot_context: Any) -> Any:
     """Return the activated memory_companion star instance, or ``None``."""
     if astrbot_context is None:
         return None
@@ -150,7 +150,7 @@ def _plugin_config(star: Any) -> Mapping[str, Any] | None:
 def memory_companion_laya_status(astrbot_context: Any) -> dict[str, Any]:
     """Read-only memory_companion Laya gate summary; never raises."""
     try:
-        star = _locate_memory_companion(astrbot_context)
+        star = locate_memory_companion(astrbot_context)
         if star is None:
             return _empty_memory_companion()
         config = _plugin_config(star)

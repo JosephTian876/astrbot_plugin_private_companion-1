@@ -247,6 +247,13 @@
   align-items: end;
 }
 .state-weekly-fields label { min-width: 0; }
+.state-weekly-fields [data-weekly-input], #state-weekly-json {
+  scroll-margin-block: 4rem calc(8rem + env(safe-area-inset-bottom, 0px));
+}
+.state-weekly-fields [data-weekly-input]:focus-visible {
+  outline: 2px solid var(--t-accent);
+  outline-offset: 2px;
+}
 .state-weekly-fields input[type="checkbox"] { width: auto; align-self: flex-start; }
 .state-weekly-entry {
   min-width: 0;

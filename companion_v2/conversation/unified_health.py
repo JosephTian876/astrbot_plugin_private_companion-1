@@ -66,6 +66,9 @@ FORBIDDEN_IDENTITY_KEYS = frozenset({
     "account_id",
     "subject_id",
     "principal_id",
+    "persona_id",
+    "role_id",
+    "window_id",
 })
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
@@ -252,6 +255,15 @@ def validate_health_snapshot_request(payload: Any, *, now: datetime | None = Non
             rejected.append({"date": raw_date, "reason": "date_out_of_range"})
             continue
 
+        fields = item.get("update_fields")
+        if fields is not None:
+            if (not request_id or not isinstance(fields, list) or not 1 <= len(fields) <= 4
+                    or any(key not in ("steps", "sleep", "resting_hr", "workouts") for key in fields)
+                    or len(set(fields)) != len(fields)):
+                raise HealthSnapshotError("请选择本次需要更新的健康项目并附上请求编号", status=422)
+            item = {key: item.get(key) for key in fields}
+            if isinstance(item.get("sleep"), Mapping):
+                item["sleep"] = {"asleep_min": item["sleep"].get("asleep_min")}
         sleep = _validate_sleep(item.get("sleep"))
         raw_resting_hr = item.get("resting_hr")
         if raw_resting_hr is None and item.get("resting_heart_rate") is not None:
@@ -285,11 +297,12 @@ def validate_health_snapshot_request(payload: Any, *, now: datetime | None = Non
             rejected.append({"date": raw_date, "reason": "no_metrics"})
             continue
 
-        accepted_by_date[raw_date] = day_record
+        accepted_by_date.setdefault(raw_date, {}).update(day_record)
 
     return {
         "schema_version": HEALTH_SNAPSHOT_SCHEMA_VERSION,
         "request_id": request_id,
+        "patch": any(day.get("update_fields") is not None for day in raw_days),
         "source": source,
         "timezone": tz_name,
         "captured_at": round(captured_at, 3),
@@ -334,6 +347,12 @@ def project_daily_health_context(
         payload = row.get("payload")
         if not isinstance(payload, Mapping):
             continue
+        field_times = row.get("field_times")
+        if isinstance(field_times, Mapping):
+            payload = {k: v for k, v in payload.items() if k == "date" or
+                       -600 <= now_epoch - (_finite_number(field_times.get(k)) or cap) <= max(300, max_age_seconds)}
+            if len(payload) <= 1:
+                continue
         fresh.append({
             "source": _clean_text(row.get("source"), 40).lower() or "custom",
             "date": _clean_text(row.get("date"), 16),

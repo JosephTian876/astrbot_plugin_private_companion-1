@@ -707,7 +707,7 @@ class TaskSupervisor:
                                (encode(data), held, attempt["attempt_id"]))
 
     @outcome
-    def begin(self, claim: TaskClaim) -> TaskRecord:
+    def begin(self, claim: TaskClaim, *, ownership: WorkerOwnership | None = None) -> TaskRecord:
         with self.runtime.transaction():
             now = self._now()
             row, attempt = self._fenced(claim, now)
@@ -717,7 +717,8 @@ class TaskSupervisor:
             data = json.loads(attempt["record_json"])
             data["started_at"] = stamp(now)
             if self.worker_lifecycle is not None:
-                ownership = self.worker_lifecycle.capture()
+                if ownership is None:
+                    ownership = self.worker_lifecycle.capture()
                 if not isinstance(ownership, WorkerOwnership):
                     raise TypeError("host worker ownership must be a validated record")
                 data["worker_owner"] = asdict(ownership)

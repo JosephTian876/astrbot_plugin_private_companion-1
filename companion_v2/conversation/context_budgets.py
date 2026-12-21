@@ -113,6 +113,7 @@ class BudgetResolution:
     minimum: int
     hard_cap: int
     effective: int
+    default: int
     clamped: bool = False
     clamp_reason: str = ""
     clamp_reason_label: str = ""
@@ -128,6 +129,7 @@ class BudgetResolution:
             "label": self.label,
             "unit": self.unit,
             "configured": self.configured,
+            "default": self.default,
             "minimum": self.minimum,
             "hard_cap": self.hard_cap,
             "effective": self.effective,
@@ -178,6 +180,7 @@ def resolve_budget_value(
             label=label,
             unit=unit,
             configured=0,
+            default=fallback,
             minimum=minimum,
             hard_cap=hard_cap,
             effective=auto_eff,
@@ -221,6 +224,7 @@ def resolve_budget_value(
         label=label,
         unit=unit,
         configured=raw,
+        default=fallback,
         minimum=minimum,
         hard_cap=hard_cap,
         effective=effective,

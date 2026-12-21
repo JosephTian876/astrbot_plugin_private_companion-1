@@ -17,74 +17,14 @@ from time import perf_counter
 from typing import Any
 
 from companion_v2.conversation import private_closing
-try:
-    from companion_v2.conversation.group_view_rhythm import (
-        DEFAULT_WAIT_WATCH_SECONDS,
-        MAX_CONSECUTIVE_WAITS,
-        deterministic_view_draw,
-        regular_turn_budget,
-        resolve_talk_value,
-        view_probability,
-    )
-except ImportError:
-    from companion_v2.execution.models import digest as _rhythm_digest
-
-    _GROUP_TALK_VALUE_PRESETS = {
-        "off": 0.0,
-        "quiet": 0.15,
-        "normal": 0.35,
-        "active": 0.60,
-    }
-    DEFAULT_WAIT_WATCH_SECONDS = 12.0
-    MAX_CONSECUTIVE_WAITS = 3
-
-    def resolve_talk_value(raw: Any, *, default: float = 0.0) -> float:
-        def _clamp(value: float) -> float:
-            return max(0.0, min(1.0, value))
-
-        if raw is None or isinstance(raw, bool):
-            return _clamp(float(default))
-        if isinstance(raw, str):
-            key = raw.strip().lower()
-            if not key:
-                return _clamp(float(default))
-            if key in _GROUP_TALK_VALUE_PRESETS:
-                return _GROUP_TALK_VALUE_PRESETS[key]
-            try:
-                parsed = float(key)
-            except ValueError:
-                return _clamp(float(default))
-            return _clamp(parsed) if math.isfinite(parsed) else _clamp(float(default))
-        if isinstance(raw, (int, float)):
-            parsed = float(raw)
-            return _clamp(parsed) if math.isfinite(parsed) else _clamp(float(default))
-        return _clamp(float(default))
-
-    def view_probability(talk_value: Any) -> float:
-        v = resolve_talk_value(talk_value)
-        return round(v * v, 6)
-
-    def regular_turn_budget(talk_value: Any) -> int:
-        v = resolve_talk_value(talk_value)
-        if v <= 0.0:
-            return 0
-        cap = 8 if v < 0.5 else 16
-        return min(cap, max(1, math.ceil(16.0 * v)))
-
-    def deterministic_view_draw(
-        scope_key: str,
-        event_id: str,
-        probability: float,
-        *,
-        salt: str = "natural_view",
-    ) -> bool:
-        if probability <= 0.0:
-            return False
-        if probability >= 1.0:
-            return True
-        token = _rhythm_digest(["group-view-rhythm.v1", salt, str(scope_key), str(event_id)])
-        sample = int(token[:16], 16) / float(1 << 64)
-        return sample < probability
+from companion_v2.conversation.group_view_rhythm import (
+    DEFAULT_WAIT_WATCH_SECONDS,
+    MAX_CONSECUTIVE_WAITS,
+    deterministic_view_draw,
+    regular_turn_budget,
+    resolve_talk_value,
+    view_probability,
+)
 from companion_v2.conversation.multimodal_gate import evaluate_sticker_gate
 from companion_v2.conversation.private_closing import closing_categories
 from companion_v2.decision import LayaDecisionService, LayaSettingsStore
@@ -105,16 +45,11 @@ from companion_v2.decision.turn_intent_bundle import (
     parse_turn_intent_bundle,
     render_turn_intent_state,
 )
-try:
-    from companion_v2.expression.post_reply_sticker import (
-        DEFAULT_POST_REPLY_STICKER_MIN_SCORE,
-        DEFAULT_POST_REPLY_STICKER_PROBABILITY,
-        SUPPRESSED_TURN_POSTURES,
-    )
-except ImportError:
-    DEFAULT_POST_REPLY_STICKER_MIN_SCORE = 0.74
-    DEFAULT_POST_REPLY_STICKER_PROBABILITY = 0.38
-    SUPPRESSED_TURN_POSTURES = frozenset({"serious", "distressed", "hostile"})
+from companion_v2.expression.post_reply_sticker import (
+    DEFAULT_POST_REPLY_STICKER_MIN_SCORE,
+    DEFAULT_POST_REPLY_STICKER_PROBABILITY,
+    SUPPRESSED_TURN_POSTURES,
+)
 
 from .laya_client import LayaDecisionClient
 from .laya_manifest import memory_companion_laya_status

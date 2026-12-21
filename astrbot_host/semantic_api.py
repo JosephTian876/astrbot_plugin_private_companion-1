@@ -13,7 +13,7 @@ import threading
 from PIL import Image
 from astrbot.api.web import request
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES
-from companion_v2.execution.models import TaskContext, TaskError, require
+from companion_v2.execution.models import TaskContext, TaskError, digest, require
 from companion_v2.expression.reaction_dedup import (
     TOMBSTONE_REASONS,
     TOMBSTONE_TTL_MANUAL_DELETE,
@@ -308,10 +308,29 @@ class SemanticWebAPI:
                         result["catalog"][kind]["manually_disabled"] = max(0, counts.get("0", 0) - stats[2])
         return result
 
+    def _reaction_view(self, username, selection, context, owner, collection_filter):
+        # The catalog is shared across windows of one role, but a selection is not.
+        settings = self.controller.settings
+        route = (settings.target(selection["target_id"]).route_key if hasattr(settings, "all_targets")
+                 else context.scope.account_id)
+        return digest(["reaction-view.v1", username, owner, route, selection, collection_filter])
+
+    @staticmethod
+    def _delete_stamp(view, item):
+        return digest([view, item["id"], item["revision"], item.get("write_id"),
+                       item["enabled"], item["payload"].get("collection_state")])
+
     def _get_sync(self, query_map, username):
         selection = {key: query_map[key] for key in ("target_id", "role_id", "session_id", "global") if key in query_map}
         summary_only = query_map.get("summary") in ("1", "true")
         service, context = self.resolve(selection, username=username)
+        if "settings" in query_map:
+            if query_map["settings"] != "1" or set(query_map) != {"global", "settings"}:
+                raise ValueError("select the installation for settings")
+            snapshot = service.store.configuration_snapshot()
+            flags = {key: value for key, value in snapshot["values"].items() if type(value) is bool}
+            return {"settings": {"revision": snapshot["revision"], **flags},
+                    "override_fields": sorted(snapshot["explicit"].intersection(flags))}
         reaction_owner = self.role_reaction_owner(selection, service, context)
         if summary_only:
             cache_key = (reaction_owner or "", context.key if context is not None else "global")
@@ -352,6 +371,8 @@ class SemanticWebAPI:
                 page, next_after = service.store.list_recent_page(
                     owner, kind, after=query_map.get("after", ""), limit=24,
                     collection_filter=collection_filter if kind == "reaction" else "all")
+                if kind == "reaction":
+                    view = self._reaction_view(username, selection, context, owner, collection_filter)
                 with service.store.db() as db:
                     items = []
                     for item in page:
@@ -361,6 +382,7 @@ class SemanticWebAPI:
                             if result["model_binding"] else (owner, kind, item["id"], "", item["revision"])).fetchone()
                         public_item = self.public({**item, "vector_ready": vector is not None})
                         if kind == "reaction":
+                            public_item["delete_stamp"] = self._delete_stamp(view, item)
                             public_item["thumbnail_url"] = self.reaction_thumbnail(service, item)
                         items.append({**public_item,
                             "source_valid": service.slang.validate(item, context) if kind == "slang" else True})
@@ -372,7 +394,7 @@ class SemanticWebAPI:
         try:
             username = request.username
             query = request.query
-            if set(query.keys()) - {"target_id", "role_id", "session_id", "kind", "after", "id", "global", "collection_filter", "summary"} or any(len(query.getlist(k)) != 1 for k in query.keys()):
+            if set(query.keys()) - {"target_id", "role_id", "session_id", "kind", "after", "id", "global", "collection_filter", "summary", "settings"} or any(len(query.getlist(k)) != 1 for k in query.keys()):
                 raise ValueError("unexpected or duplicate fields")
             query_map = {key: query[key] for key in query.keys()}
             result = await asyncio.to_thread(self._get_sync, query_map, username)
@@ -402,14 +424,14 @@ class SemanticWebAPI:
             raise ValueError("JSON object required")
         action = data.get("action")
         action_box[0] = action
-        fields = {"configure": ("changes", "revision"), "import": ("content", "metadata", "allow_similar"), "analyze": ("id",),
+        fields = {"configure": ("changes", "revision", "reset"), "import": ("content", "metadata", "allow_similar"), "analyze": ("id",),
                   "edit": ("id", "kind", "revision", "values", "enabled"), "delete": ("id", "kind", "revision", "record_tombstone"),
                   "search": ("kind", "query"), "reindex": (),
                   "confirm_reaction": ("id", "revision"),
                   "reject_reaction": ("id", "revision"),
                   "batch_confirm_reactions": ("items", "ids", "all_awaiting"),
                   "batch_reject_reactions": ("items", "ids", "all_awaiting"),
-                  "batch_delete_reactions": ("items",),
+                  "batch_delete_reactions": ("items", "collection_filter"),
                   "reset_collection_failures": (),
                   "scan_reaction_duplicates": ("include_similar",),
                   "cleanup_reaction_duplicates": ("edit_token", "mode", "remove_awaiting_ids", "merge_pairs"),
@@ -572,6 +594,39 @@ class SemanticWebAPI:
             ids.append(item_id)
         return "ids", tuple(ids)
 
+    def _batch_delete_reactions_sync(self, service, owner, data, selection, context, username, validate):
+        rows, collection_filter = data.get("items"), data.get("collection_filter")
+        if (collection_filter not in ("enabled", "disabled", "all")
+                or type(rows) is not list or not 1 <= len(rows) <= 200):
+            raise ValueError("select 1 to 200 reactions from a catalog view")
+        targets = {}
+        for row in rows:
+            if (type(row) is not dict or set(row) != {"id", "revision", "delete_stamp"}
+                    or type(row["id"]) is not str or not 0 < len(row["id"]) <= 200 or row["id"] in targets
+                    or type(row["revision"]) is not int or row["revision"] < 1
+                    or type(row["delete_stamp"]) is not str or len(row["delete_stamp"]) != 64
+                    or not row["delete_stamp"].isascii()):
+                raise ValueError("invalid reaction deletion target")
+            targets[row["id"]] = row
+        view = self._reaction_view(username, selection, context, owner, collection_filter)
+
+        def check_view():
+            validate()
+            if self._reaction_view(username, selection, context, owner, collection_filter) != view:
+                raise TaskError("semantic_scope_changed", "target changed during this operation")
+
+        def matches(item, row):
+            return (row["revision"] == item["revision"]
+                    and hmac.compare_digest(row["delete_stamp"], self._delete_stamp(view, item)))
+
+        result = service.store.delete_reactions(
+            owner, targets, matches=matches, validate=check_view,
+            fingerprint_for=service.reactions.compute_item_fingerprint, now=service.reactions._now_timestamp())
+        with self._preview_cache_lock:
+            for item_id in result["deleted_ids"]:
+                self._preview_cache.pop((owner, item_id), None)
+        return result
+
     def _batch_confirm_reactions_sync(self, service, owner, data, validate):
         mode, targets = self._parse_batch_targets(data)
         validate()
@@ -671,61 +726,6 @@ class SemanticWebAPI:
             "rejected_count": len(rejected_ids),
             "conflicts": conflicts,
             "missing": missing,
-        }
-
-    def _batch_delete_reactions_sync(self, service, owner, data, validate):
-        mode, targets = self._parse_batch_targets(data)
-        if mode != "items":
-            raise ValueError("batch deletion requires versioned items")
-        validate()
-        deleted_ids, conflicts, missing, failed, tombstone_failed = [], [], [], [], []
-        for item_id, revision in targets:
-            try:
-                item = service.store.get(owner, "reaction", item_id)
-            except TaskError as error:
-                if error.code == "semantic_item_missing":
-                    missing.append(item_id)
-                    continue
-                raise
-            except sqlite3.Error:
-                failed.append(item_id)
-                continue
-            if item["revision"] != revision:
-                conflicts.append(item_id)
-                continue
-            fingerprint = service.reactions.compute_item_fingerprint(item)
-            try:
-                service.store.delete(owner, "reaction", item_id, expected=revision)
-            except TaskError as error:
-                if error.code == "semantic_conflict":
-                    conflicts.append(item_id)
-                    continue
-                if error.code == "semantic_item_missing":
-                    missing.append(item_id)
-                    continue
-                raise
-            except sqlite3.Error:
-                failed.append(item_id)
-                continue
-            deleted_ids.append(item_id)
-            if fingerprint is not None:
-                try:
-                    service.store.put_reaction_tombstone(
-                        owner,
-                        fingerprint,
-                        reason="manual_delete",
-                        ttl_seconds=TOMBSTONE_TTL_MANUAL_DELETE,
-                        now=service.reactions._now_timestamp(),
-                    )
-                except sqlite3.Error:
-                    tombstone_failed.append(item_id)
-        return {
-            "deleted_ids": deleted_ids,
-            "deleted_count": len(deleted_ids),
-            "conflicts": conflicts,
-            "missing": missing,
-            "failed_ids": failed,
-            "tombstone_failed_ids": tombstone_failed,
         }
 
     @staticmethod
@@ -961,7 +961,7 @@ class SemanticWebAPI:
                 self._prepare_post_sync, raw, username, action_box
             )
             if action == "configure":
-                result = await service.configure(data["changes"], data["revision"])
+                result = await service.configure(data["changes"], data["revision"], reset=data.get("reset", ()))
                 await asyncio.to_thread(self.recheck, selection, service, context, username=username)
                 invalidate_perception_cache(self.controller, "semantic")
                 return self.response({"settings": result})
@@ -989,9 +989,12 @@ class SemanticWebAPI:
                                     "the selected group session has no verified member input")
                 raise TaskError("semantic_target_unavailable", "select a chat scope for semantic catalog data")
             owner = reaction_owner if is_reaction_action else service.owner(context)
-            validate = lambda: self.recheck(selection, service, context,
-                                            reaction_owner=reaction_owner if is_reaction_action else None,
-                                            username=username)
+
+            def validate():
+                self.recheck(selection, service, context,
+                             reaction_owner=reaction_owner if is_reaction_action else None,
+                             username=username)
+
             if action == "import":
                 result = await asyncio.to_thread(self._import_sync, service, owner, data)
             elif action == "analyze":
@@ -1007,7 +1010,8 @@ class SemanticWebAPI:
             elif action == "batch_reject_reactions":
                 result = await asyncio.to_thread(self._batch_reject_reactions_sync, service, owner, data, validate)
             elif action == "batch_delete_reactions":
-                result = await asyncio.to_thread(self._batch_delete_reactions_sync, service, owner, data, validate)
+                result = await asyncio.to_thread(self._batch_delete_reactions_sync, service, owner, data,
+                                                 selection, context, username, validate)
             elif action == "scan_reaction_duplicates":
                 result = await asyncio.to_thread(self._scan_reaction_duplicates_sync, service, owner, data, validate)
             elif action == "cleanup_reaction_duplicates":

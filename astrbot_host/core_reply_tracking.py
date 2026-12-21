@@ -150,6 +150,15 @@ def _is_core_delivery(event, state, *, streaming=False):
         return False
 
 
+def _attach_observers(event, state):
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if isinstance(core, dict) and callable(core.get("_notify_part")):
+        core["_group_part_observer"] = state.get("_observe_part")
+    event.send = state["_send_wrapper"]
+    if callable(state["_original_streaming"]):
+        event.send_streaming = state["_streaming_wrapper"]
+
+
 def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", mentioned=False, submit=None):
     """Attach after the authorization wrapper; bookkeeping never blocks a reply."""
     if not isinstance(prepared, Mapping):
@@ -200,7 +209,34 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
                 state["unknown_sends"] += 1
             _persist(state, "send_denied" if denied else "send_unknown")
 
+        def observe_part(stage, *, result=None, part=None):
+            # Only real host sends reach this hook. A completed generation can
+            # still have a late final bubble, deferred voice or tool attachment.
+            if stage == "started":
+                stream = state.get("_stream_observation")
+                if isinstance(stream, dict):
+                    stream["nested"] += 1
+                state["_close_after_part"] = state["completed"]
+                begin_send()
+                return
+            if stage == "returned":
+                send_returned(result, text=_extract_sent_text(part))
+            elif stage == "failed":
+                state["send_failed"] += 1
+                if state["send_state"] not in ("denied", "unknown"):
+                    state["send_state"] = "failed"
+                _persist(state, "send_failed")
+            elif stage in {"unknown", "denied"}:
+                send_failed()
+            if state.pop("_close_after_part", False) or stage == "finished":
+                finish_core_reply_tracking(event, log_completion=stage == "finished")
+
+        state["_observe_part"] = observe_part
+
         async def observed_call(original, args, kwargs):
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(core, dict) and core.get("_group_part_observer"):
+                return await original(*args, **kwargs)
             message = args[0] if args else kwargs.get("message")
             if not _is_core_delivery(event, state):
                 return await original(*args, **kwargs)
@@ -321,9 +357,7 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
         _dispatch(state, _record_admission)
     except Exception as error:
         logger.warning("[CompanionV2] 核心群回复准入记录暂不可用 error_type=%s", type(error).__name__)
-    event.send = state["_send_wrapper"]
-    if callable(state["_original_streaming"]):
-        event.send_streaming = state["_streaming_wrapper"]
+    _attach_observers(event, state)
     _log(state, "admitted")
     return state
 
@@ -340,7 +374,7 @@ def adopt_core_reply_tracking(event, *, admission, now, submit=None, prepared=No
         state["reason"] = group.get("reason") or state.get("reason", "")
         state["mentioned"] = bool(group.get("mentioned", state.get("mentioned", False)))
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-    if (isinstance(core, dict) and not core.get("send_attempts")
+    if (reopen and isinstance(core, dict) and not core.get("send_attempts")
             and not core.get("send_unknown")):
         state["completed"] = False
         state["send_state"] = "not_started"
@@ -348,12 +382,10 @@ def adopt_core_reply_tracking(event, *, admission, now, submit=None, prepared=No
         state["send_returns"] = 0
         state["unknown_sends"] = 0
         state["send_failed"] = 0
-        if reopen and not state["inflight"]:
+        if not state["inflight"]:
             state["inflight"] = True
             _persist(state, "inflight")
-    event.send = state["_send_wrapper"]
-    if callable(state["_original_streaming"]):
-        event.send_streaming = state["_streaming_wrapper"]
+    _attach_observers(event, state)
     return True
 
 
@@ -372,9 +404,7 @@ def activate_core_reply_tracking(event):
     state = event.get_extra(CORE_REPLY_TRACKING_EXTRA)
     if not isinstance(state, dict):
         return
-    event.send = state["_send_wrapper"]
-    if callable(state["_original_streaming"]):
-        event.send_streaming = state["_streaming_wrapper"]
+    _attach_observers(event, state)
 
 
 def observe_core_reply_tool_delivery(event, stage, result=None):

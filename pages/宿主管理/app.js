@@ -45,6 +45,10 @@
     host_configuration_changed: "运行配置已变化，请重新读取并保存角色映射。",
     host_store_in_use: "当前运行库已绑定其他实例，请核对实例与数据目录。",
     host_identity_conflict: "现有账号或窗口已绑定其他角色，请核对角色映射。",
+    account_session_changed: "此窗口的绑定已更新。请重新读取并核对后再保存。",
+    account_session_ambiguous: "多个账号对应同一会话来源，暂不能单独修改。请先核对账号归属。",
+    account_session_unavailable: "当前窗口详情不可用。请重新读取。",
+    account_session_persona_unmapped: "此人格还没有归入该账号的角色。请先保存角色映射。",
     host_identity_changed: "窗口所属账号或对象已变化，请重新读取角色映射。",
     host_persona_binding_changed: "窗口的人格绑定已变化，请刷新状态后重试。",
     host_installation_invalid: "运行实例标识无效，请检查插件的实例设置。",
@@ -866,6 +870,53 @@
     paintTopologySelection();
   }
 
+  async function confirmWindow(request) {
+    const answer = await bridge?.confirm?.(request);
+    if (typeof answer === "boolean") return answer;
+    const panel = $("session-manager");
+    return new Promise(resolve => {
+      const box = document.createElement("div");
+      box.className = "session-persona-confirm";
+      box.setAttribute("role", "alertdialog");
+      box.setAttribute("aria-label", request.title);
+      const body = document.createElement("p");
+      const lines = (request.details || []).flatMap(group => group.fields || []);
+      body.textContent = [request.title, request.message, ...lines].join("\n");
+      box.append(body);
+      for (const enabled of [false,true]) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "button " + (enabled ? "button-primary" : "button-quiet");
+        btn.textContent = enabled ? request.confirmText : "取消";
+        btn.addEventListener("click", () => {box.remove();resolve(enabled);}, {once:true});
+        box.append(btn);
+      }
+      panel.append(box);
+      box.querySelector("button").focus();
+    });
+  }
+
+  let sessionRead = 0;
+  const sessionEditor = window.CompanionWindowSettings?.create({
+    root: $("session-persona-editor"), directory: () => bindingConfig, api,
+    selection: () => topologySnapshot?.sessions.find(row => row.key === topologySelection),
+    locked: () => busy || bindingsDirty || groupTargetsDirty, confirm: confirmWindow, errorLabel: publicError,
+    reportDraft: state => bridge?.reportDraft?.(state),
+    refresh: async () => {
+      const ticket = ++sessionRead;
+      const response = await api("GET", accountApi);
+      if (ticket !== sessionRead || !bindingConfig) return null;
+      // A single-window edit must not repaint unrelated mapping or model drafts.
+      bindingConfig.discovered = response.discovered;
+      renderTopology();
+      return response;
+    },
+  });
+
+  window.CompanionWorkspaceTarget = (key,title) => window.CompanionWindowSettings?.locate(key, {title,
+    directory: bindingConfig, snapshot: topologySnapshot, select: selectTopologySession,
+    current: bridge?.getContext?.()?.selection,
+  });
   let windowLinkTargetId = "";
   function windowLinkFor(targetId) {
     return (bindingConfig?.window_links || []).find(link =>
@@ -874,7 +925,9 @@
   function renderWindowLink(item) {
     const panel = $("session-window-link");
     if (!panel) return;
-    const isPrivate = item.kind === "session" && item.scopeKind === "private";
+    const bound = bindingConfig?.sessions || [];
+    const isPrivate = item.kind === "session" && item.scopeKind === "private"
+      && bound.some(target => target.target_id === item.targetId && target.participant_id !== "*");
     panel.hidden = !isPrivate;
     if (!isPrivate) { windowLinkTargetId = ""; return; }
     const targetId = String(item.targetId || "");
@@ -886,17 +939,18 @@
     const save = $("window-link-save");
     const unlink = $("window-link-unlink");
     const state = $("window-link-state");
-    const aliases = (topologySnapshot?.sessions || []).filter(row => row.scopeKind === "private"
-      && String(row.targetId || "") !== targetId
-      && !((bindingConfig?.window_links || []).some(other => other.primary_target_id !== targetId
-        && (other.alias_target_ids || []).includes(row.targetId))));
+    const aliases = bound.filter(row => row.participant_id !== "*" && row.target_id !== targetId
+      && !(bindingConfig.window_links || []).some(other => other.primary_target_id !== targetId
+        && (other.primary_target_id === row.target_id || other.alias_target_ids.includes(row.target_id))));
     select.replaceChildren(...aliases.map(row => {
       const option = document.createElement("option");
-      option.value = row.targetId;
-      option.textContent = row.label;
+      option.value = row.target_id;
+      const existing = link?.alias_target_ids?.includes(row.target_id);
+      option.textContent = (existing ? "已连接 · " : "") + windowLabel(row.target_id);
       return option;
     }));
-    save.disabled = !aliases.length || busy;
+    mode.value = link?.mode || "role";
+    save.disabled = !aliases.length || busy || bindingsDirty || groupTargetsDirty;
     if (link) {
       const primary = topologySnapshot?.sessions.find(row => row.targetId === link.primary_target_id);
       const names = (link.alias_target_ids || []).map(alias =>
@@ -917,33 +971,50 @@
     save.hidden = Boolean(link && link.primary_target_id !== targetId);
     unlink.dataset.primaryTargetId = link?.primary_target_id || "";
   }
-  async function saveWindowLink() {
-    if (busy || !windowLinkTargetId) return;
-    const aliases = [...($("window-link-aliases")?.selectedOptions || [])].map(option => option.value);
-    const mode = $("window-link-mode")?.value || "role";
-    if (!aliases.length) { notice("请选择至少一个要合并的窗口。", "error"); return; }
-    setBusy(true);
-    try {
-      await api("POST", `${accountApi}/window-link`, {primary_target_id: windowLinkTargetId,
-        alias_target_ids: aliases, mode}, 60000);
-      await readBindingConfig();
-      try { await readStatus(); } catch { /* configuration is already saved */ }
-      notice(mode === "primary" ? "窗口已合并，回复和主动联系将由主窗口接管。" : "窗口已合并，只共享角色与记忆。", "success");
-    } catch (error) {
-      notice(`窗口合并未完成：${publicError(error)}`, "error");
-    } finally { setBusy(false); renderTopology(); }
+  function windowLabel(id) {
+    const target = topologySnapshot?.sessions.find(item => item.targetId === id);
+    if (target) return [target.accountLabel, target.label].filter(Boolean).join(" · ");
+    const raw = bindingConfig?.sessions?.find(item => item.target_id === id);
+    return raw ? `${accountChoiceLabel(raw)} · ${topologyScope(raw)}` : id;
   }
-  async function unlinkWindow() {
-    const primary = $("window-link-unlink")?.dataset.primaryTargetId;
-    if (busy || !primary) return;
+  async function changeWindowLink(unlink) {
+    if (busy || !windowLinkTargetId) return;
+    if (bindingsDirty || groupTargetsDirty) {
+      notice("请先处理未保存的账号映射或群目标。", "error");
+      return;
+    }
+    const active = windowLinkTargetId;
+    const selected = topologySelection;
+    const link = windowLinkFor(active);
+    const primary = link?.primary_target_id || active;
+    const token = bindingConfig?.window_link_token;
+    const aliases = active !== primary ? [active]
+      : [...$("window-link-aliases").selectedOptions].map(option => option.value);
+    if (unlink && !aliases.length && link?.alias_target_ids.length === 1) aliases.push(link.alias_target_ids[0]);
+    if (!aliases.length || (unlink && aliases.some(id => !link?.alias_target_ids.includes(id)))) {
+      notice(unlink ? "请先选择已连接且要解除的窗口。" : "请先选择要合并的窗口。", "error");
+      return;
+    }
+    const mode = $("window-link-mode").value || "role";
+    const approved = await confirmWindow({
+      title: unlink ? "解除选中窗口的连接？" : "连接选中的私聊窗口？",
+      message: unlink ? "只解除列出的连接。保留现有账号级人格映射，请另行核对旧的角色共享设置。"
+        : (mode === "primary" ? "由主窗口统一接收回复与主动联系。" : "使用主窗口的角色和记忆，回复仍回各自的窗口。"),
+      details: [{title:"主窗口", fields:[windowLabel(primary)]},
+        {title:unlink ? "解除连接" : "连接到主窗口", fields:aliases.map(windowLabel)}],
+      confirmText: unlink ? "确认解除" : "确认连接", danger:true,
+    });
+    if (!approved || busy || selected !== topologySelection || token !== bindingConfig?.window_link_token) return;
     setBusy(true);
     try {
-      await api("POST", `${accountApi}/window-unlink`, {primary_target_id: primary}, 60000);
+      const update = {primary_target_id:primary, alias_target_ids:aliases, edit_token:token};
+      if (!unlink) update.mode = mode;
+      await api("POST", `${accountApi}/window-${unlink ? "unlink" : "link"}`, update, 60000);
       await readBindingConfig();
-      try { await readStatus(); } catch { /* configuration is already saved */ }
-      notice("窗口合并已解除。", "success");
+      try { await readStatus(); } catch { /* The write receipt is authoritative. */ }
+      notice(unlink ? "已解除选中的窗口连接。账号级角色映射保持原样。" : "已连接选中的窗口。", "success");
     } catch (error) {
-      notice(`解除合并未完成：${publicError(error)}`, "error");
+      notice(`窗口连接未完成，${publicError(error)}`, "error");
     } finally { setBusy(false); renderTopology(); }
   }
 
@@ -952,6 +1023,7 @@
     const item = topologyItems(topologySnapshot || {accounts: [], roles: [], personas: [], sessions: []})
       .find((row) => row.key === topologySelection);
     panel.hidden = !item;
+    sessionEditor?.render();
     if (!item) return;
     $("session-manager-heading").textContent = topologyItemLabel(item);
     const pinButton = $("topology-pin-session");
@@ -2209,9 +2281,11 @@
     $("save-bindings").disabled = !valid || busy;
   }
   async function readBindingConfig() {
+    const ticket = ++sessionRead;
     try {
       directoryRead ||= api("GET", accountApi).finally(() => { directoryRead = null; });
-      renderBindingEditor(await directoryRead);
+      const response = await directoryRead;
+      if (ticket === sessionRead) renderBindingEditor(response);
     }
     catch (error) { $("directory-state").textContent = publicError(error); renderTopology(); }
   }
@@ -2454,6 +2528,7 @@
       bridge = window.AstrBotPluginPage;
       if (!bridge) throw new Error("AstrBot 页面桥未加载，请从已登录的插件管理页面打开本页。");
       await bridge.ready();
+      if (sessionEditor) bridge.registerDraftHandler?.({save:sessionEditor.save, discard:sessionEditor.discard});
       setBusy(true);
       await readStatus();
     } catch (error) {
@@ -2514,8 +2589,8 @@
     scheduleTopologyLinks();
   });
   $("topology-pin-session").addEventListener("click", toggleTopologyPin);
-  $("window-link-save")?.addEventListener("click", saveWindowLink);
-  $("window-link-unlink")?.addEventListener("click", unlinkWindow);
+  $("window-link-save")?.addEventListener("click", () => void changeWindowLink(false));
+  $("window-link-unlink")?.addEventListener("click", () => void changeWindowLink(true));
   $("close-session-manager").addEventListener("click", () => { topologySelection = null; paintTopologySelection(); });
   $("hide-unlinked-personas")?.addEventListener("change", () => {
     refreshPersonaVisibility();

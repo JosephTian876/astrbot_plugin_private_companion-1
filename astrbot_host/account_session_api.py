@@ -11,7 +11,7 @@ import logging
 from astrbot.api.web import request
 from astrbot.core import sp
 
-from companion_v2.adapters.astrbot.native import native_client_connected, native_platform_client, route_id
+from companion_v2.adapters.astrbot.native import bounded_native_lookup, native_client_connected, native_platform_client, route_id
 from companion_v2.execution.models import TaskError, digest
 from .management_identity import current_request_username, require_controller_management_operator
 from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 class AccountSessionWebAPI:
     def __init__(self, controller):
         self.controller = controller
+        self._session_updates = asyncio.Lock()
 
     def routes(self):
         return [(PREFIX, self.get, ["GET"], "Read account bindings and native session topology"),
@@ -104,6 +105,8 @@ class AccountSessionWebAPI:
         targets = deepcopy(section.get("targets", []))
         groups = deepcopy(section.get("group_targets", []))
         personas = deepcopy(section.get("personas", []))
+        configured_personas = personas
+        parsed = None
         try:
             # Reading through the same parser as the runtime keeps a persona that
             # is shared by several Bot accounts on one role id in the editor too.
@@ -122,6 +125,12 @@ class AccountSessionWebAPI:
         return {"mode": "multi", "enabled": enabled,
                 "accounts": list(accounts.values()), "personas": personas, "sessions": targets, "groups": groups,
                 "window_links": deepcopy(section.get("window_links", [])),
+                "window_link_token": self._link_token(section),
+                "binding_details": {
+                    "installation_id": getattr(parsed, "installation_key", section.get("installation_id", "")),
+                    "capabilities": list(getattr(parsed, "capabilities", section.get("capabilities")) or []),
+                    "personas": configured_personas,
+                },
                 "model": self._model_view()}
 
     async def _discovered(self):
@@ -233,93 +242,84 @@ class AccountSessionWebAPI:
         except OSError:
             return self._error("account_config_save_failed", "the role could not be saved")
 
-    async def link_window(self):
-        """Merge selected private windows under one primary window."""
+    @staticmethod
+    def _link_token(section):
+        return digest([section.get(name, []) for name in ("targets", "personas", "window_links")])
+
+    @classmethod
+    def _change_links(cls, expected, body, *, unlink):
+        candidate = deepcopy(expected)
+        section = candidate.setdefault("multi_host", {})
+        primary = body.get("primary_target_id")
+        selected = body.get("alias_target_ids")
+        allowed = {"primary_target_id", "alias_target_ids", "edit_token"}
+        if not unlink:
+            allowed.add("mode")
+        if set(body) - allowed or type(primary) is not str or not primary.strip():
+            raise TaskError("account_config_invalid", "select a primary window")
+        if "edit_token" in body and body["edit_token"] != cls._link_token(section):
+            raise TaskError("account_session_changed", "window assignments changed")
+        links = section.setdefault("window_links", [])
+        if not isinstance(links, list) or not all(isinstance(row, dict) for row in links):
+            raise TaskError("account_config_invalid", "invalid saved links")
+        matches = [link for link in links if link.get("primary_target_id") == primary]
+        if len(matches) > 1:
+            raise TaskError("account_session_ambiguous", "multiple groups share this primary")
+        current = matches[0] if matches else None
+        existing = list(current.get("alias_target_ids", ())) if current else []
+        if unlink and selected is None and len(existing) == 1:
+            selected = existing  # Older clients only sent the primary.
+        if (type(selected) is not list or not 1 <= len(selected) <= 128
+                or any(type(item) is not str or not item or item != item.strip() for item in selected)
+                or len(set(selected)) != len(selected) or primary in selected):
+            raise TaskError("account_config_invalid", "select exact private windows")
+        if unlink:
+            if current is None or not set(selected).issubset(existing):
+                raise TaskError("account_session_changed", "the selected link no longer exists")
+            remaining = [item for item in existing if item not in selected]
+            if remaining:
+                current["alias_target_ids"] = remaining
+            else:
+                links.remove(current)
+        else:
+            mode = body.get("mode")
+            if mode not in ("primary", "role"):
+                raise TaskError("account_config_invalid", "select a valid sharing mode")
+            for other in links:
+                if other is current:
+                    continue
+                taken = {other.get("primary_target_id"), *other.get("alias_target_ids", [])}
+                if primary in taken or taken.intersection(selected):
+                    raise TaskError("host_mappings_conflict", "detach the existing window link first")
+            if current and current.get("mode", "primary") != mode and not set(existing).issubset(selected):
+                raise TaskError("account_session_changed", "review all affected windows before changing mode")
+            # MultiSession resolves the primary role on capture. Rewriting an
+            # account's persona mapping here also changes unrelated windows.
+            if current is None:
+                current = {"primary_target_id": primary}
+                links.append(current)
+            current.update(mode=mode, alias_target_ids=list(dict.fromkeys([*existing, *selected])))
+        MultiHostSettings.parse(candidate)
+        return candidate, links
+
+    async def _edit_links(self, *, unlink):
         try:
             self._admin()
             body = await self._body()
-            if set(body) != {"primary_target_id", "alias_target_ids", "mode"}:
-                raise TaskError("account_config_invalid", "choose a primary window, at least one alias and a merge mode")
-            primary, aliases, mode = body["primary_target_id"], body["alias_target_ids"], body["mode"]
-            if (type(primary) is not str or not primary.strip() or type(aliases) is not list
-                    or not aliases or len(aliases) > 128 or mode not in ("role", "primary")):
-                raise TaskError("account_config_invalid", "choose a primary window, at least one alias and a merge mode")
-            aliases = sorted({str(item).strip() for item in aliases if type(item) is str and item.strip()})
-            if not aliases:
-                raise TaskError("account_config_invalid", "choose at least one alias window")
             expected = deepcopy(dict(self.controller.config))
-            candidate = deepcopy(expected)
-            section = candidate.setdefault("multi_host", {})
-            if mode == "role":
-                await self._share_window_roles(section, primary, aliases)
-            links = [row for row in section.get("window_links", []) if isinstance(row, dict)
-                     and row.get("primary_target_id") != primary
-                     and not (set(row.get("alias_target_ids") or []) & set(aliases))]
-            links.append({"primary_target_id": primary, "alias_target_ids": aliases, "mode": mode})
-            section["window_links"] = links
-            await asyncio.to_thread(MultiHostSettings.parse, candidate)
+            candidate, links = await asyncio.to_thread(self._change_links, expected, body, unlink=unlink)
             result = await self.controller.apply_bindings(candidate, expected_config=expected)
             return {"status": "ok", "data": {**result, "window_links": links}}
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
         except (ValueError, TypeError, KeyError):
-            return self._error("account_config_invalid", "the window merge could not be validated")
+            return self._error("account_config_invalid", "the window link could not be validated")
 
-    async def _share_window_roles(self, section, primary, aliases):
-        rows = {row.get("target_id"): row for row in await self.controller.session_topology.inventory()
-                if row.get("target_id")}
-        primary_row = rows.get(primary)
-        if primary_row is None or not primary_row.get("persona_id"):
-            raise TaskError("account_config_invalid", "the primary window has no resolved persona")
-        personas = [row for row in section.get("personas", []) if isinstance(row, dict)]
-        primary_bot = next((row.get("bot_id") for row in section.get("targets", [])
-                            if row.get("target_id") == primary), None)
-        primary_role = next((row.get("role_id") for row in personas
-                             if row.get("bot_id") == primary_bot
-                             and row.get("persona_id") == primary_row.get("persona_id")), None)
-        if not primary_role:
-            raise TaskError("account_config_invalid", "the primary window has no role mapping")
-        for alias in aliases:
-            alias_row = rows.get(alias)
-            alias_bot = next((row.get("bot_id") for row in section.get("targets", [])
-                              if row.get("target_id") == alias), None)
-            if alias_row is None or not alias_bot or not alias_row.get("persona_id"):
-                raise TaskError("account_config_invalid", "an alias window has no resolved persona")
-            mapping = next((row for row in personas
-                            if row.get("bot_id") == alias_bot
-                            and row.get("persona_id") == alias_row.get("persona_id")), None)
-            if mapping is None:
-                raise TaskError("account_config_invalid", "an alias window persona has no role mapping")
-            mapping["role_id"] = primary_role
-        section["personas"] = personas
+    async def link_window(self):
+        return await self._edit_links(unlink=False)
 
     async def unlink_window(self):
-        try:
-            self._admin()
-            body = await self._body()
-            if set(body) != {"primary_target_id"}:
-                raise TaskError("account_config_invalid", "choose the primary window to unmerge")
-            primary = body["primary_target_id"]
-            if type(primary) is not str or not primary.strip():
-                raise TaskError("account_config_invalid", "choose the primary window to unmerge")
-
-            def build_candidate():
-                expected = deepcopy(dict(self.controller.config))
-                candidate = deepcopy(expected)
-                section = candidate.setdefault("multi_host", {})
-                links = [row for row in section.get("window_links", []) if isinstance(row, dict)
-                         and row.get("primary_target_id") != primary]
-                section["window_links"] = links
-                MultiHostSettings.parse(candidate)
-                return expected, candidate, links
-
-            expected, candidate, links = await asyncio.to_thread(build_candidate)
-            result = await self.controller.apply_bindings(candidate, expected_config=expected)
-            return {"status": "ok", "data": {**result, "window_links": links}}
-        except (TaskError, HostControlError) as error:
-            return self._error(error.code, str(error))
-        except (ValueError, TypeError, KeyError):
-            return self._error("account_config_invalid", "the window merge could not be validated")
+        return await self._edit_links(unlink=True)
 
     @staticmethod
     def _error(code, reason):
@@ -333,7 +333,14 @@ class AccountSessionWebAPI:
         if len(raw) > 65536:
             raise TaskError("account_config_invalid", "configuration is too large")
         try:
-            data = json.loads(raw.decode("utf-8"))
+            def unique(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise TaskError("account_config_invalid", "duplicate account setting")
+                    result[key] = value
+                return result
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise TaskError("account_config_invalid", "configuration must be UTF-8 JSON") from error
         if type(data) is not dict:
@@ -344,51 +351,86 @@ class AccountSessionWebAPI:
         try:
             self._admin()
             body = await self._body()
-            if (set(body) - {"session_key", "llm_enabled", "tts_enabled", "session_enabled", "persona_id"}
-                    or len(body) < 2 or type(body.get("session_key")) is not str):
+            editable = {"llm_enabled", "tts_enabled", "session_enabled", "persona_id"}
+            if (set(body) - {"session_key", "edit_token", *editable} or not editable.intersection(body)
+                    or type(body.get("session_key")) is not str
+                    or ("edit_token" in body and (type(body["edit_token"]) is not str or not body["edit_token"]))):
                 raise TaskError("account_config_invalid", "select a native session and its settings")
             if any(field in body and type(body[field]) is not bool
                    for field in ("llm_enabled", "tts_enabled", "session_enabled")):
                 raise TaskError("account_config_invalid", "session switches must be booleans")
-            async with self.controller._control_lock:
-                if self.controller._terminated:
-                    raise TaskError("staging_host_terminated", "the plugin has stopped")
-                topology = self.controller.session_topology
-                context = self.controller.context
-                host_version = getattr(getattr(self.controller, "native_types", None), "version", None)
-            row = await topology.select(body["session_key"])
-            if row is None or not row["native"]:
-                raise TaskError("account_session_unavailable", "the selected native session is no longer available")
-            if "persona_id" in body:
-                from .persona_catalog import available_personas
-                persona = body["persona_id"]
-                if type(persona) is not str or persona not in ["", "[%None]", *await available_personas(context)]:
-                    raise TaskError("host_persona_unavailable", "select a currently loaded AstrBot persona")
-                if row["managed"] and persona:
-                    view = await asyncio.to_thread(self._view)
-                    if not any(
-                            item["bot_id"] == row["bot_id"] and item["persona_id"] == persona
-                            for item in view["personas"]):
-                        raise TaskError("account_session_persona_unmapped", "add this persona to the Bot bindings first")
-            umo = row["unified_msg_origin"]
-            changes = {
-                field: body[field]
-                for field in ("llm_enabled", "tts_enabled", "session_enabled", "persona_id")
-                if field in body
-            }
-            async with self.controller._control_lock:
-                if self.controller._terminated:
-                    raise TaskError("staging_host_terminated", "the plugin has stopped")
-            from .astrbot_compat import SessionOverridesCompat
-            services = await SessionOverridesCompat.write(
-                umo, changes, context=context, sp_client=sp, host_version=host_version,
-            )
-            remember_session_settings(umo, services)
-            return {"status": "ok", "data": {"saved": True, "requires_reload": False}}
+            async with self._session_updates:
+                return await self._save_session(body)
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
         except OSError:
             return self._error("account_config_save_failed", "the account settings could not be saved")
+
+    def _invalidate_window(self, topology, row, *, persona):
+        if persona:
+            topology.invalidate_persona_selection(row)
+        setup = getattr(self.controller, "_setup_api", None)
+        if setup is not None:
+            setup.invalidate_targets()
+
+    async def _save_session(self, body):
+        async with self.controller._control_lock:
+            if self.controller._terminated:
+                raise TaskError("staging_host_terminated", "the plugin has stopped")
+            topology = self.controller.session_topology
+            settings = getattr(self.controller, "settings", None)
+            context = self.controller.context
+            host_version = getattr(getattr(self.controller, "native_types", None), "version", None)
+        row = await topology.select(body["session_key"])
+        if row is None or not row["native"] or row.get("details_available") is False:
+            raise TaskError("account_session_unavailable", "the selected native session is no longer available")
+        if "edit_token" in body and body["edit_token"] != row.get("edit_token"):
+            raise TaskError("account_session_changed", "the selected native window has changed")
+        if "persona_id" in body:
+            from .persona_catalog import available_personas
+            persona = body["persona_id"]
+            if type(persona) is not str or persona not in ["", "[%None]", *await available_personas(context)]:
+                raise TaskError("host_persona_unavailable", "select a currently loaded AstrBot persona")
+            if row["managed"] and persona:
+                view = await asyncio.to_thread(self._view)
+                if not any(
+                        item["bot_id"] == row["bot_id"] and item["persona_id"] == persona
+                        for item in view["personas"]):
+                    raise TaskError("account_session_persona_unmapped", "add this persona to the Bot bindings first")
+        umo = row["unified_msg_origin"]
+        changes = {
+            field: body[field]
+            for field in ("llm_enabled", "tts_enabled", "session_enabled", "persona_id")
+            if field in body
+        }
+        from .astrbot_compat import SessionOverridesCompat
+        if "edit_token" in body:
+            current = await SessionOverridesCompat.read(
+                umo, context=context, sp_client=sp, host_version=host_version)
+            defaults = {"persona_id": "", "llm_enabled": True, "tts_enabled": True, "session_enabled": True}
+            for field in changes:
+                observed = row.get("persona_override" if field == "persona_id" else field, defaults[field])
+                if current.get(field, defaults[field]) != observed:
+                    remember_session_settings(umo, current)
+                    self._invalidate_window(topology, row, persona="persona_id" in changes)
+                    raise TaskError("account_session_changed", "session settings were updated elsewhere")
+            manager = getattr(context, "conversation_manager", None)
+            current_id = await bounded_native_lookup(manager.get_curr_conversation_id(umo), operation="conversation_verify")
+            if current_id != row.get("conversation_id"):
+                raise TaskError("account_session_changed", "the selected conversation changed")
+        async with self.controller._control_lock:
+            if self.controller._terminated:
+                raise TaskError("staging_host_terminated", "the plugin has stopped")
+            if (self.controller.session_topology is not topology
+                    or getattr(self.controller, "settings", None) is not settings):
+                raise TaskError("account_session_changed", "the host profile changed")
+            self._admin()
+        services = await SessionOverridesCompat.write(
+            umo, changes, context=context, sp_client=sp, host_version=host_version,
+        )
+        remember_session_settings(umo, services)
+        self._invalidate_window(topology, row, persona="persona_id" in changes)
+        return {"status": "ok", "data": {"saved": True, "requires_reload": False}}
 
     async def save_group_target(self):
         try:

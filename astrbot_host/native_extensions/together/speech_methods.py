@@ -165,7 +165,7 @@ class TogetherSpeechMethods:
             try:
                 candidate = getter(target)
             except Exception as exc:
-                logger.debug('[TogetherCompanion] 按 ID 查询 STT Provider 失败: id=%s error=%s', target[:80], exc)
+                logger.debug('[TogetherCompanion] 按 ID 查询 STT Provider 失败: id=%s error=%s', target[:80], type(exc).__name__)
                 candidate = None
             if candidate is not None and callable(getattr(candidate, 'get_text', None)):
                 return candidate
@@ -177,7 +177,7 @@ class TogetherSpeechMethods:
                         if callable(getattr(candidate, 'get_text', None)) and self._provider_stt_id(candidate) == target:
                             return candidate
                 except Exception as exc:
-                    logger.debug('[TogetherCompanion] 读取 STT Provider 列表失败: id=%s error=%s', target[:80], exc)
+                    logger.debug('[TogetherCompanion] 读取 STT Provider 列表失败: id=%s error=%s', target[:80], type(exc).__name__)
 
         warned = getattr(self, '_provider_warn_ids', None)
         if isinstance(warned, set) and target not in warned:
@@ -282,7 +282,7 @@ class TogetherSpeechMethods:
             now = controller.now() if callable(getattr(controller, 'now', None)) else None
             return together_voice_policy(application, context, now=now)
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 读取陪伴语音配置失败，回退默认 TTS 链路: %s', _single_line(exc, 160))
+            logger.debug('[TogetherCompanion] 读取陪伴语音配置失败，回退默认 TTS 链路: %s', type(exc).__name__)
             return None
 
     def _room_call_tts_language_setting(self, room: RoomSession | None) -> str:
@@ -543,7 +543,7 @@ class TogetherSpeechMethods:
             raise
         except Exception as exc:
             logger.warning('[TogetherCompanion] TTS 目标语种兜底转换失败，回退原文: room=%s target=%s error=%s',
-                           room.room_id[:10], target_lang, _single_line(exc, 160))
+                           room.room_id[:10], target_lang, type(exc).__name__)
         return source
 
     async def _correct_stt_and_reply(self, room: RoomSession, text: str, *, source: str, alternatives: list[str] | None=None, image_data_url: str='', utterance_id: str='', speaker_label: str='') -> None:
@@ -579,10 +579,10 @@ class TogetherSpeechMethods:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug('[TogetherCompanion] STT 文本校对失败，保留原始转写: %s', exc)
+            logger.debug('[TogetherCompanion] STT 文本校对失败，保留原始转写: %s', type(exc).__name__)
             return original
         if corrected != original:
-            logger.info('[TogetherCompanion] STT 已校对: source=%s raw=%s corrected=%s', source, _single_line(original, 160), _single_line(corrected, 160))
+            logger.info('[TogetherCompanion] STT 已校对: source=%s raw_chars=%d corrected_chars=%d', source, len(original), len(corrected))
         self._set_stt_correction_cache(cache_key, corrected)
         return corrected
 
@@ -755,19 +755,19 @@ class TogetherSpeechMethods:
         try:
             await self._invoke_extension(self._live_native_api(), 'push_subtitle', text, source=source)
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 直播字幕联动失败: %s', exc)
+            logger.debug('[TogetherCompanion] 直播字幕联动失败: %s', type(exc).__name__)
 
     async def _start_live_mouth_sync(self, room: RoomSession, audio_path: Path) -> None:
         try:
             await self._invoke_extension(self._live_native_api(), 'start_mouth_sync', str(audio_path), source=f'together:{room.room_id}')
         except Exception as exc:
-            logger.debug('[TogetherCompanion] Live2D 嘴型联动失败: %s', exc)
+            logger.debug('[TogetherCompanion] Live2D 嘴型联动失败: %s', type(exc).__name__)
 
     async def _stop_live_mouth_sync(self, room: RoomSession) -> None:
         try:
             await self._invoke_extension(self._live_native_api(), 'stop_mouth_sync', source=f'together:{room.room_id}')
         except Exception as exc:
-            logger.debug('[TogetherCompanion] 停止 Live2D 嘴型联动失败: %s', exc)
+            logger.debug('[TogetherCompanion] 停止 Live2D 嘴型联动失败: %s', type(exc).__name__)
 
     def _decode_audio_payload(self, payload: dict[str, Any]) -> tuple[bytes, str]:
         encoded = str(payload.get('data') or '')

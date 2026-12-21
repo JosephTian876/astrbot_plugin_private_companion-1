@@ -100,14 +100,24 @@ class MemoryTools:
             for action, (_, required, optional) in ACTIONS.items())
 
     def catalog_for(self, context):
+        try:
+            self.memory.writer.access.check(context)
+        except TaskError:
+            return ()
+        checked_permissions: dict[str, bool] = {}
         available = []
         for tool in self.catalog:
-            try:
-                self.memory.writer.access.check(context)
-                self.memory.writer.access.check(context, ACTIONS[tool.action][0])
-            except TaskError:
-                continue
-            available.append(tool)
+            permission = ACTIONS[tool.action][0]
+            allowed = checked_permissions.get(permission)
+            if allowed is None:
+                try:
+                    self.memory.writer.access.check(context, permission)
+                    allowed = True
+                except TaskError:
+                    allowed = False
+                checked_permissions[permission] = allowed
+            if allowed:
+                available.append(tool)
         return tuple(available)
 
     def execute(self, context, batch_id, call_id, action, arguments, *, prepared=None):

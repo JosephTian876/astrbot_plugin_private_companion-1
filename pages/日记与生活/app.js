@@ -2,7 +2,7 @@
 (() => {
   const $ = id => document.getElementById(id);
   const node = (tag, text, cls) => { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; };
-  const names = { planned: "待开始", active: "进行中", paused: "已暂停", completed: "已完成", complete: "已完成", cancelled: "已取消", deleted: "已删除", absent: "尚未书写", written: "正文已保存", succeeded: "成功", failed: "失败", unknown: "结果未知", accepted: "已接纳", uncertain: "结果未知", running: "运行中", new: "尚未启动", stopped: "已停止", draining: "正在停止" };
+  const names = { planned: "待开始", active: "进行中", paused: "已暂停", completed: "已完成", complete: "已完成", cancelled: "已取消", deleted: "已删除", absent: "尚未书写", written: "正文已保存", succeeded: "成功", failed: "失败", unknown: "结果未知", accepted: "已受理", disabled: "已停用", uncertain: "结果未知", running: "运行中", new: "尚未启动", stopped: "已停止", draining: "正在停止" };
   const errors = { dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开本页面。", staging_not_initialized: "角色数据尚未就绪，请在「账号与会话」保存角色映射；已保存可重新读取状态。",
     host_not_running: "请先启动当前 V2 配置。", life_not_bound: "请先启动当前 V2 配置，以载入原角色。", authorization_revoked: "执行权限已关闭或撤销，请确认生活日程设置。",
     authorization_missing: "请先启用生活日程与执行权限。", life_view_stale: "记录或权限已经变化，请刷新后重新确认。", life_reading_unresolved: "原阅读结果尚未确定，不能重复调用。",
@@ -15,6 +15,11 @@
     journal_context_mismatch_task_origin: "原任务的角色或账号绑定已变化，请在原窗口核对绑定。",
     journal_context_mismatch_target: "请选择当前角色的书写记录。",
     journal_context_mismatch_kind_or_date: "记录类型或日期不匹配，请按日记日期或睡眠结束日期选择。",
+    journal_context_mismatch_sleep_activity: "无法确认原睡眠记录，请选择当时的睡眠活动。",
+    life_sleep_invalid: "睡眠记录已变化，请刷新并重新选择。",
+    journal_revision_conflict: "记录有了新版本，请刷新后核对正文。",
+    journal_output_invalid: "书写结果不完整，请在执行记录中核对后重试。",
+    journal_material_invalid: "原素材已不可用，请检查阅读和睡眠记录。",
     operation_not_found: "原书写记录已失效，请刷新并核对当天的书写状态。",
     configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。", life_timezone_mode_invalid: "角色时区策略只支持同频陪伴或真实异地时区。",
     journal_realign_stale: "引用版本又有变化，请刷新记录后重新确认。", journal_dependencies_already_aligned: "这篇记录的引用版本已经对齐。", journal_realign_provenance_changed: "上游日记的原始来源已无法核对。"};
@@ -91,7 +96,7 @@
   function activitySignature(item) {
     return {
       activity_id: item.activity_id, revision: item.revision, kind: item.kind, state: item.state,
-      title: item.title, started_at: item.started_at, due_at: item.due_at,
+      title: item.title, started_at: item.started_at, due_at: item.due_at, dream_date: item.dream_date,
       book_progress: item.book_progress || null, unavailable_reason: item.unavailable_reason || null,
       reflection: item.reflection || null, task_state: item.task?.state || null,
       view_token: item.view_token || null,
@@ -201,6 +206,9 @@
     $("shelf-page").textContent = shelf ? `第 ${shelf.page} / ${shelf.pages} 页` : "";
     $("start-host").disabled = value || state?.host_state === "running";
     $("stop-host").disabled = value || !state || ["new", "stopped"].includes(state.host_state);
+    document.querySelectorAll("[data-dream]").forEach(b => {
+      b.disabled = value || !state?.config.enabled || state.config.dream_enabled === false || state.host_state !== "running";
+    });
     ["write-diary", "start-sleep"].forEach(id => { $(id).disabled = value || !state?.config.enabled || state?.host_state !== "running"; });
     /* 配置没读到（state 为 null）时别让用户对着能点的表单白点：整组禁用，
        具体原因由 load() 的提示给出，刷新成功后自动恢复。 */
@@ -221,6 +229,7 @@
       if (item.activity_id) body.activity_id = item.activity_id;
       else { body.kind = item.kind; body.local_date = item.local_date; }
     }
+    const retryOf = args.retry_of || "";
     const signature = JSON.stringify(body);
     if (!pending.has(signature)) pending.set(signature, { ...body, operation_key: operationKey() });
     controls(true); $("dialog-error").hidden = true;
@@ -231,12 +240,23 @@
       if (action === "configure") dirty = false;
       if (action === "add_text") readingPage = 1;
       $("editor").close();
-      const retryOf = action === "diary" ? String(args.retry_of || "") : "";
-      if (retryOf && result.state === "unknown") blockedRetries.add(retryOf);
-      notice(result.state === "failed" || result.state === "unknown" ? "本次书写未完成，详情已保留在执行记录。" : "操作已完成。", ["failed", "unknown"].includes(result.state));
+      if (retryOf) blockedRetries.add(retryOf);
+      if (["diary", "dream"].includes(action)) {
+        const message = {
+          written: result.replayed ? "这篇正文已保存，没有重复书写。" : "正文已保存。",
+          active: "这篇正文已存在，内容未变。",
+          deleted: "这篇记录已删除，自动书写已跳过。",
+          disabled: "梦境记录已停用，原有记录仍保留。",
+          accepted: "已受理，正在书写。请稍后查看执行记录。",
+          failed: errors[result.failure_code] || "本次书写失败，请查看执行记录。",
+        }[result.state];
+        notice(message || "书写结果待核实，请先查看执行记录，避免重复提交。", !message || result.state === "failed");
+      } else {
+        notice(["failed", "unknown", "uncertain"].includes(result.state)
+          ? "本次操作未确认完成，请查看执行记录。" : "操作已完成。", ["failed", "unknown", "uncertain"].includes(result.state));
+      }
       await load(true);
     } catch (error) {
-      const retryOf = action === "diary" ? String(args.retry_of || "") : "";
       if (retryOf && error.code === "journal_trigger_unresolved") {
         blockedRetries.add(retryOf);
         renderReceipts();
@@ -332,7 +352,7 @@
       const items = Array.isArray(dedicated) ? dedicated : state.activities.filter(a => a.kind === type);
       const key = JSON.stringify(type === "reading"
         ? { items: items.map(activitySignature), reading_enabled: Boolean(state.config?.reading_enabled), next_reading_at: state.next_reading_at || null }
-        : { items: items.map(activitySignature) });
+        : { items: items.map(activitySignature), dream_enabled: state.config.dream_enabled !== false });
       if (key === renderedKeys[type]) continue;
       renderedKeys[type] = key;
       const list = $(type + "-list");
@@ -360,7 +380,13 @@
         const actions = node("div", undefined, "actions");
         if (type === "reading" && ["planned", "paused"].includes(item.state) && !item.unavailable_reason && item.task?.state !== "unknown") actions.append(actionButton(item.state === "paused" ? "重新阅读" : "现在阅读", "read", item, true));
         if (type === "sleep" && item.state === "active") actions.append(actionButton("现在醒来", "wake", item));
-        if (type === "sleep" && item.state === "completed") actions.append(actionButton("记录 / 重试梦境", "dream", item));
+        if (type === "sleep" && item.state === "completed") {
+          const stopped = state.config.dream_enabled === false;
+          const button = actionButton(stopped ? "梦境记录已停用" : "记录 / 重试梦境", "dream", item);
+          button.dataset.dream = "";
+          button.disabled = stopped;
+          actions.append(button);
+        }
         if (["planned", "active", "paused"].includes(item.state)) actions.append(actionButton("取消", "cancel", item));
         if (type === "reading" && !item.unavailable_reason) actions.append(actionButton("撤回原文", "withdraw", item));
         if (type === "reading" && ["completed", "cancelled"].includes(item.state)) actions.append(actionButton("删除", "remove", item));
@@ -369,13 +395,14 @@
     }
   }
   const blockedRetries = new Set();
-  function retryOptions(kind, day) {
+  function retryOptions(kind, sleep) {
     const receipts = [...new Map(state.receipts.map(r => [r.operation_id || r.key, r])).values()].reverse();
     return receipts.map((item, index) => ({item, index})).filter(({item}) =>
       item.state === "failed" && item.operation_id && item.retryable === true &&
       !blockedRetries.has(item.operation_id) &&
-      (item.kind === kind || (!item.kind && kind === "diary")) &&
-      (!day || item.local_date === day)
+      item.kind === kind && item.local_date &&
+      (kind === "diary" || (sleep?.activity_id && item.local_date === sleep.dream_date &&
+       item.activity_id === sleep.activity_id && item.activity_revision === sleep.revision))
     );
   }
   function renderRetryOptions(select, matches, placeholder) {
@@ -388,8 +415,7 @@
   }
   function renderReceipts(background = false) {
     const receipts = [...new Map(state.receipts.map(r => [r.operation_id || r.key, r])).values()].reverse();
-    const unresolved = state.journal_unresolved === true;
-    const key = JSON.stringify({ receipts, unresolved, blocked: [...blockedRetries].sort() });
+    const key = JSON.stringify({ receipts, blocked: [...blockedRetries].sort() });
     if (key === renderedKeys.receipts) return;
     renderedKeys.receipts = key;
     const list = $("receipt-list");
@@ -398,7 +424,9 @@
     if (!receipts.length) list.append(node("p", "暂无书写执行记录。", "empty"));
     receipts.forEach((item, index) => {
       const card = node("article", undefined, "activity");
-      card.append(node("strong", `书写记录 ${index + 1} · ${names[item.state] || "状态待核对"}`));
+      const kind = { diary: "日记", dream: "梦境" }[item.kind];
+      const heading = kind && item.local_date ? item.local_date + " · " + kind : "书写记录 " + (index + 1);
+      card.append(node("strong", heading + " · " + (names[item.state] || "状态待核对")));
       if (item.code) card.append(node("p", errors[item.code] || "本次书写未完成，请核对模型与执行权限后重试。", "muted"));
       list.append(card);
     });
@@ -406,9 +434,10 @@
     // 否则同一天会多出第二条书写。retryable=false 由后端按操作状态给出。
     const diaries = retryOptions("diary");
     renderRetryOptions($("retry-id"), diaries, "选择失败的日记");
-    $("retry-form").hidden = unresolved || diaries.length === 0;
-    if (dialogAction === "dream" && $("editor").open) {
-      renderRetryOptions($("dream-retry"), retryOptions("dream", dialogItem.dream_date), "首次记录 / 删除后重写");
+    $("retry-form").hidden = diaries.length === 0;
+    if (!$("retry-id").value) {
+      $("retry-date").value = "";
+      $("retry-date").readOnly = false;
     }
   }
   function renderSleepPlan() {
@@ -564,14 +593,17 @@
     const titles = { add_text: "添加阅读原文", sleep: "开始睡眠", edit: "更正正文", restore: "主动恢复正文", delete: "删除这篇书写", cancel: "取消活动", withdraw: "撤回阅读原文", remove: "删除阅读记录", wake: "结束这段睡眠", dream: "记录或重试梦境", realign_journal_dependencies: "重新对齐依赖版本" };
     $("dialog-title").textContent = titles[action];
     $("dialog-description").textContent = action === "edit" ? journalEditImpactDescription(item)
-      : ({ withdraw: "整份原文及其所有片段将停止使用，依赖它的私人书写也将隐藏。", remove: "这条阅读记录会从书架移除；原文与依赖它的私人书写也将停止使用，删除后无法恢复。", delete: "删除后自动书写不会覆盖此记录，恢复需要主动填写正文。", wake: "确认醒来后，会独立记录这段睡眠的梦境。", add_text: "保存完整原文，较长资料会拆为连续阅读片段。收存不会标记已读。", realign_journal_dependencies: "确认后恢复这篇记录的正文，并清除旧索引。后续引用它的记录可能需要逐篇对齐。" }[action] || "确认当前记录后保存。");
+      : ({ withdraw: "整份原文及其所有片段将停止使用，依赖它的私人书写也将隐藏。", remove: "这条阅读记录会从书架移除；原文与依赖它的私人书写也将停止使用，删除后无法恢复。", delete: "删除后自动书写不会覆盖此记录，恢复需要主动填写正文。", wake: state.config.dream_enabled === false ? "梦境记录已停用，醒来时间仍会保存。" : "确认醒来后，会独立记录这段睡眠的梦境。", add_text: "保存完整原文，较长资料会拆为连续阅读片段。收存不会标记已读。", realign_journal_dependencies: "确认后恢复这篇记录的正文，并清除旧索引。后续引用它的记录可能需要逐篇对齐。" }[action] || "确认当前记录后保存。");
     $("title-field").hidden = action !== "add_text";
     $("body-field").hidden = !["add_text", "edit", "restore"].includes(action);
     $("glow-field").hidden = !["edit", "restore"].includes(action) || item?.kind !== "dream";
     $("minutes-field").hidden = action !== "sleep"; $("retry-field").hidden = action !== "dream";
     $("text-title").value = ""; $("text-body").value = item?.body || ""; $("text-glow").value = item?.afterglow || ""; $("dream-retry").value = "";
     if (action === "dream") {
-      renderRetryOptions($("dream-retry"), retryOptions("dream", item.dream_date), "首次记录 / 删除后重写");
+      const matches = retryOptions("dream", item);
+      renderRetryOptions($("dream-retry"), matches, "首次记录 / 删除后重写");
+      if (matches.length === 1) $("dream-retry").value = matches[0].item.operation_id;
+      $("dialog-description").textContent = "睡眠开始于 " + date(item.started_at) + "，梦境归入 " + item.dream_date + "。";
     }
     $("text-title").required = action === "add_text"; $("text-body").required = action === "add_text" || (["edit", "restore"].includes(action) && item?.kind !== "dream");
     $("minutes").value = state.config.sleep_minutes; $("dialog-error").hidden = true;
@@ -609,7 +641,19 @@
     if (dialogAction === "add_text") { args.title = $("text-title").value; args.text = $("text-body").value; }
     if (["edit", "restore"].includes(dialogAction)) { args.body = $("text-body").value; args.afterglow = dialogItem.kind === "dream" ? $("text-glow").value : ""; }
     if (dialogAction === "sleep") args.minutes = Number($("minutes").value);
-    if (dialogAction === "dream" && $("dream-retry").value.trim()) args.retry_of = $("dream-retry").value.trim();
+    if (dialogAction === "dream") {
+      const retry = $("dream-retry").value.trim();
+      const current = (state?.sleep_activities || state?.activities || []).find(a =>
+        a.activity_id === dialogItem.activity_id && a.revision === dialogItem.revision &&
+        a.dream_date === dialogItem.dream_date && a.view_token === dialogItem.view_token && a.state === "completed");
+      if (!current || state.config.dream_enabled === false ||
+          (retry && !retryOptions("dream", current).some(({item}) => item.operation_id === retry))) {
+        $("dialog-error").textContent = "梦境设置、睡眠记录或书写状态已变化，请刷新后重新选择。";
+        $("dialog-error").hidden = false;
+        return;
+      }
+      if (retry) args.retry_of = retry;
+    }
     if (dialogAction === "realign_journal_dependencies") args.dependency_token = dialogItem.unavailable_details.realign_token;
     send(dialogAction, args, dialogItem);
   });
@@ -618,7 +662,15 @@
     $("retry-date").value = chosen?.item.local_date || "";
     $("retry-date").readOnly = Boolean(chosen?.item.local_date);
   });
-  $("retry-form").addEventListener("submit", e => { e.preventDefault(); send("diary", { local_date: $("retry-date").value, retry_of: $("retry-id").value.trim() }); });
+  $("retry-form").addEventListener("submit", e => {
+    e.preventDefault();
+    const chosen = state && retryOptions("diary").find(({item}) => item.operation_id === $("retry-id").value);
+    if (!chosen || chosen.item.local_date !== $("retry-date").value) {
+      notice("日记日期或书写状态已变化，请重新选择。", true);
+      return;
+    }
+    send("diary", { local_date: chosen.item.local_date, retry_of: chosen.item.operation_id });
+  });
   $("close-dialog").addEventListener("click", () => $("editor").close());
   $("refresh").addEventListener("click", () => load(false, false, true));
   async function hostControl(action) {

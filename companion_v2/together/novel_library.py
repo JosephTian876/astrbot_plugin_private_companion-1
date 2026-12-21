@@ -576,6 +576,25 @@ class NovelLibrary:
             for item in cached
         ]
 
+    def reading_chapters(self, book_id: str, *, max_chars: int | None = None) -> list[dict[str, Any]]:
+        """Return the original chapters for an explicit bookshelf import, never for chat."""
+        limit = self.max_upload_bytes if max_chars is None else max_chars
+        if type(limit) is not int or limit < 0:
+            raise ValueError("阅读字数上限无效")
+        chapters = []
+        total = 0
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT chapter_index,title,content FROM chapters WHERE book_id=? ORDER BY chapter_index",
+                (book_id,),
+            )
+            for row in rows:
+                total += len(row["content"])
+                if total > limit:
+                    raise ValueError(f"一次最多加入 {limit} 字，请缩小阅读范围")
+                chapters.append(dict(row))
+        return chapters
+
     def chapter(self, book_id: str, chapter_index: int) -> dict[str, Any] | None:
         cache_key = (str(book_id or ""), max(0, int(chapter_index or 0)))
         with self._lock:
@@ -650,20 +669,47 @@ class NovelLibrary:
         paragraph_index: int,
         query: str,
         top_k: int = 8,
+        selected_text: str = "",
     ) -> dict[str, Any]:
-        book = self.get_book(book_id, user_id=user_id)
-        chapter = self.chapter(book_id, chapter_index)
-        if not book or not chapter:
+        if any(type(index) is not int or index < 0 for index in (chapter_index, paragraph_index)):
             return {}
-        max_chapter = max(0, int(chapter_index or 0))
-        max_paragraph = max(0, int(paragraph_index or 0))
-        current_paragraphs = chapter.get("paragraphs") or []
-        window_start = max(0, max_paragraph - 5)
-        window_end = min(len(current_paragraphs), max_paragraph + 3)
-        nearby = current_paragraphs[window_start:window_end]
+        book = self.get_book(book_id, user_id=user_id)
+        if not book or chapter_index >= book["chapter_count"] or paragraph_index >= book["paragraph_count"]:
+            return {}
+        max_chapter, max_paragraph = chapter_index, paragraph_index
+        # Apply the boundary before loading text. The full reader chapter may
+        # contain as-yet unread paragraphs and remains separate from evidence.
+        with self._lock, self._connection() as connection:
+            chapter = connection.execute(
+                "SELECT chapter_index,title FROM chapters WHERE book_id=? AND chapter_index=?",
+                (book_id, chapter_index),
+            ).fetchone()
+            rows = connection.execute(
+                """SELECT paragraph_index,content FROM paragraphs
+                   WHERE book_id=? AND chapter_index=? AND paragraph_index<=?
+                   ORDER BY paragraph_index DESC LIMIT 6""",
+                (book_id, chapter_index, paragraph_index),
+            ).fetchall()
+        if not chapter or not rows or rows[0]["paragraph_index"] != paragraph_index:
+            return {}
+        nearby = [dict(row) for row in reversed(rows)]
+        selected = selected_text.strip()[:2400]
+        if selected:
+            # A reader can quote an earlier paragraph. Validate the quote
+            # independently of the search term before adding it to evidence.
+            visible = " ".join(row["content"] for row in nearby)
+            if " ".join(selected.split()) not in " ".join(visible.split()):
+                with self._lock, self._connection() as connection:
+                    match = connection.execute(
+                        """SELECT 1 FROM paragraphs WHERE book_id=? AND chapter_index=?
+                           AND paragraph_index<=? AND instr(content, ?) > 0 LIMIT 1""",
+                        (book_id, chapter_index, paragraph_index, selected),
+                    ).fetchone()
+                if not match:
+                    return {}
         hits = self.search(
             book_id,
-            query,
+            f"{selected}\n{query}" if selected else query,
             max_chapter=max_chapter,
             max_paragraph=max_paragraph,
             top_k=top_k,
@@ -685,6 +731,7 @@ class NovelLibrary:
             "chapter": {"chapter_index": chapter["chapter_index"], "title": chapter["title"]},
             "position": {"chapter_index": max_chapter, "paragraph_index": max_paragraph},
             "nearby": nearby,
+            "selected_text": selected,
             "previous_chapters": previous,
             "hits": hits,
         }
@@ -785,6 +832,8 @@ class NovelLibrary:
             "以下资料均已按当前已读边界过滤；不得声称知道或暗示边界之后的剧情。",
         ]
         previous = context.get("previous_chapters") or []
+        if context.get("selected_text"):
+            lines.append("用户本轮在阅读器中选中的原文：\n" + context["selected_text"])
         if previous:
             lines.append("最近已读章节提要（抽取自原文，可能不完整）：")
             for item in previous:

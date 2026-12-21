@@ -1035,35 +1035,6 @@ class GroupDebounce(PrivateDebounce):
             return None
         if burst_active and not is_bare_image and not joining_bare_image:
             effective_policy = hi.burst_policy()
-        settle_override: float | None = None
-        if is_bare_image:
-            if settings is not None:
-                wait_plan = self.plan_situational_wait(
-                    settings,
-                    is_active_group=burst_active,
-                    is_bare_image_without_text=True,
-                    is_mentioned=bool(priority > 0),
-                )
-                if wait_plan.wait_seconds > 0:
-                    settle_override = wait_plan.wait_seconds
-        elif pending is not None and pending.state == "active":
-            if settings is not None and settings.preset == "smart_natural":
-                elapsed = max(0.0, now - pending.created)
-                owner_sender = event_sender_id(pending.owner)
-                same_sender_fu = bool(owner_sender and owner_sender == sender_id)
-                wait_plan = self.plan_situational_wait(
-                    settings,
-                    is_active_group=burst_active,
-                    is_followup=True,
-                    is_same_speaker_followup=same_sender_fu,
-                    is_speaker_change_followup=not same_sender_fu,
-                    is_mentioned=bool(priority > 0),
-                    elapsed_seconds=elapsed,
-                )
-                if wait_plan.wait_seconds > 0:
-                    settle_override = wait_plan.wait_seconds
-            elif pending.settle_override_seconds is not None:
-                pending.settle_override_seconds = None
         incoming_priority = (0, 0)
         if use_group_burst_queue:
             incoming_priority = self._burst_entry_priority(text, priority=priority)
@@ -1109,11 +1080,43 @@ class GroupDebounce(PrivateDebounce):
                     peer_ticket = self._sequence
                     pending.entries.append((event, text, getattr(event, "created_at", None)))
                     pending.tickets.append(peer_ticket)
-                    pending.latest_received = now
+                    pending.entry_attachments.append(())
+                    pending.entry_is_sticker.append(False)
+                    # Context alone cannot postpone the addressed speaker.
                     pending.version += 1
-                    pending.policy = effective_policy
                     pending.wake.set()
                     return Reservation(pending, peer_ticket)
+        # Resolve timing after choosing the actual speaker bucket. An explicit
+        # address sets an absolute upper bound that later messages cannot move.
+        active = pending is not None and pending.state == "active"
+        smart = settings is not None and settings.preset == "smart_natural"
+        settle_override = None
+        deadline = None
+        if settings is not None and (is_bare_image or smart):
+            same_sender = active and event_sender_id(pending.owner) == sender_id
+            start = pending.created if active else now
+            plan = self.plan_situational_wait(
+                settings,
+                is_active_group=burst_active,
+                is_followup=active,
+                is_same_speaker_followup=same_sender,
+                is_speaker_change_followup=active and not same_sender,
+                is_bare_image_without_text=is_bare_image,
+                is_mentioned=priority > 0,
+                elapsed_seconds=max(0.0, now - start),
+            )
+            settle_override = plan.wait_seconds
+            if smart:
+                deadline = start + settings.total_seconds
+                if active and pending.settle_deadline is not None:
+                    deadline = min(deadline, pending.settle_deadline)
+                if priority > 0:
+                    deadline = min(deadline, now + plan.wait_seconds)
+                    if active:
+                        deadline = min(deadline, pending.latest_received + self._quiet_for(pending))
+                settle_override = min(settle_override, max(0, deadline - now))
+        elif active:
+            pending.settle_override_seconds = None
         reservation = self.reserve(
             key,
             event,
@@ -1126,6 +1129,7 @@ class GroupDebounce(PrivateDebounce):
         if reservation is None:
             self._release_key_if_inactive(key)
             return None
+        reservation.pending.settle_deadline = deadline
         if effective_policy is not None:
             reservation.pending.policy = effective_policy
         if use_group_burst_queue:
@@ -1236,6 +1240,7 @@ class RecentBareImageEntry:
     message_id: str
     locators: tuple[Any, ...]
     recorded_at: float
+    context_key: str = ""
     consumed: bool = False
     recalled: bool = False
 
@@ -1354,6 +1359,7 @@ class RecentBareImageCache:
         *,
         message_id: str,
         locators: tuple[Any, ...],
+        context_key: str = "",
         now: float | None = None,
     ) -> bool:
         """Record an unconsumed bare image message for ``(group_target, sender_id)``."""
@@ -1374,6 +1380,8 @@ class RecentBareImageCache:
         else:
             self._store.move_to_end(key)
             self._prune_entries(bucket, ts)
+        if bucket and bucket[-1].context_key != context_key:
+            bucket.clear()
         if mid and any(existing.message_id == mid for existing in bucket):
             return False
         bucket.append(
@@ -1382,6 +1390,7 @@ class RecentBareImageCache:
                 sender_id=sender,
                 message_id=mid,
                 locators=items,
+                context_key=context_key,
                 recorded_at=ts,
             )
         )

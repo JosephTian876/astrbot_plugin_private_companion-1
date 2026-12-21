@@ -1965,7 +1965,7 @@ def recent_bare_image_locators(event) -> tuple[NativeImageLocator, ...]:
 
 
 async def attach_recent_bare_images_to_request(event, request, *, source_recalled=None) -> int:
-    """Attach the latest same-speaker photo as temporary multimodal context.
+    """Attach the selected same-speaker photos as temporary multimodal context.
 
     Load through the native image path before handing bytes to AstrBot.
     """
@@ -1989,22 +1989,32 @@ async def attach_recent_bare_images_to_request(event, request, *, source_recalle
     if not isinstance(parts, list):
         return 0
 
-    image_id = "companion-recent-bare-image:0"
-    if any(isinstance(part, ImageURLPart) and part.image_url.id == image_id for part in parts):
+    message_ids = payload.get("message_ids") or ()
+    if len(locators) != len(message_ids) or len(locators) > 2:
         return 0
-    loaded = await load_native_image(locators[-1])
+    ids = tuple(f"companion-recent-bare-image:{index}" for index in range(len(locators)))
+    if any(isinstance(part, ImageURLPart) and part.image_url.id in ids for part in parts):
+        return 0
+    images = []
+    for image_id, locator in zip(ids, locators, strict=True):
+        loaded = await load_native_image(locator)
+        url = f"data:{loaded.descriptor.mime_type};base64,{native_image_data(loaded)}"
+        images.append(ImageURLPart(image_url=ImageURLPart.ImageURL(url=url, id=image_id)).mark_as_temp())
+    for mid in dict.fromkeys(message_ids):
+        if source_recalled is not None and await source_recalled(mid):
+            if getter(RECENT_BARE_IMAGE_EXTRA) is payload:
+                event.set_extra(RECENT_BARE_IMAGE_EXTRA, None)
+            return 0
     if getter(RECENT_BARE_IMAGE_EXTRA) is not payload:
         return 0
-    if source_recalled is not None and await source_recalled(payload["message_ids"][-1]):
-        return 0
-    url = f"data:{loaded.descriptor.mime_type};base64,{native_image_data(loaded)}"
-    parts.append(ImageURLPart(image_url=ImageURLPart.ImageURL(url=url, id=image_id)).mark_as_temp())
+    parts.extend(images)
     age_seconds = max(1, round(float(payload.get("age_seconds") or 1.0)))
-    parts.append(TextPart(text=(
-        f"[近期附图上下文] 当前发言人约 {age_seconds} 秒前发过这张图。"
-        "本轮需要看图时可直接查看，改图时可用 reference_indices=[0]。"
-    )).mark_as_temp())
-    return 1
+    if len(images) == 2:
+        note = "当前发言人最近发的两张图，按先后排列。改图时可用 reference_indices=[0,1]。"
+    else:
+        note = f"当前发言人约 {age_seconds} 秒前发过这张图。本轮需要看图时可直接查看，改图时可用 reference_indices=[0]。"
+    parts.append(TextPart(text="[近期附图上下文] " + note).mark_as_temp())
+    return len(images)
 
 
 def frozen_image_locators(event, *, include_recent=False, include_multitarget=True):
@@ -2408,7 +2418,7 @@ async def _capture_native_images(app, prepared, locators, *, turn_id, authorize_
 
 
 # ---------------------------------------------------------------------------
-# Layered historical multi-image visual budget:
+# Layered historical multi-image visual budget (T1-6A):
 # - Active tier (most recent 3 images): HD up to 640px (configurable up to 1024px)
 # - Thumbnail tier (4th-6th historical images): downscaled to 128px
 # - Evicted tier (beyond 6-image quota): degraded to lossless text description

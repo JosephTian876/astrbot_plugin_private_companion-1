@@ -625,3 +625,41 @@ dialog::backdrop { animation: fade .3s both; }
   .topology-session-filter,
   .session-window-link-actions button { min-height: 44px; }
 }
+
+.session-persona-editor {
+  display:grid; gap:var(--gap); min-width:0; padding:var(--pad);
+  margin:var(--gap) 0; border:1px solid var(--line);
+  border-radius:var(--r-md,12px); background:var(--surface);
+}
+.session-persona-editor[hidden]{display:none}
+.session-persona-editor h4,.session-persona-editor p{margin:0;line-height:1.6;overflow-wrap:anywhere}
+.session-persona-editor p{font-size:var(--fs-tiny);color:var(--muted)}
+.session-persona-editor .is-error{color:var(--danger)}
+.session-persona-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.session-persona-controls select{
+  flex:1 1 190px; min-width:0; max-width:100%; min-height:44px;
+  padding:8px; border-radius:var(--r-sm,8px); border:1px solid var(--line-strong);
+  background:var(--surface-muted); color:var(--ink); font:inherit;
+}
+.session-persona-controls button{min-height:44px}
+.session-persona-confirm{padding:var(--pad);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md,12px)}
+.session-persona-confirm p{white-space:pre-line;overflow-wrap:anywhere}
+@media(max-width:600px){
+  .session-persona-editor{padding:12px}
+  .session-persona-controls select{flex-basis:100%}
+  .session-persona-controls button{flex:1 1 auto}
+}
+
+.window-binding-result {
+  display:grid; gap:var(--gap); min-width:0; padding:var(--pad); margin:var(--gap) 0;
+  border-radius:var(--r-md,12px); border:1px solid var(--line-strong); background:var(--surface-muted);
+}
+.window-binding-result[hidden]{display:none}
+.window-binding-result label{display:grid;min-width:0;gap:6px;font-size:var(--fs-tiny)}
+.window-binding-result :is(input,select,textarea){
+  min-width:0;width:100%;min-height:44px;box-sizing:border-box;padding:8px 10px;
+  border-radius:var(--r-sm,8px);border:1px solid var(--line-strong);
+  color:var(--ink);background:var(--surface);font:inherit;
+}
+.window-binding-result p{margin:0;color:var(--muted);font-size:var(--fs-tiny);line-height:1.6;overflow-wrap:anywhere}
+.window-binding-result .button{justify-self:start;min-height:44px}

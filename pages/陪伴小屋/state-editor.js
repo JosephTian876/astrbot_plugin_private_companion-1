@@ -127,15 +127,27 @@ window.CompanionStateEditor = (() => {
       ?JSON.stringify(left)===JSON.stringify(right)
       :left===right||typeof left==="number"&&typeof right==="string"&&right.trim()!==""&&left===Number(right)
         ||typeof right==="number"&&typeof left==="string"&&left.trim()!==""&&right===Number(left);
+    function editedConfigurationKeys(source){
+      const keys=Object.keys(source.base).filter(key=>!sameValue(source.values[key],source.base[key]));
+      const location="planning_weather_location";
+      if(source.kind==="weather"&&source.weatherLocationParts&&!keys.includes(location)
+        &&JSON.stringify(source.weatherLocationParts)!==JSON.stringify(maintenance.weatherLocationParts(source.base[location])))
+        keys.push(location);
+      return keys;
+    }
     function draftDirty(){
       if(!draft)return false;
       if(draft.kind==="align")return !!draft.values.applicability||String(draft.values.day??"")!==String(status?.state?.cycle_timeline?.cycle_day??"");
       if(draft.kind==="wording")return String(draft.values.presence||"").trim()!==String(draft.base.presence||"").trim();
       try {
+        // Unchanged serialized fields may have different spacing or key order
+        // from a new export. Reading the form must not turn them into edits.
+        const keys=configKinds.has(draft.kind)?editedConfigurationKeys(draft):Object.keys(draft.base);
+        if(!keys.length)return false;
         let values=draft.kind==="contact"?contact.normalized(draft.values):draft.values;
         if(configKinds.has(draft.kind)&&draft.kind!=="settings")values=maintenance.normalized(draft.kind,values,draft.weatherLocationParts);
         if(draft.kind==="settings"&&windowSelected())values={...values,typing_refresh_seconds:Number(values.typing_refresh_seconds)};
-        const changed=Object.keys(draft.base).some(key=>!sameValue(values[key],draft.base[key]));
+        const changed=keys.some(key=>!sameValue(values[key],draft.base[key]));
         if(draft.kind==="weather"&&draft.weatherLocationParts)
           return changed||JSON.stringify(draft.weatherLocationParts)!==JSON.stringify(maintenance.weatherLocationParts(draft.base.planning_weather_location));
         return changed;
@@ -148,7 +160,7 @@ window.CompanionStateEditor = (() => {
       if(draft){draft=null;say("");}
       return true;
     }
-  function open(kind,index,{notify=true,resetView=true,clearMessage=true}={}) {
+  function open(kind,index,{notify=true,resetView=true,clearMessage=true,weeklyDay}={}) {
       if(busy||loading||pending||!status)return;
       if(draft&&draft.kind!==kind&&draftDirty()){say("请先保存或取消当前修改，再切换配置。",true);emit();return;}
       if(kind==="cycle"&&resetView)maintenance?.resetPhase();
@@ -189,6 +201,7 @@ window.CompanionStateEditor = (() => {
         const base=Object.fromEntries(editableFields(kind).map(key=>[key,readSetting(key)]));
         draft={kind,base,token,windowToken:status.edit_token,roleToken:status.role_edit_token,
           values:{...base},implicit:!notify,currentPhase:status.state?.cycle_timeline?.phase,
+          ...(kind==="planning"&&weeklyDay?{weeklyDay}:{}),
           timezonePolicy:status.timezone_policy||status.sleep_schedule||null,
           ...(kind==="weather"?{weatherLocationParts:maintenance.weatherLocationParts(base.planning_weather_location)}:{}),stale:false};
       } else if(kind==="align") {
@@ -309,7 +322,9 @@ window.CompanionStateEditor = (() => {
         if(draft.kind==="weather"&&values.planning_weather_enabled
           &&!values.planning_weather_location)
           throw new Error("请先在本页填写角色天气地点，再启用天气感知。");
-        const changes=Object.fromEntries(editableFields(draft.kind).filter(key=>values[key]!==draft.base[key]).map(key=>[key,values[key]]));
+        const edited=new Set(editedConfigurationKeys(draft));
+        const changes=Object.fromEntries(editableFields(draft.kind)
+          .filter(key=>edited.has(key)&&!sameValue(values[key],draft.base[key])).map(key=>[key,values[key]]));
         if(!Object.keys(changes).length)return null;
         const windowOnly=windowFields;
         const hasRole=Object.keys(changes).some(key=>!windowOnly.has(key));

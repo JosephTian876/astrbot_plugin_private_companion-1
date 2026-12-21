@@ -325,6 +325,8 @@ def normalize_life_signal_card(
     app_package = sanitize_mobile_untrusted_text(raw.get("app_package") or raw.get("package"), 120)
     app_label = sanitize_mobile_untrusted_text(raw.get("app_label") or raw.get("app_name"), 60)
     detail_level = normalize_detail_tier(raw.get("detail_level"), default=default_detail_level)
+    if default_detail_level == "minimal":
+        detail_level = "minimal"
 
     captured_at = _normalize_epoch(raw.get("captured_at"), now_ts)
     persist = bool(raw.get("persist"))
@@ -371,6 +373,18 @@ def normalize_life_signal_card(
         "received_at": round(now_ts, 3),
         "expires_at": expires_at,
     }
+    if detail_level == "minimal":
+        # Only the category, stage and coarse time survive even when an old phone sends extra data.
+        card.pop("app_package")
+        card.pop("app_label")
+        card["captured_at"] = int(captured_at // 300) * 300
+        card["persist"] = False
+        card["ttl_seconds"] = ttl_seconds or DEFAULT_EPHEMERAL_TTL_SECONDS
+        card["expires_at"] = card["captured_at"] + card["ttl_seconds"]
+        bucket = sanitize_mobile_untrusted_text(raw.get("eta_bucket"), 24)
+        if bucket:
+            card["eta_bucket"] = bucket
+        return card
 
     eta_minutes = _finite_int(raw.get("eta_minutes"))
     if eta_minutes is not None and 0 <= eta_minutes <= 24 * 60:
@@ -420,6 +434,10 @@ def normalize_life_signal_card(
         ("departure_at", 48),
     )
     for field_name, limit in str_fields:
+        if field_name in {"raw_title", "raw_text"} and detail_level != "full_raw":
+            continue
+        if field_name in {"pickup_code", "parcel_code"} and raw.get("detail_level") == "balanced":
+            continue
         cleaned = sanitize_mobile_untrusted_text(raw.get(field_name), limit)
         if cleaned:
             card[field_name] = cleaned
@@ -449,8 +467,8 @@ def normalize_system_context(raw: Any, *, now: float | None = None) -> dict[str,
     wifi_anchor = sanitize_mobile_untrusted_text(raw.get("wifi_anchor"), 32).lower()
     audio_route = sanitize_mobile_untrusted_text(raw.get("audio_route"), 32).lower()
     bt_name = sanitize_mobile_untrusted_text(raw.get("bluetooth_device_name"), 64)
-    driving_quiet = bool(raw.get("driving_quiet_shield"))
-    car_bt = bool(raw.get("car_bluetooth_connected")) or driving_quiet or (audio_route in _CAR_AUDIO_ROUTES)
+    driving_quiet = raw.get("driving_quiet_shield") is True
+    car_bt = raw.get("car_bluetooth_connected") is True or driving_quiet or (audio_route in _CAR_AUDIO_ROUTES)
     headphones_bt = bool(raw.get("headphones_connected")) or (audio_route in _HEADPHONE_AUDIO_ROUTES)
     dnd_active = bool(raw.get("dnd_active") or raw.get("focus_mode_active"))
     dnd_filter_mode = sanitize_mobile_untrusted_text(raw.get("dnd_filter_mode"), 24).lower() or (
@@ -471,7 +489,7 @@ def normalize_system_context(raw: Any, *, now: float | None = None) -> dict[str,
         wifi_anchor,
         audio_route,
         bt_name,
-        driving_quiet,
+        raw.get("driving_quiet_shield") is not None,
         raw.get("car_bluetooth_connected") is not None,
         raw.get("dnd_active") is not None,
         raw.get("focus_mode_active") is not None,
@@ -702,6 +720,16 @@ class LifeSignalBuffer:
         with self._lock:
             self._prune_user_locked(uid, now_ts)
             bucket = self._cards.setdefault(uid, {})
+            if default_detail_level == "minimal":
+                for key, card in tuple(bucket.items()):
+                    if card["detail_level"] != "minimal":
+                        bucket.pop(key, None)
+                previous_context = self._system_context.get(uid)
+                if previous_context:
+                    self._system_context[uid] = {key: previous_context[key] for key in (
+                        "captured_at", "received_at", "ttl_seconds", "expires_at", "driving_quiet_shield",
+                        "car_bluetooth_connected", "dnd_active", "next_alarm_hour_bucket",
+                    ) if key in previous_context}
             if isinstance(removed_card_keys, (list, tuple, set, frozenset)):
                 for raw_key in list(removed_card_keys)[:64]:
                     key = sanitize_mobile_untrusted_text(raw_key, 120)
@@ -711,6 +739,9 @@ class LifeSignalBuffer:
                 for raw in raw_cards[:MAX_ACTIVE_CARDS_PER_USER]:
                     card = normalize_life_signal_card(raw, now=now_ts, default_detail_level=default_detail_level)
                     if card is None:
+                        continue
+                    earlier = bucket.get(card["card_key"])
+                    if earlier and earlier["captured_at"] > card["captured_at"]:
                         continue
                     if card["stage"] in _TERMINAL_STAGES:
                         if bucket.pop(card["card_key"], None) is not None:
@@ -735,7 +766,9 @@ class LifeSignalBuffer:
 
             if isinstance(system_context, Mapping) and system_context:
                 norm_ctx = normalize_system_context(system_context, now=now_ts)
-                if norm_ctx is not None:
+                previous = self._system_context.get(uid)
+                if (norm_ctx is not None and (not previous or norm_ctx["captured_at"] >= previous["captured_at"])
+                        and (norm_ctx.get("expires_at") is None or norm_ctx["expires_at"] > now_ts)):
                     self._system_context[uid] = norm_ctx
             active_cards = [dict(item) for item in self._cards.get(uid, {}).values()]
             active_ctx = dict(self._system_context[uid]) if uid in self._system_context else None

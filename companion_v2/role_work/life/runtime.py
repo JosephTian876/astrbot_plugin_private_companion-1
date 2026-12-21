@@ -147,11 +147,19 @@ class RoleLifeRuntime:
         self._closed = False
         self._retired = False
 
-    @staticmethod
-    def _route(context):
-        scope = context.scope
-        return (scope.installation_id, scope.platform, scope.bot_id, scope.account_id,
-                scope.native_scope_id, context.role_binding.role.subject_id)
+    def accepts_context(self, context):
+        """Only the conversation ID may differ between Dashboard and native intake."""
+        original = self.context
+        if original is None or original.same_window(context):
+            return True
+        if original.scope.conversation_id == context.scope.conversation_id:
+            return False
+        return (
+            original.actor == replace(context.actor, policy_revision=original.actor.policy_revision)
+            and original.scope == replace(context.scope, conversation_id=original.scope.conversation_id)
+            and original.role_binding == replace(context.role_binding, scope=original.scope)
+            and original.audience.recipients == context.audience.recipients
+        )
 
     @staticmethod
     def wake_key(activity):
@@ -161,20 +169,14 @@ class RoleLifeRuntime:
     def bind(self, context, role_instruction, *, guard=None):
         # Unrelated grant changes advance policy_revision without changing the
         # original principal, binding, role or audience represented by this key.
-        if self.context is not None:
-            if self.instruction not in (None, role_instruction):
-                raise TaskError("life_binding_changed", "a live routine cannot change its authority")
-            if self.context.key != context.key and self._route(self.context) != self._route(context):
-                raise TaskError("life_binding_changed", "a live routine cannot change its authority")
-            if self.context.key == context.key:
-                # Refresh the same context's policy/audience snapshot.
-                self.context = context
-        else:
-            self.context = context
+        if self.instruction not in (None, role_instruction) or not self.accepts_context(context):
+            raise TaskError("life_binding_changed", "a live routine cannot change its authority")
         # The Dashboard target and native intake can name the same private route
         # with different conversation IDs.  Keep the first context (and the
         # activities/grants created under it) so a later native bind does not
         # turn that live routine into a different, unbound window.
+        if self.context is None or self.context.same_window(context):
+            self.context = context
         self.instruction, self.guard = role_instruction, guard
         self._retired = False
 
@@ -385,7 +387,7 @@ class RoleLifeRuntime:
                 owner=self.owner,
             ):
                 continue
-            clock.finish(
+            cancelled = clock.finish(
                 self.context,
                 activity,
                 operation_id="sleep-tz-reconcile-" + digest([
@@ -395,6 +397,14 @@ class RoleLifeRuntime:
                 observed_at=now,
                 checkpoint=TZ_RECONCILED_CHECKPOINT_PREFIX + "变更，已取消原时区自动睡眠并按当前时区重算",
                 state=State.CANCELLED,
+            )
+            self._emit_sleep_state_changed(
+                cancelled,
+                source="role_life.tz_reconcile",
+                action="sleep.cancelled",
+                now=now,
+                resting_override=False,
+                sleep_state_override="interrupted",
             )
 
     def sleep_projection(self, *, now=None):
@@ -614,6 +624,7 @@ class RoleLifeRuntime:
                 continue
             observed_at = max(at, sleeping.updated_at)
             tightened = max(observed_at, alarm_at)
+            updated_sleep = None
             with self.runtime.transaction():
                 current = self.app.role_life.activity(sleeping.activity_id, owner=sleeping.owner)
                 if current.revision != sleeping.revision:
@@ -626,7 +637,7 @@ class RoleLifeRuntime:
                 remaining = round((tightened - observed_at).total_seconds())
                 slept_seconds = min(172800, receipt.slept_seconds + elapsed)
                 target = max(1, min(receipt.target_minutes, (slept_seconds + remaining) // 60))
-                self.app.role_life.transition_activity(
+                updated_sleep = self.app.role_life.transition_activity(
                     sleeping.activity_id, owner=sleeping.owner, expected_revision=sleeping.revision,
                     state=State.ACTIVE,
                     operation_id="sleep-alarm-" + digest([sleeping.activity_id, sleeping.revision, stamp(tightened)]),
@@ -636,6 +647,15 @@ class RoleLifeRuntime:
                 )
                 self._mark_sleep_alarm_capped(sleeping.activity_id, alarm_at=tightened, natural_due_at=current_due)
                 changed = True
+            if updated_sleep is not None:
+                self._emit_sleep_state_changed(
+                    updated_sleep,
+                    source="role_life.sync_active_sleep_alarm",
+                    action="sleep.rescheduled",
+                    now=observed_at,
+                    resting_override=True,
+                    sleep_state_override="sleeping",
+                )
         return changed
 
     def _nominal_bedtime_for_activity(self, activity) -> datetime | None:
@@ -728,12 +748,77 @@ class RoleLifeRuntime:
                 return False
         return False
 
-    def start_sleep(self, request_id, minutes, *, label=None, sleep_kind="manual"):
+    def _emit_sleep_state_changed(
+        self,
+        activity,
+        *,
+        source,
+        action="",
+        now=None,
+        resting_override=None,
+        sleep_state_override=None,
+        pending_events=None,
+    ):
+        from companion_v2.role_work.state.snapshot_projection import build_sleep_state_changed_payload
+
+        payload = build_sleep_state_changed_payload(
+            activity,
+            context=self.context,
+            source=source,
+            action=action,
+            now=now,
+            resting_override=resting_override,
+            sleep_state_override=sleep_state_override,
+        )
+        if payload is None:
+            return
+        if pending_events is not None:
+            pending_events.append(payload)
+            return
+        emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
+        if callable(emitter):
+            try:
+                emitter("role.state_changed", payload)
+            except Exception:
+                pass
+
+    def start_sleep(self, request_id, minutes, *, label=None, sleep_kind="manual", _pending_events=None):
         resolved_label = default_sleep_title(sleep_kind) if label is None or not str(label).strip() else str(label)
         with self.runtime.transaction():
-            return self._start_sleep(request_id, minutes, label=resolved_label, sleep_kind=sleep_kind)
+            saved, created, started_at = self._start_sleep_record(
+                request_id, minutes, label=resolved_label, sleep_kind=sleep_kind,
+            )
+        if created:
+            self.app.notify()
+            self._emit_sleep_state_changed(
+                saved,
+                source="role_life.sleep_start",
+                action="sleep.start",
+                now=started_at,
+                resting_override=True,
+                sleep_state_override="sleeping",
+                pending_events=_pending_events,
+            )
+        return saved
 
     def _start_sleep(self, request_id, minutes, *, label, sleep_kind):
+        with self.runtime.transaction():
+            saved, created, started_at = self._start_sleep_record(
+                request_id, minutes, label=label, sleep_kind=sleep_kind,
+            )
+        if created:
+            self.app.notify()
+            self._emit_sleep_state_changed(
+                saved,
+                source="role_life.sleep_start",
+                action="sleep.start",
+                now=started_at,
+                resting_override=True,
+                sleep_state_override="sleeping",
+            )
+        return saved
+
+    def _start_sleep_record(self, request_id, minutes, *, label, sleep_kind):
         self.authorize()
         if type(minutes) is not int or not 1 <= minutes <= 1440:
             raise ValueError("sleep duration must be 1..1440 minutes")
@@ -741,7 +826,7 @@ class RoleLifeRuntime:
             raise ValueError("unknown sleep kind")
         identifier = "sleep-" + digest([self.context.key, request_id])
         try:
-            return self.activity(identifier)
+            return self.activity(identifier), False, None
         except TaskError as error:
             if error.code != "life_activity_unavailable":
                 raise
@@ -749,7 +834,7 @@ class RoleLifeRuntime:
         if sleep_kind == "night":
             previous = clock.scheduled_sleep(self.context, request_id)
             if previous is not None:
-                return previous
+                return previous, False, None
         if clock.pending_sleep(self.context):
             raise TaskError("life_already_sleeping", "there is already an active sleep")
         if clock.active(self.context, "reading"):
@@ -782,24 +867,7 @@ class RoleLifeRuntime:
             self._mark_sleep_alarm_capped(saved.activity_id, alarm_at=due_at, natural_due_at=natural_due)
         if sleep_kind == "night":
             self._nudge_morning_plans_past_sleep_end(now, due_at, sleep_activity_id=saved.activity_id)
-        self.app.notify()
-        emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
-        if callable(emitter):
-            try:
-                emitter("role.state_changed", {
-                    "kind": "sleep",
-                    "asleep": True,
-                    "is_sleeping": True,
-                    "sleep_state": "sleeping",
-                    "sleep_kind": sleep_kind,
-                    "planned_wake_at": work.due_at.isoformat() if work.due_at else "",
-                    "role_id": self.owner.persona_id,
-                    "context_key": self.context.key,
-                    "source": "role_life.sleep_start",
-                })
-            except Exception:
-                pass
-        return saved
+        return saved, True, now
 
     def _nudge_morning_plans_past_sleep_end(
         self,
@@ -986,7 +1054,7 @@ class RoleLifeRuntime:
         self._next_wake = self._next_sleep + timedelta(minutes=settings["sleep_minutes"])
         return True
 
-    def wake(self, identifier, *, expected_revision, operation_id):
+    def wake(self, identifier, *, expected_revision, operation_id, _pending_events=None):
         self.authorize()
         a = self.activity(identifier)
         if a.state in (State.COMPLETED, State.CANCELLED):
@@ -1001,20 +1069,15 @@ class RoleLifeRuntime:
         self._reconcile_wake_schedule(self.context, (saved,), now)
         self._schedule_wake_state_refresh(self.context, now)
         self.app.notify()
-        emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
-        if callable(emitter):
-            try:
-                emitter("role.state_changed", {
-                    "kind": "sleep",
-                    "asleep": False,
-                    "is_sleeping": False,
-                    "sleep_state": "awake",
-                    "role_id": self.owner.persona_id,
-                    "context_key": self.context.key,
-                    "source": "role_life.wake",
-                })
-            except Exception:
-                pass
+        self._emit_sleep_state_changed(
+            saved,
+            source="role_life.wake",
+            action="sleep.wake",
+            now=now,
+            resting_override=False,
+            sleep_state_override="awake",
+            pending_events=_pending_events,
+        )
         return saved
 
     def reading_unsettled(self, activity, *, scheduled=False):
@@ -1117,7 +1180,7 @@ class RoleLifeRuntime:
         await self.preflight()
         zone = self.settings["timezone"]
         day = local_date or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
-        event = self.event("diary-" + day, "夜深安静下来了，想写下今天的私人日记。")
+        event = await asyncio.to_thread(self.event, "diary-" + day, "夜深安静下来了，想写下今天的私人日记。")
         result = await self.app.journal_triggers.daily(self.context, event, local_date=day, timezone=zone,
             regenerate=regenerate, role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
         if result.is_success and result.unwrap().state == "written":
@@ -1145,13 +1208,22 @@ class RoleLifeRuntime:
             started_at=activity.started_at, completed_at=activity.updated_at, timezone=zone,
             activity_ref=VersionRef(activity.activity_id, activity.revision), regenerate=manual,
             role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
-        if result.is_success and result.unwrap().state == "written":
+        if result.is_success and result.unwrap().state == "written" and not result.unwrap().replayed:
+            if not await self._can_push_dream():
+                return result
             target = self.app.journal_triggers.target(self.context, JournalKind.DREAM,
                 activity.updated_at.astimezone(ZoneInfo(zone)).date().isoformat(), zone)
             await self.derive(target, event)
-            push_items = self._record_post_wake_dream_feedback(activity, target)
+            if not await self._can_push_dream():
+                return result
+            push_items = await asyncio.to_thread(self._record_post_wake_dream_feedback, activity, target)
             await self._push_dream_fragments(push_items, local_date=target.key.local_date)
         return result
+
+    async def _can_push_dream(self):
+        from .configuration import dream_settings
+        settings = await asyncio.to_thread(dream_settings, self.runtime, self.context)
+        return self.settings.get("dream_enabled", True) and settings.get("dream_enabled", True)
 
     async def _push_dream_fragments(self, items, *, local_date: str):
         """Push grounded post-wake dream derivative snippets to external memory (fail-open)."""
@@ -1165,6 +1237,8 @@ class RoleLifeRuntime:
             return
         from companion_v2.capabilities.memory_push import build_dream_fragment_push_record, push_memory
         for item in items:
+            if not await self._can_push_dream():
+                return
             record = build_dream_fragment_push_record(
                 self.context,
                 fragment_id=item["fragment_id"],

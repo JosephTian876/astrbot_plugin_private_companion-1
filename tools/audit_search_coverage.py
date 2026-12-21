@@ -288,7 +288,7 @@ function makeSandbox() {
     "soul-panel.js",
     "cep-authorization.js",
     "experience-presets.js",
-  ].filter(f => fs.existsSync(path.join(pageDir, f)));
+  ];
   const eagerFiles = moduleFiles.filter(f => !lazyScriptSet.has(f));
   const lazyFiles = moduleFiles.filter(f => lazyScriptSet.has(f));
   for (const file of eagerFiles) {
@@ -390,6 +390,7 @@ const staticSourceText = [
   modelsHtml, contactHtml, phoneHtml, mobileHtml, identityHtml, understandingHtml,
   decisionPageHtml, learningHtml, actionHtml, maintenanceHtml, appearanceHtml,
   setupHtml, allFunctionsHtml, memoryHtml, diaryHtml, stateHtml, ...dataChunks,
+  vm.runInContext("renderConfigPathForm({label:'compatibility'},'capability.example.preferences.thought_weight','inactive')", ctx),
   readPage("decision-page.js"),
   readPage("understanding-page.js"),
   readPage("learning-page.js"),
@@ -1017,7 +1018,8 @@ const probes = [
   /* Newly merged v7.5.5 surfaces (#1142 affect/worldview, #1146 multi-slot wardrobe, #1149 ComfyUI idle VRAM free, #1153 Laya control center & sandbox, #1155 delivery audit ledger) */
   { q: "世界观时代适配", expectField: "worldview_adaptation" },
   { q: "内心独白声线", expectField: "persona_inner_voice_prompt" },
-  { q: "互动情绪温度", expectField: "affect_enabled" },
+  { q: "互动情绪温度", expectField: "enabled", expectGroup: "relationship.affect" },
+  { q: "affect_enabled", expectField: "enabled", expectGroup: "relationship.affect" },
   { q: "关系里程碑", expectField: "show_milestone" },
   { q: "多槽位衣柜", expectAnyField: ["materials_daily_outfit", "materials_base_identity_ref"] },
   { q: "ComfyUI 释放显存", expectField: "comfyui_idle_unload_seconds" },
@@ -1059,6 +1061,7 @@ for (const probe of probes) {
     : probe.expectAnyField
       ? top5.some(h => h.kind === "setting" && probe.expectAnyField.includes(h.entry.field))
       : top5.some(h => h.kind === "setting" && h.entry.field === probe.expectField
+        && (!probe.expectGroup || h.entry.group === probe.expectGroup)
         && (!probe.expectRoot || h.location?.root === probe.expectRoot));
   if (!matched) {
     errors.push(
@@ -1564,53 +1567,12 @@ if (!layaHubApi || !layaHubApi._helpers) {
 }
 
 /* ============================================================================
- * Gate 9: Smart Upgrade <-> Global Search Bidirectional SSOT Gate
+ * Gate 9 (Gate A): Smart Upgrade <-> Global Search Bidirectional SSOT Gate
  * ============================================================================ */
 let gate9FieldsChecked = 0;
 let gate9RelatedChecked = 0;
 let gate9AliasMismatches = 0;
 let gate9UnregisteredTiers = 0;
-const GATE9_OPTIONAL_COMPANION_PATHS = new Set([
-  "conversation.presentation.prompt_minimal_persona_mode",
-  "conversation.presentation.first_person_thinking_monologue_enabled",
-  "conversation.presentation.strip_trailing_bubble_comma",
-  "runtime.pre_first_token_steering_enabled",
-  "model.thinking_empty_reply_continuation_enabled",
-  "expression.learning.mmr_diversity_enabled",
-  "expression.learning.top_level_text_only",
-  "laya.lane_isolation_enabled",
-  "laya.turn_intent_bundle_enabled",
-  "laya.foreground_max_concurrency",
-  "media.layered_image_decay_enabled",
-  "media.layered_image_active_max_edge",
-  "runtime.async_subagent_research_enabled",
-  "runtime.async_subagent_max_concurrent",
-  "runtime.async_subagent_timeout_seconds",
-  "runtime.async_subagent_max_steps",
-  "semantic.slang_contrast_filter_enabled",
-  "semantic.slang_statistical_ngrams_enabled",
-  "semantic.slang_auto_context_match_enabled",
-  "runtime.post_reply_sticker_placement_mode",
-  "runtime.post_reply_sticker_context_borrow_enabled",
-  "conversation.busy_gate.busy_activity_keywords",
-  "semantic.embedding_provider",
-  "semantic.slang_learning",
-  "semantic.timeout_seconds",
-  "semantic.batch_size",
-  "semantic.analysis_provider",
-  "semantic.analysis_timeout_seconds",
-  "conversation.group_participation.enable_group_behavior_learning",
-  "conversation.group_participation.enable_group_behavior_imitation",
-  "conversation.group_participation.enable_group_behavior_feedback",
-  "conversation.group_participation.group_behavior_guidance",
-  "conversation.group_participation.enable_group_topic_threads",
-  "expression.reaction.embedding_backfill_enabled",
-  "cep.role_identity.read",
-  "cep.role_context.read",
-  "cep.external_state.write",
-  "cep.room_state.sync",
-  "cep.device_context.read",
-]);
 const expApi = ctx.window.CompanionExperiencePresets;
 if (!expApi || !Array.isArray(expApi.EXPERIENCE_FIELDS)) {
   errors.push("Gate 9: window.CompanionExperiencePresets missing");
@@ -1623,7 +1585,7 @@ if (!expApi || !Array.isArray(expApi.EXPERIENCE_FIELDS)) {
     if (p.includes("light_dual_brain")) {
       errors.push(`Gate 9: forbidden light_dual_brain present in EXPERIENCE_FIELDS (${p})`);
     }
-    if (!resolvePath(p) && !GATE9_OPTIONAL_COMPANION_PATHS.has(p)) {
+    if (!resolvePath(p)) {
       errors.push(`Gate 9: EXPERIENCE_FIELDS dead path (searchResultForPath returned null): ${p}`);
     }
     const aliases = expApi.settingAliases?.(p) || [];
@@ -1648,7 +1610,7 @@ if (!expApi || !Array.isArray(expApi.EXPERIENCE_FIELDS)) {
     if (String(relPath).includes("light_dual_brain")) {
       errors.push(`Gate 9: forbidden light_dual_brain in RELATED_SETTINGS (${relPath})`);
     }
-    if (!resolvePath(relPath) && !GATE9_OPTIONAL_COMPANION_PATHS.has(relPath)) {
+    if (!resolvePath(relPath)) {
       errors.push(`Gate 9: RELATED_SETTINGS dead path: ${relPath}`);
     }
   }
@@ -1675,19 +1637,10 @@ if (!expApi || !Array.isArray(expApi.EXPERIENCE_FIELDS)) {
     ["foreground_max_concurrency", "laya.foreground_max_concurrency"],
   ];
   for (const [query, expectedPath] of top3Probes) {
-    const isLayaCatalog = expectedPath.startsWith("laya.");
-    const layaAlt = isLayaCatalog ? `decision.${expectedPath}` : "";
-    if (GATE9_OPTIONAL_COMPANION_PATHS.has(expectedPath) && !resolvePath(expectedPath) && !(layaAlt && resolvePath(layaAlt))) {
-      continue;
-    }
     const top3 = rankSettings(query).slice(0, 3);
     const hit = top3.some(r => {
       const paths = new Set([...(r.schemaPaths || []), r.entry?.dottedKey, `${r.entry?.group}.${r.entry?.field}`].filter(Boolean));
-      return (
-        paths.has(expectedPath)
-        || (layaAlt && paths.has(layaAlt))
-        || (expectedPath.startsWith("conversation.presentation.") && r.entry?.field === expectedPath.split(".").pop())
-      );
+      return paths.has(expectedPath) || (expectedPath.startsWith("conversation.presentation.") && r.entry?.field === expectedPath.split(".").pop());
     });
     if (!hit) {
       errors.push(`Gate 9: Top-3 recall miss for "${query}" (expected ${expectedPath}; got ${top3.map(r => r.entry?.dottedKey || r.entry?.field).join(", ")})`);
@@ -1759,13 +1712,9 @@ def run_audit() -> dict[str, Any]:
         if leaked:
             errors.append(f"Container-invisible section leaked into catalog: {leaked}")
 
-    for item in actual_conf_items:
-        if item.get("type") == "bool":
-            if not isinstance(item.get("current_value"), bool):
-                errors.append(f"Boolean _conf_schema key missing boolean current_value: {item['path']}")
-        else:
-            if "current_value" in item:
-                errors.append(f"Non-boolean _conf_schema key must not expose current_value: {item['path']}")
+    for item in [*actual_conf_items, *catalog.get("cottage_config", []), *catalog.get("memory_config", [])]:
+        if "current_value" in item:
+            errors.append(f"Search metadata must not expose current_value: {item['path']}")
 
     # 2. Verify all shipped native extension schemas have visible leaf coverage.
     actual_exts = {ext["id"]: ext for ext in catalog.get("native_extensions", [])}

@@ -3,13 +3,20 @@
 from collections import deque
 from datetime import datetime, timedelta
 import json
+from threading import get_ident
 
 from companion_v2.execution.models import TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import RoleOwnerRef, SourceRef, VersionRef
 from companion_v2.identity_policy.private_domain import source_ref
 from companion_v2.sources.models import SourceRecord
-from companion_v2.sources.dependencies import key as dependency_key, link, validation_batch
+from companion_v2.sources.dependencies import (
+    active_validation_batch,
+    key as dependency_key,
+    link,
+    validation_batch,
+)
 from companion_v2.storage.codec import decode_timestamp, scope_from_row
+from companion_v2.storage.read_cache import CONFIGURATION_STORE_TABLES
 from .configuration import FEATURE_SWITCHES, GROUP, target_for
 from . import cycle
 from . import cycle_feelings
@@ -353,10 +360,31 @@ class RoleStateService:
         self.cycles = CycleState(self)
         self.body_clock = RoleBodyClock(tasks, life)
 
+    def _settings_config_token(self):
+        cfg_runtime = getattr(self.configuration, "runtime", None)
+        if cfg_runtime is None:
+            return None
+        cfg_cache = getattr(cfg_runtime, "_read_cache", None)
+        epoch_fn = getattr(cfg_cache, "epoch_token", None)
+        if callable(epoch_fn):
+            return epoch_fn(CONFIGURATION_STORE_TABLES)
+        return None
+
     def settings(self, context):
         """Trusted runtime consumption; configuration management remains core-only."""
         with self.runtime.read_snapshot():
             self.tasks._context(context, self.tasks.now())
+            batch = active_validation_batch(self.runtime)
+            is_readonly_batch = (
+                batch is not None
+                and getattr(self.runtime, "_write_owner_thread_id", None) != get_ident()
+            )
+            cfg_token = self._settings_config_token() if is_readonly_batch else None
+            if is_readonly_batch and cfg_token is not None:
+                cache = batch.extras.setdefault("role_state.settings", {})
+                cached = cache.get((context, cfg_token))
+                if cached is not None:
+                    return dict(cached[0]), cached[1]
             definitions = self.configuration.registry.group(GROUP)
             owner = self.configuration._owners[definitions[0].owner_id]
             snapshot = owner.read(target_for(context), definitions)
@@ -364,6 +392,8 @@ class RoleStateService:
             token = digest([(key, field.value, field.source_revision) for key, field in snapshot.fields.items()])
             # Kept for old configuration records; role simulation is always persona-wide.
             values["mood_cross_window"] = True
+            if is_readonly_batch and cfg_token is not None and self._settings_config_token() == cfg_token:
+                batch.extras.setdefault("role_state.settings", {})[(context, cfg_token)] = (dict(values), token)
             return values, token
 
     def planning_settings_token(self, context):

@@ -27,8 +27,14 @@ IMAGE_PROVIDERS = MappingProxyType({
 })
 IMAGE_FAILURES = MappingProxyType({
     "nai_plugin_unavailable": ModelFailure.PROVIDER_RECHECK,
-    "nai_generation_unconfirmed": ModelFailure.NATIVE_PARSE,
-    "nai_output_unavailable": ModelFailure.NATIVE_PARSE,
+    "nai_generation_unconfirmed": ModelFailure.TRANSPORT,
+    "nai_connect_failed": ModelFailure.TRANSPORT,
+    "nai_upstream_unavailable": ModelFailure.TRANSPORT,
+    "nai_request_rejected": ModelFailure.REFUSAL,
+    "nai_upstream_policy_blocked": ModelFailure.REFUSAL,
+    "backend_rate_limited": ModelFailure.REFUSAL,
+    "nai_output_unavailable": ModelFailure.ADAPTER,
+    "nai_output_invalid": ModelFailure.NATIVE_PARSE,
     "nai_generation_timed_out": ModelFailure.TIMEOUT,
     "nai_generation_failed": ModelFailure.TRANSPORT,
     "unsupported_image_parameter": ModelFailure.PREPARATION,
@@ -133,11 +139,24 @@ class ImageModelSession:
             else:
                 failure = IMAGE_FAILURES.get(code, ModelFailure.TRANSPORT)
                 code = code if code in IMAGE_FAILURES else "nai_generation_failed"
-            not_started = not dispatched or getattr(error, "unconfirmed", True) is False
+            diagnostics = getattr(error, "diagnostics", ())
+            detail = next((item for item in diagnostics if isinstance(item, dict) and item.get("endpoint_id") == "nai"), {})
+            not_started = not dispatched or (
+                getattr(error, "unconfirmed", True) is False
+                and detail.get("submitted") is False and detail.get("may_be_billed") is False)
+            status = detail.get("status")
+            if type(status) is not int or not 100 <= status <= 599:
+                status = None
+            error_type = detail.get("error_type")
+            if not isinstance(error_type, str) or not error_type.isidentifier() or not error_type.isascii() or len(error_type) > 80:
+                error_type = None
+            parse_state = ("native_rejected" if failure is ModelFailure.NATIVE_PARSE else
+                           "refusal" if failure is ModelFailure.REFUSAL else "not_received")
             response = ProviderResponse("not_started" if not_started else "unknown",
                 usage=Amount(0, 0) if not_started else None, failure=failure,
                 receipt_ref=call_id + ":not-started" if not_started else None,
-                diagnostics=ResponseDiagnostics(parse_state="not_received", failure=failure, error_code=code))
+                diagnostics=ResponseDiagnostics(parse_state=parse_state, failure=failure, error_code=code,
+                                                error_type=error_type, status_code=status))
             gateway.ledger.settle(call_id, binding, response, observed_at=gateway.tasks.now(),
                                   latency_ms=(perf_counter() - started) * 1000)
             raise

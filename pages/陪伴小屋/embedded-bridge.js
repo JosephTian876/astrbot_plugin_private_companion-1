@@ -18,6 +18,72 @@
 (() => {
   const pending=new Map(),pendingConfirms=new Map(),readingSources=new Map();let count=0,context=null,readyResolve,draftHandler=null;
   const DEFAULT_REQUEST_TIMEOUT_MS=18000,MAX_REQUEST_TIMEOUT_MS=300000;
+  let focusIntent=0, highlighted=null, highlightTimer;
+  function revealControl(node,{highlight=true,version}={}){
+    for(let parent=node.parentElement;parent;parent=parent.parentElement)if(parent.tagName==="DETAILS")parent.open=true;
+    const target=node.closest?.(".shared-model-select,label,.session-persona-editor")||node;
+    const reduced=window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+      ||["low","off"].includes(document.documentElement?.dataset?.motion);
+    const control=node.disabled?target:node;
+    if(control!==node&&node.getAttribute?.("data-search-key")){
+      control.dataset.searchKey=node.dataset.searchKey;
+      if (node.dataset.windowState) control.dataset.windowState=node.dataset.windowState;
+    }
+    if(!control.matches?.("button,input,select,textarea,a[href],summary")&&!control.hasAttribute?.("tabindex"))control.tabIndex=-1;
+    control.focus?.({preventScroll:true});
+    const intent=focusIntent;
+    const position=()=>{
+      if(intent!==focusIntent||node.isConnected===false||(document.activeElement&&document.activeElement!==control))return;
+      const rect=node.getBoundingClientRect?.();
+      if(!rect||!Number.isFinite(rect.top))return;
+      const height=document.body?measureContentHeight():0;
+      if(height>0)send({kind:"resize",height});
+      const scrollY=Number.isFinite(window.scrollY)?window.scrollY:0;
+      send({kind:"focus-scroll",version,top:rect.top+scrollY,height:rect.height||0,reduced:Boolean(reduced)});
+    };
+    position();
+    window.requestAnimationFrame?.(()=>window.requestAnimationFrame(position));
+    setTimeout(position,220)?.unref?.();
+    if(highlight&&target?.classList){
+      clearTimeout(highlightTimer);
+      highlighted?.classList.remove("is-search-target");
+      highlighted=target;
+      target.classList.add("is-search-target");
+      highlightTimer=setTimeout(()=>{target.classList.remove("is-search-target");highlighted=null;},2400);
+      highlightTimer?.unref?.();
+    }
+  }
+  window.CompanionWorkspaceReveal=revealControl;
+  for(const event of ["pointerdown","keydown","touchstart","wheel"]){
+    window.addEventListener(event,()=>{++focusIntent;},{capture:true,passive:true});
+  }
+  function focusSetting(message){
+    const intent=++focusIntent;
+    const key=typeof message.configPath==="string"&&/^[\w.\[\]-]+$/.test(message.configPath)?message.configPath:"";
+    const locate=(attempt=0)=>{
+      if(intent!==focusIntent)return;
+      let node;
+      try{
+        if(key&&window.CompanionWorkspaceTarget)node=window.CompanionWorkspaceTarget(key,message.title);
+        else if(key&&context?.pageName==="host"&&!window.CompanionWorkspaceTarget)node=null;
+        if(node===undefined)node=document.querySelector(message.selector);
+      }catch{return;}
+      // An embedded workspace can resolve a control before the shell has
+      // finished showing the iframe. Focus silently fails during that frame.
+      if(!node||node.closest?.("[hidden]")||node.getClientRects?.().length===0){
+        if(attempt<80){
+          const timer=setTimeout(()=>locate(attempt+1),80);
+          timer?.unref?.();
+        }
+        return;
+      }
+      revealControl(node,message);
+      if(attempt<80&&document.activeElement===document.body&&node.matches?.("input:enabled,select:enabled,textarea:enabled,button:enabled")){
+        setTimeout(()=>locate(attempt+1),80)?.unref?.();
+      }
+    };
+    locate();
+  }
   const ready=new Promise(resolve=>{readyResolve=resolve;});
   const send=payload=>parent.postMessage({channel:"companion-workspace",...payload},"*");
   /* 外观维度：主题沿用原有通道，另外四项按 name/value 应用。
@@ -74,42 +140,7 @@
       document.dispatchEvent(new CustomEvent("companion-navigate-failed",{detail:message}));return;
     }
     if(message.kind==="focus-selector"&&typeof message.selector==="string"&&message.selector){
-      const tryFocus=(attempt=0)=>{
-        let node=null;
-        try{node=document.querySelector(message.selector);}catch(_){return;}
-        if(!node){
-          if(attempt<25){const t=setTimeout(()=>tryFocus(attempt+1),80);t?.unref?.();}
-          return;
-        }
-        for(let p=node.parentElement;p;p=p.parentElement){if(p.tagName==="DETAILS")p.open=true;}
-        const target=node.closest?.(".shared-model-select, .shared-model-panel, section, label")||node;
-        const reduced=window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
-          ||["low","off"].includes(document.documentElement?.dataset?.motion);
-        node.scrollIntoView?.({behavior:reduced?"instant":"smooth",block:"center"});
-        const rect=(target||node).getBoundingClientRect?.();
-        if(rect&&Number.isFinite(rect.top)){
-          const scrollY=Number.isFinite(window.scrollY)?window.scrollY:0;
-          send({
-            kind:"focus-scroll",
-            top:rect.top+scrollY,
-            height:Number.isFinite(rect.height)?rect.height:0,
-            reduced:Boolean(reduced),
-          });
-        }
-        if(node.matches?.("button,input,select,textarea,a"))node.focus?.({preventScroll:true});
-        else if(typeof node.focus==="function"){
-          if(!node.hasAttribute?.("tabindex"))node.tabIndex=-1;
-          node.focus({preventScroll:true});
-        }
-        if(message.highlight!==false&&target?.classList){
-          target.classList.remove("is-search-target");
-          void target.offsetWidth;
-          target.classList.add("is-search-target");
-          const timer=setTimeout(()=>target.classList?.remove?.("is-search-target"),2400);
-          timer?.unref?.();
-        }
-      };
-      tryFocus();
+      focusSetting(message);
       return;
     }
     if(message.kind==="confirm-result"&&pendingConfirms.has(message.requestId)){

@@ -152,20 +152,21 @@ class MemorySchedule:
         validate_schedule(values)
         key = "memory-daily-" + owner_key(context)
         row = self.runtime.read_one("SELECT * FROM memory_schedules WHERE schedule_id = ?", (key,))
-        enabled = (
-            values["memory.enabled"]
-            and values["memory.reflection_enabled"]
-            and not self._paused_for_delegation(context, values)
-        )
+        configured = values["memory.enabled"] and values["memory.reflection_enabled"]
+        delegated = configured and self._paused_for_delegation(context, values)
+        enabled = configured and not delegated
         if row is None and not enabled:
             return
         if row and not enabled:
             if row["enabled"]:
                 with self.runtime.transaction() as connection:
-                    connection.execute("UPDATE memory_schedules SET enabled = 0, revision = revision + 1 WHERE schedule_id = ?", (key,))
+                    reason = "memory_reflection_paused_when_delegated" if delegated else "memory_reflection_disabled"
+                    connection.execute("""UPDATE memory_schedules SET enabled = 0, revision = revision + 1,
+                        settings_json = json_set(settings_json, '$.pause_reason', ?)
+                        WHERE schedule_id = ? AND revision = ?""", (reason, key, row["revision"]))
                 return key, False
             return
-        if row and (json.loads(row["settings_json"]).get("configuration_token") == token
+        if row and row["enabled"] and (json.loads(row["settings_json"]).get("configuration_token") == token
                     and TaskContext.restore(json.loads(row["context_json"])).key == context.key
                     and json.loads(row["settings_json"])["role_instruction"] == role_instruction):
             return
@@ -205,6 +206,10 @@ class MemorySchedule:
                 raise TaskError("memory_schedule_conflict", "schedule was changed")
             start = stamp(datetime.combine(now.astimezone(ZoneInfo(zone)).date(), time(), ZoneInfo(zone)))
             settings = {"zone": zone, "local_time": local_time, "role_instruction": role_instruction, "gap_policy": "shift_forward", "fold": 0}
+            if row:
+                previous = json.loads(row["settings_json"]).get("last_attempt")
+                if previous:
+                    settings["last_attempt"] = previous
             if configuration_token is not None:
                 if type(configuration_token) is not str or not 1 <= len(configuration_token) <= 256:
                     raise ValueError("configuration token must be bounded text")
@@ -241,15 +246,55 @@ class MemorySchedule:
             key = row["schedule_id"]
             if key in self.workers:
                 continue
-            settings = json.loads(row["settings_json"])
-            with self.runtime.transaction() as connection:
-                changed = connection.execute("UPDATE memory_schedules SET next_at = ? WHERE schedule_id = ? AND next_at = ? AND enabled = 1",
-                    (stamp(next_due(now, settings["zone"], settings["local_time"])), key, row["next_at"]))
-                if not changed.rowcount:
-                    continue
-            worker = asyncio.create_task(self._run(dict(row), now), name="companion:memory-daily:" + key)
+            worker_row = self._admit(row, now)
+            if worker_row is None:
+                continue
+            worker = asyncio.create_task(self._run_admitted(worker_row, now), name="companion:memory-daily:" + key)
             self.workers[key] = worker
             worker.add_done_callback(lambda done: self.notify())
+
+    def _admit(self, row, now):
+        settings = json.loads(row["settings_json"])
+        previous = settings.get("last_attempt") or {}
+        resuming = (previous.get("state") in ("started", "interrupted")
+                    and previous.get("revision") == row["revision"]
+                    and previous.get("covered_until") == row["covered_until"])
+        marker = {
+            "state": "started", "revision": row["revision"], "started_at": stamp(now),
+            "due_at": previous["due_at"] if resuming else row["next_at"],
+            "end": previous["end"] if resuming else stamp(now),
+            "covered_until": row["covered_until"],
+        }
+        with self.runtime.transaction() as connection:
+            changed = connection.execute("""UPDATE memory_schedules
+                SET next_at = ?, settings_json = json_set(settings_json, '$.last_attempt', json(?))
+                WHERE schedule_id = ? AND revision = ? AND next_at = ? AND enabled = 1""",
+                (stamp(next_due(now, settings["zone"], settings["local_time"])), encode(marker),
+                 row["schedule_id"], row["revision"], row["next_at"]))
+            if not changed.rowcount:
+                return None
+        return dict(row, next_at=marker["due_at"], marker=marker)
+
+    async def _run_admitted(self, row, now):
+        marker = row["marker"]
+        try:
+            result = await self._run(row, now)
+            marker.update({k: result[k] for k in ("state", "code", "batch_id") if k in result})
+            return result
+        except asyncio.CancelledError:
+            marker["state"] = "interrupted"
+            raise
+        except Exception:
+            marker.update(state="failed", code="memory_schedule_failed")
+            raise
+        finally:
+            marker["finished_at"] = stamp(self.reflection.tasks.now())
+            with self.runtime.transaction() as connection:
+                connection.execute("""UPDATE memory_schedules
+                    SET settings_json = json_set(settings_json, '$.last_attempt', json(?))
+                    WHERE schedule_id = ? AND revision = ?
+                    AND json_extract(settings_json, '$.last_attempt.started_at') = ?""",
+                    (encode(marker), row["schedule_id"], row["revision"], marker["started_at"]))
 
     async def _run(self, row, now):
         context = TaskContext.restore(json.loads(row["context_json"]))
@@ -260,8 +305,9 @@ class MemorySchedule:
             settings = json.loads(row["settings_json"])
             batch_id = row["pending_batch"]
             if batch_id is None:
+                end = timestamp(row["marker"]["end"]) if "marker" in row else now
                 prepared = require(self.reflection.prepare(context,
-                    request_id=row["schedule_id"] + ":" + row["next_at"], start=timestamp(row["covered_until"]), end=now,
+                    request_id=row["schedule_id"] + ":" + row["next_at"], start=timestamp(row["covered_until"]), end=end,
                     role_instruction=settings["role_instruction"], schedule_ref={"schedule_id": row["schedule_id"], "revision": row["revision"]}))
                 batch_id = prepared["batch_id"]
                 with self.runtime.transaction() as connection:

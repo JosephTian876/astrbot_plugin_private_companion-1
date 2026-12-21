@@ -6,7 +6,7 @@ supplement while the assistant is still waiting for the first visible token or
 deep-thinking, the in-flight request can be cancelled via ``abort_signal`` and
 re-executed once with the merged input.
 
-Three non-negotiable safety guardrails:
+Three non-negotiable safety guardrails ("Three Non-Interrupt Iron Rules"):
 1. **First-bubble lock**: Once the first visible outbound bubble begins
    delivering (or has been delivered) to the platform
    (``first_bubble_emitted == True``), no later message may interrupt the
@@ -562,7 +562,7 @@ class SteeringTurnHandle:
         side_effect: Any = None,
         effect: str | None = None,
     ) -> bool:
-        """Trip Guardrail 2 when an irreversible side-effect tool runs."""
+        """Trip Iron Rule 2 when an irreversible side-effect tool runs."""
         if side_effect is not None or effect is not None:
             effect_norm = str(effect or "none").strip().lower()
             if not is_irreversible_side_effect(side_effect) and effect_norm not in IRREVERSIBLE_EFFECT_VALUES:
@@ -693,7 +693,7 @@ def is_steering_aborted(event: Any) -> bool:
 
 
 def claim_steering_first_bubble(event: Any) -> bool:
-    """Atomically lock Guardrail 1 before delivering bubble #1.
+    """Atomically lock Iron Rule 1 before delivering bubble #1.
 
     Returns ``False`` when the turn was already interrupted by steering, telling
     the caller to abort delivery so zero duplicate bubbles are sent.
@@ -814,7 +814,7 @@ async def iter_stream_with_steering(
 ) -> AsyncIterator[Any]:
     """Yield chunks from *generator*, racing pre-first-bubble waits against ``abort_signal``.
 
-    Once ``handle.first_bubble_emitted`` flips to ``True`` (Guardrail 1), stops
+    Once ``handle.first_bubble_emitted`` flips to ``True`` (Iron Rule 1), stops
     racing ``abort_signal`` completely so remaining bubbles stream with zero
     task overhead and can never be interrupted.
     """
@@ -909,7 +909,7 @@ def _cancel_runner_best_effort(event: Any) -> None:
 
 
 class PreFirstTokenSteeringCoordinator:
-    """Session-scoped coordinator enforcing the three non-interrupt guardrails."""
+    """Session-scoped coordinator enforcing the Three Non-Interrupt Iron Rules."""
 
     def __init__(
         self,
@@ -1013,7 +1013,7 @@ class PreFirstTokenSteeringCoordinator:
         owner_task: asyncio.Task[Any] | None = None,
         tool_executor: Any = None,
     ) -> SteeringTurnHandle:
-        """Start the merged rerun while preserving ``interrupt_count`` (Guardrail 3)."""
+        """Start the merged rerun while preserving ``interrupt_count`` (Iron Rule 3)."""
         with previous_handle._lock:
             carried_supplements = tuple(previous_handle.supplements)
             carried_deferred = tuple(previous_handle.deferred_supplements)
@@ -1216,7 +1216,7 @@ class PreFirstTokenSteeringCoordinator:
                     supplement=supplement,
                 )
 
-            # Guardrail 1: First bubble emitted or emitting -> NEVER interrupt.
+            # Iron Rule 1: First bubble emitted or emitting -> NEVER interrupt.
             if (
                 handle.first_bubble_emitted
                 or handle.phase is SteeringPhase.FIRST_BUBBLE_EMITTED
@@ -1237,7 +1237,7 @@ class PreFirstTokenSteeringCoordinator:
                     supplement=supplement,
                 )
 
-            # Guardrail 2: Irreversible side-effect tool executed -> NEVER interrupt.
+            # Iron Rule 2: Irreversible side-effect tool executed -> NEVER interrupt.
             if (
                 side_effect_blocked
                 or handle.side_effect_tool_executed
@@ -1262,7 +1262,7 @@ class PreFirstTokenSteeringCoordinator:
                     side_effect_actions=tuple(handle.side_effect_actions),
                 )
 
-            # Guardrail 3: Single-turn interrupt cap (max_interrupts = 1) -> NEVER livelock.
+            # Iron Rule 3: Single-turn interrupt cap (max_interrupts = 1) -> NEVER livelock.
             if handle.interrupt_count >= handle.max_interrupts:
                 handle.deferred_supplements.append(supplement)
                 return SteeringDecision(
@@ -1289,7 +1289,7 @@ class PreFirstTokenSteeringCoordinator:
                     supplement=supplement,
                 )
 
-            # All three guardrails cleared: atomically claim the interrupt!
+            # All three Iron Rules cleared: atomically claim the interrupt!
             handle.phase = SteeringPhase.INTERRUPTED
             handle.interrupt_count += 1
             handle.supplements.append(supplement)

@@ -246,6 +246,10 @@ class WireCompactionRuntime:
         group_key: str,
         evicted_messages: Sequence[Mapping[str, Any]],
     ) -> RollingGroupTopicCard | None:
+        # Authenticated live observations already own their source IDs and
+        # withdrawals. Anonymous wire history must not count or restore them.
+        if self.group_topic_cards.live_observations:
+            return self.group_topic_cards.get(group_key)
         return self.group_topic_cards.update(group_key, evicted_messages)
 
     def get_group_topic_card(self, group_key: str) -> RollingGroupTopicCard | None:
@@ -357,7 +361,7 @@ class CompanionReadToolResultTool(FunctionTool):
         *,
         runtime: WireCompactionRuntime,
         session_key: str,
-        request: Any = None,
+        request=None,
     ) -> None:
         super().__init__(
             name=READ_TOOL_RESULT_TOOL_NAME,
@@ -667,13 +671,29 @@ def _clone_message_drop(message: Any, key: str) -> Any:
     return message
 
 
+def _completed_plain_pair(messages, index):
+    """Keep signatures across tool exchanges, attachments and edit continuations."""
+    if index < 1 or index + 1 >= len(messages):
+        return False
+    prompt, following = messages[index - 1], messages[index + 1]
+    if any(_value(message, "role") != "user" or _value(message, "_turn_continuation")
+           for message in (prompt, following)):
+        return False
+    if any(_value(message, name) for message in (prompt, messages[index])
+           for name in ("image_urls", "audio_urls", "video_urls", "tool_calls", "function_call", "tool_call_id")):
+        return False
+    body = _value(prompt, "content")
+    return (isinstance(body, str) and bool(body.strip())) or (
+        isinstance(body, list) and bool(body) and all(_value(part, "type") == "text" for part in body))
+
+
 def _project_trim_reasoning(messages: list[Any], *, current_prompt=None, trim_signed=False) -> tuple[list[Any], int]:
     working: list[Any] | None = None
     trimmed = removed_chars = 0
     current_turn_start = _current_turn_start(messages, current_prompt)
     for index, message in enumerate(messages[:current_turn_start]):
         updated, removed, changed = _trim_assistant_reasoning(
-            message, trim_signed=trim_signed and current_turn_start < len(messages),
+            message, trim_signed=trim_signed and current_turn_start < len(messages) and _completed_plain_pair(messages, index),
         )
         removed_chars += removed
         if changed:
@@ -1419,6 +1439,7 @@ def project_wire_messages(
     include_orphan_pairing: bool = True,
     trim_historical_reasoning: bool = True,
     trim_signed_historical_reasoning: bool = False,
+    provider: Any = None,
     where: str = "wire_projection",
     config: Any = None,
     compaction_runtime: WireCompactionRuntime | None = None,
@@ -1446,7 +1467,8 @@ def project_wire_messages(
     if trim_historical_reasoning:
         working, reasoning_trimmed = _project_trim_reasoning(
             working, current_prompt=getattr(req, "prompt", None),
-            trim_signed=trim_signed_historical_reasoning,
+            trim_signed=(trim_signed_historical_reasoning is True and
+                         getattr(provider, "supports_omitting_historical_reasoning", False) is True),
         )
     if reasoning_trimmed:
         logger.info(
@@ -1834,6 +1856,7 @@ def install_core_reply_wire_projection(
                 req=getattr(runner, "req", None),
                 trim_historical_reasoning=trim_historical_reasoning,
                 trim_signed_historical_reasoning=trim_signed_historical_reasoning,
+                provider=kwargs.get("provider") or getattr(runner, "active_provider", None),
                 func_tool=func_tool,
                 where="runner._recorded_responses",
                 config=config,
@@ -1894,6 +1917,7 @@ def install_core_reply_wire_projection(
                 req=getattr(runner, "req", None),
                 trim_historical_reasoning=trim_historical_reasoning,
                 trim_signed_historical_reasoning=trim_signed_historical_reasoning,
+                provider=getattr(runner, "active_provider", None),
                 where="runner._sanitize_contexts_for_provider",
                 config=config,
                 compaction_runtime=compaction_runtime,

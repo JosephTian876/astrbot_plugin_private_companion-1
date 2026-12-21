@@ -1,6 +1,6 @@
 """V2-only semantic catalog. Originals are versioned; vectors are disposable."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import sqlite3
 import struct
-import tempfile
 import threading
 import time
 import weakref
@@ -105,6 +104,20 @@ def decode_vector_tuple(raw) -> tuple[float, ...] | None:
     if _NP is not None and isinstance(decoded, _NP.ndarray):
         return tuple(decoded.tolist())
     return tuple(float(v) for v in decoded)
+
+
+_REACTION_MEDIA_LOCKS = weakref.WeakValueDictionary()
+_REACTION_MEDIA_LOCKS_GUARD = threading.Lock()
+
+
+def _reaction_media_lock(root: Path) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(root / "media" / "reactions"))
+    with _REACTION_MEDIA_LOCKS_GUARD:
+        lock = _REACTION_MEDIA_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REACTION_MEDIA_LOCKS[key] = lock
+        return lock
 
 
 def batch_semantic_dots(query_vector, candidate_vectors):
@@ -227,6 +240,7 @@ class SemanticStore:
         self._settings_cache_key = None
         self._settings_cache_value = None
         self._closed = False
+        self._reaction_media_lock = _reaction_media_lock(self.root)
         is_new = not self.path.exists()
         with self.db(enable_wal=True, set_incremental_vacuum=is_new) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -362,13 +376,50 @@ class SemanticStore:
     def reaction_media_root(self) -> Path:
         return self.root / "media" / "reactions"
 
+    @contextmanager
+    def _reaction_media_guard(self):
+        """Serialize reaction media writes and collection across threads and processes."""
+        import errno
+
+        with self._reaction_media_lock:
+            lock_path = self.reaction_media_root / ".maintenance.lock"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("a+b") as handle:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(bytes(1))
+                    handle.flush()
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    while True:
+                        try:
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError as error:
+                            if error.errno not in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                                raise
+                            time.sleep(0.01)
+                    try:
+                        yield
+                    finally:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
     @staticmethod
     def is_reaction_file_marker(value) -> bool:
         return isinstance(value, (bytes, bytearray, memoryview)) and bytes(value).startswith(REACTION_FILE_MARKER)
 
-    def _store_reaction_bytes(self, content: bytes, *, mime_type: str = "") -> bytes:
-        from .fs_paths import atomic_write_bytes
-
+    def _store_reaction_bytes(self, content: bytes, staged, *, mime_type: str = "") -> bytes:
         raw = bytes(content)
         if not raw or self.is_reaction_file_marker(raw):
             return raw
@@ -376,8 +427,21 @@ class SemanticStore:
         ext = image_extension(raw, mime_type)
         rel = f"{digest_hex[:2]}/{digest_hex}{ext}"
         target = self.reaction_media_root / digest_hex[:2] / f"{digest_hex}{ext}"
-        atomic_write_bytes(target, raw, prefix=".react-", suffix=".tmp")
+        staged[target] = raw
         return REACTION_FILE_MARKER + rel.encode("ascii")
+
+    @contextmanager
+    def _media_commit(self, staged):
+        """Keep large writes outside SQLite; recheck reused files under the GC lock."""
+        from .fs_paths import atomic_write_bytes
+
+        with self._reaction_media_guard() if staged else nullcontext():
+            # A file found during staging might have been collected in the meantime.
+            for path, content in staged.items():
+                atomic_write_bytes(path, content, prefix=".react-", suffix=".tmp")
+            with self.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
 
     def _load_reaction_bytes(self, value):
         from .fs_paths import read_file_bytes
@@ -392,7 +456,7 @@ class SemanticStore:
             rel = value[len(REACTION_FILE_MARKER):].decode("ascii", errors="strict")
         except UnicodeDecodeError as error:
             raise TaskError("reaction_media_corrupt", "reaction media marker is invalid") from error
-        if not _REACTION_MARKER_RE.match(rel):
+        if not _REACTION_MARKER_RE.fullmatch(rel):
             raise TaskError("reaction_media_corrupt", "reaction media marker is invalid")
         path = self.reaction_media_root / rel
         try:
@@ -406,6 +470,8 @@ class SemanticStore:
         record = dict(row)
         record.pop("_rowid", None)
         record["payload"] = json.loads(record["payload"])
+        if record["kind"] == "reaction":
+            record["write_id"] = record["payload"].pop("_write_id", "")
         if not include_content:
             record["content"] = None
         elif record.get("content") is not None and self.is_reaction_file_marker(record["content"]):
@@ -614,21 +680,30 @@ class SemanticStore:
                 raise ValueError("unsupported semantic setting")
         return normalized
 
-    def configure(self, changes, revision):
+    def configure(self, changes, revision, *, reset=()):
         changes = self.validate_changes(changes)
-        snapshot = self.configuration_snapshot()
-        settings = {"revision": snapshot["revision"], **snapshot["values"], **changes}
-        if not (all(low <= settings[name] <= high for name, (low, high) in INTEGER_LIMITS.items())
-                and all(math.isfinite(settings[name]) and 0 <= settings[name] <= 1
-                        for name in PROBABILITY_FIELDS)):
-            raise ValueError("semantic settings outside supported range")
-        settings.pop("revision")
-        explicit = sorted(set(snapshot["explicit"]) | set(changes))
+        if (type(revision) is not int or revision < 0 or type(reset) not in (tuple, list)
+                or any(type(name) is not str or name not in DEFAULTS for name in reset)
+                or len(set(reset)) != len(reset) or set(reset).intersection(changes)
+                or not (changes or reset)):
+            raise ValueError("invalid semantic settings patch")
         with self.db() as db:
-            if not db.execute("UPDATE settings SET revision=revision+1,payload=?,explicit=? WHERE id=1 AND revision=?",
-                              (encode(settings), encode(explicit), revision)).rowcount:
+            row = db.execute("SELECT payload, explicit FROM settings WHERE id=1 AND revision=?", (revision,)).fetchone()
+            if row is None:
                 raise TaskError("semantic_conflict", "settings changed; refresh before saving")
-        return self.settings()
+            configured = {**json.loads(row["payload"]), **changes}
+            for key in reset:
+                configured.pop(key, None)
+            settings = {**DEFAULTS, **configured}
+            if not (all(low <= settings[name] <= high for name, (low, high) in INTEGER_LIMITS.items())
+                    and all(math.isfinite(settings[name]) and 0 <= settings[name] <= 1
+                            for name in PROBABILITY_FIELDS)):
+                raise ValueError("semantic settings outside supported range")
+            explicit = sorted(set(json.loads(row["explicit"])).union(changes).difference(reset))
+            if not db.execute("UPDATE settings SET revision=revision+1,payload=?,explicit=? WHERE id=1 AND revision=?",
+                              (encode(configured), encode(explicit), revision)).rowcount:
+                raise TaskError("semantic_conflict", "settings changed; refresh before saving")
+        return {"revision": revision + 1, **settings}
 
     def get(self, owner, kind, identifier, *, include_content: bool = True):
         cols = "*" if include_content else self._METADATA_COLUMNS
@@ -745,20 +820,25 @@ class SemanticStore:
 
     def put(self, owner, kind, identifier, payload, *, expected=0, content=None, enabled=True, frames=None):
         stored_content = content
+        staged = {}
+        if kind == "reaction":
+            # Reimporting identical bytes reuses both the ID and revision 1.
+            # Persist a write identity without changing the legacy table shape.
+            payload = {**payload, "_write_id": os.urandom(16).hex()}
         if kind == "reaction" and isinstance(content, (bytes, bytearray, memoryview)) and len(content) > 0:
             mime_type = ""
             if isinstance(payload, dict):
                 desc = payload.get("descriptor")
                 if isinstance(desc, dict):
                     mime_type = str(desc.get("mime_type") or "")
-            stored_content = self._store_reaction_bytes(bytes(content), mime_type=mime_type)
+            stored_content = self._store_reaction_bytes(bytes(content), staged, mime_type=mime_type)
         stored_frames = None
         if frames is not None:
             stored_frames = [
-                (position, self._store_reaction_bytes(bytes(image)) if isinstance(image, (bytes, bytearray, memoryview)) and len(image) > 0 else image)
+                (position, self._store_reaction_bytes(bytes(image), staged) if isinstance(image, (bytes, bytearray, memoryview)) and len(image) > 0 else image)
                 for position, image in frames
             ]
-        with self.db() as db:
+        with self._media_commit(staged) as db:
             old = db.execute("SELECT * FROM items WHERE owner=? AND kind=? AND id=?", (owner, kind, identifier)).fetchone()
             if (old["revision"] if old else 0) != expected:
                 raise TaskError("semantic_conflict", "item changed; refresh before saving")
@@ -790,7 +870,8 @@ class SemanticStore:
                 ).fetchall()
             if not rows:
                 break
-            updates: list[tuple[bytes, str, str, str]] = []
+            updates = []
+            staged = {}
             for row in rows:
                 last_rowid = int(row["rowid"])
                 raw = bytes(row["content"])
@@ -804,16 +885,15 @@ class SemanticStore:
                         mime_type = str(desc.get("mime_type") or "")
                 except (TypeError, ValueError, AttributeError):
                     pass
-                marker = self._store_reaction_bytes(raw, mime_type=mime_type)
-                updates.append((marker, row["owner"], row["kind"], row["id"]))
-                items_migrated += 1
-                bytes_offloaded += max(0, len(raw) - len(marker))
+                marker = self._store_reaction_bytes(raw, staged, mime_type=mime_type)
+                updates.append((marker, row["rowid"], raw))
             if updates:
-                with self.db() as db:
-                    db.executemany(
-                        "UPDATE items SET content = ? WHERE owner = ? AND kind = ? AND id = ?",
-                        updates,
-                    )
+                with self._media_commit(staged) as db:
+                    for marker, rowid, raw in updates:
+                        if db.execute("UPDATE items SET content=? WHERE rowid=? AND kind='reaction' AND content=?",
+                                      (marker, rowid, raw)).rowcount:
+                            items_migrated += 1
+                            bytes_offloaded += max(0, len(raw) - len(marker))
 
         last_rowid = 0
         while True:
@@ -825,23 +905,23 @@ class SemanticStore:
                 ).fetchall()
             if not rows:
                 break
-            frame_updates: list[tuple[bytes, str, str, int]] = []
+            frame_updates = []
+            staged = {}
             for row in rows:
                 last_rowid = int(row["rowid"])
                 raw = bytes(row["content"])
                 if not raw or self.is_reaction_file_marker(raw):
                     already_file_backed += 1
                     continue
-                marker = self._store_reaction_bytes(raw)
-                frame_updates.append((marker, row["owner"], row["id"], row["position"]))
-                frames_migrated += 1
-                bytes_offloaded += max(0, len(raw) - len(marker))
+                marker = self._store_reaction_bytes(raw, staged)
+                frame_updates.append((marker, row["rowid"], raw))
             if frame_updates:
-                with self.db() as db:
-                    db.executemany(
-                        "UPDATE reaction_frames SET content = ? WHERE owner = ? AND id = ? AND position = ?",
-                        frame_updates,
-                    )
+                with self._media_commit(staged) as db:
+                    for marker, rowid, raw in frame_updates:
+                        if db.execute("UPDATE reaction_frames SET content=? WHERE rowid=? AND content=?",
+                                      (marker, rowid, raw)).rowcount:
+                            frames_migrated += 1
+                            bytes_offloaded += max(0, len(raw) - len(marker))
 
         return {
             "items_migrated": items_migrated,
@@ -851,38 +931,34 @@ class SemanticStore:
         }
 
     def gc_unreferenced_reaction_files(self, *, min_age_seconds: float = 300.0) -> dict[str, int]:
-        """Remove unreferenced files under ``media/reactions`` older than *min_age_seconds*.
-
-        The cutoff timestamp is captured *before* reading committed SQLite
-        references so concurrent writers that flush a new file to disk before
-        committing their metadata row are protected by the grace window.
-        """
+        """Enumerate outside the media lock, then check references and age under it."""
         if not self.reaction_media_root.exists():
             return {"removed_files": 0, "reclaimed_bytes": 0}
         grace = max(0.0, float(min_age_seconds))
         cutoff = time.time() - grace
-        referenced: set[str] = set()
-        with self.db(read_only=True) as db:
-            for query in (
-                "SELECT content FROM items WHERE content IS NOT NULL",
-                "SELECT content FROM reaction_frames WHERE content IS NOT NULL",
-            ):
-                for row in db.execute(query):
-                    raw = bytes(row[0])
-                    if self.is_reaction_file_marker(raw):
-                        try:
-                            rel = raw[len(REACTION_FILE_MARKER):].decode("ascii", errors="strict")
-                        except UnicodeDecodeError:
-                            continue
-                        if _REACTION_MARKER_RE.match(rel):
-                            referenced.add(rel)
         removed = 0
         reclaimed = 0
+        candidates = {}
         for file_path in self.reaction_media_root.rglob("*"):
             if not file_path.is_file() or file_path.name.startswith("."):
                 continue
             rel = file_path.relative_to(self.reaction_media_root).as_posix()
-            if rel not in referenced:
+            if _REACTION_MARKER_RE.fullmatch(rel):
+                candidates[rel] = file_path
+        if not candidates:
+            return {"removed_files": 0, "reclaimed_bytes": 0}
+        with self._reaction_media_guard():
+            with self.db(read_only=True) as db:
+                for query in (
+                    "SELECT content FROM items WHERE substr(content, 1, ?) = ?",
+                    "SELECT content FROM reaction_frames WHERE substr(content, 1, ?) = ?",
+                ):
+                    for row in db.execute(query, (len(REACTION_FILE_MARKER), REACTION_FILE_MARKER)):
+                        rel = row[0][len(REACTION_FILE_MARKER):].decode("ascii", errors="replace")
+                        if not _REACTION_MARKER_RE.fullmatch(rel):
+                            return {"removed_files": 0, "reclaimed_bytes": 0}
+                        candidates.pop(rel, None)
+            for file_path in candidates.values():
                 try:
                     st = file_path.stat()
                     if grace > 0.0 and st.st_mtime >= cutoff:
@@ -896,26 +972,74 @@ class SemanticStore:
 
     def delete(self, owner, kind, identifier, *, expected):
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT revision FROM items WHERE owner=? AND kind=? AND id=?",
                              (owner, kind, identifier)).fetchone()
             if row is None:
                 raise TaskError("semantic_item_missing", "catalog item is unavailable")
             if row["revision"] != expected:
                 raise TaskError("semantic_conflict", "item changed; refresh before deleting")
-            db.execute("DELETE FROM vectors WHERE owner=? AND kind=? AND id=?", (owner, kind, identifier))
-            if kind == "reaction":
-                db.execute("DELETE FROM reaction_frames WHERE owner=? AND id=?", (owner, identifier))
-                db.execute("DELETE FROM reaction_fingerprints WHERE owner_key=? AND item_id=?", (owner, identifier))
-                db.execute(
-                    "DELETE FROM reaction_dedup_ignored_pairs WHERE owner_key=? AND (left_id=? OR right_id=?)",
-                    (owner, identifier, identifier),
-                )
-                db.execute("DELETE FROM uses WHERE owner=? AND id=?", (owner, identifier))
-                db.execute("DELETE FROM reaction_deliveries WHERE owner=? AND id=?", (owner, identifier))
-                db.execute("DELETE FROM reaction_affinity WHERE owner=? AND id=?", (owner, identifier))
-            db.execute("DELETE FROM items WHERE owner=? AND kind=? AND id=? AND revision=?",
-                       (owner, kind, identifier, expected))
+            self._delete_items(db, owner, kind, [identifier])
         return {"deleted": True}
+
+    @staticmethod
+    def _delete_items(db, owner, kind, ids):
+        """Remove validated records under the write lock. Only GC may unlink shared media."""
+        slots = ",".join("?" for _ in ids)
+        if kind == "reaction":
+            for table in ("reaction_frames", "uses", "reaction_deliveries", "reaction_affinity"):
+                db.execute(f"DELETE FROM {table} WHERE owner=? AND id IN ({slots})", (owner, *ids))
+            db.execute(f"DELETE FROM reaction_fingerprints WHERE owner_key=? AND item_id IN ({slots})", (owner, *ids))
+            db.execute("DELETE FROM reaction_dedup_ignored_pairs WHERE owner_key=? "
+                       f"AND (left_id IN ({slots}) OR right_id IN ({slots}))", (owner, *ids, *ids))
+        for table in ("vectors", "items"):
+            db.execute(f"DELETE FROM {table} WHERE owner=? AND kind=? AND id IN ({slots})", (owner, kind, *ids))
+
+    def delete_reactions(self, owner, targets, *, matches, validate, fingerprint_for, now):
+        """Delete only the listed versions and record their negative cache in one commit."""
+        from companion_v2.expression.reaction_dedup import (
+            ReactionFingerprint, TOMBSTONE_TTL_MANUAL_DELETE, TOMBSTONE_TTL_MANUAL_REJECT,
+        )
+        slots = ",".join("?" for _ in targets)
+        # Reuse the index in one read. Decode unindexed legacy images outside the write lock.
+        with self.db(read_only=True) as db:
+            fingerprints = {row["item_id"]: ReactionFingerprint.from_row(row) for row in db.execute(
+                f"SELECT * FROM reaction_fingerprints WHERE owner_key=? AND item_id IN ({slots})", (owner, *targets))}
+        for item_id in targets.keys() - fingerprints.keys():
+            try:
+                item = self.get(owner, "reaction", item_id)
+                if matches(item, targets[item_id]):
+                    fingerprints[item_id] = fingerprint_for(item)
+            except TaskError as error:
+                if error.code not in {"semantic_item_missing", "reaction_media_missing", "reaction_media_corrupt"}:
+                    raise
+        deleted, conflicts, missing, failed = [], [], [], []
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            validate()
+            rows = {row["id"]: row for row in db.execute(
+                f"SELECT {self._METADATA_COLUMNS} FROM items WHERE owner=? AND kind='reaction' AND id IN ({slots})",
+                (owner, *targets))}
+            for item_id, target in targets.items():
+                if item_id not in rows:
+                    missing.append(item_id)
+                    continue
+                item = self._decode_item_row(rows[item_id], include_content=False)
+                if not matches(item, target):
+                    conflicts.append(item_id)
+                    continue
+                fp = fingerprints.get(item_id)
+                if fp is None:
+                    failed.append(item_id)
+                    continue
+                pending = not item["enabled"] and item["payload"].get("collection_state") == "awaiting_confirmation"
+                self._write_tombstone(db, owner, fp, reason="manual_reject" if pending else "manual_delete",
+                                      ttl_seconds=TOMBSTONE_TTL_MANUAL_REJECT if pending else TOMBSTONE_TTL_MANUAL_DELETE,
+                                      now=now)
+                deleted.append(item_id)
+            if deleted:
+                self._delete_items(db, owner, "reaction", deleted)
+        return {"deleted_ids": deleted, "conflicts": conflicts, "missing": missing, "failed_ids": failed}
 
     def record_reaction_collection(self, owner, run_key, scope, status, *, at, code=None, item_id=None, detail=None):
         terminal = {"added", "pending_confirmation", "duplicate", "rejected", "failed", "cancelled"}
@@ -968,6 +1092,10 @@ class SemanticStore:
 
     def promote_reaction_owner(self, source_owner, target_owner):
         """Copy a legacy window-owned reaction catalog to its stable role owner."""
+        with self._reaction_media_guard():
+            return self._promote_reaction_owner_locked(source_owner, target_owner)
+
+    def _promote_reaction_owner_locked(self, source_owner, target_owner):
         if source_owner == target_owner:
             return False
         with self.db() as db:
@@ -1254,13 +1382,17 @@ class SemanticStore:
 
     def put_reaction_tombstone(self, owner, fingerprint, *, reason, ttl_seconds=None, now=None):
         """Record a negative-cache tombstone for a rejected or deleted reaction."""
+        with self.db() as db:
+            self._write_tombstone(db, owner, fingerprint, reason=reason, ttl_seconds=ttl_seconds, now=now)
+
+    @staticmethod
+    def _write_tombstone(db, owner, fingerprint, *, reason, ttl_seconds, now):
         from companion_v2.expression.reaction_dedup import TOMBSTONE_REASONS
         if reason not in TOMBSTONE_REASONS:
             raise ValueError("invalid tombstone reason")
         ts = float(time.time() if now is None else now)
         expires_at = None if ttl_seconds is None else ts + max(0.0, float(ttl_seconds))
-        with self.db() as db:
-            db.execute(
+        db.execute(
                 """INSERT INTO reaction_dedup_tombstones
                    (owner_key, fingerprint_key, sha256, phash, dhash, thumb64_rgb,
                     aspect_ratio, is_animated, keyframe_hashes_json, reason, expires_at, created_at)

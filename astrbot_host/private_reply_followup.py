@@ -14,6 +14,7 @@ pre-first-token soft barge-in or ordinary post-delivery handling.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import logging
 import time
@@ -81,6 +82,7 @@ class _ActiveReply:
     attachments: list[Any] = field(default_factory=list)
     applied_attachments: int = 0
     allow_media_fold: bool = True
+    media_preparation: asyncio.Lock | None = None
 
 
 def _entry_has_media_or_forward(event) -> bool:
@@ -279,6 +281,15 @@ class PrivateReplyFollowUps:
         self._record_event_token(event, token)
         self._active[key] = active
         return active
+
+    def preparation_lock(self, key, *, media: bool) -> asyncio.Lock | None:
+        """Order inputs behind media that cannot join this pre-request window."""
+        active = self.active_for(key)
+        if active is None or active.allow_media_fold or active.request_started:
+            return None
+        if media and active.media_preparation is None:
+            active.media_preparation = asyncio.Lock()
+        return active.media_preparation
 
     def fold(self, key, event, text, *, allow_empty=False, attachments=()):
         """Append a text, quote, or image follow-up while request preparation is pending."""

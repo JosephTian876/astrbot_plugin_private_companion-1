@@ -12,6 +12,7 @@ from companion_v2.role_work.codec import activity_from_json
 from companion_v2.role_work.models import RoleActivityState as State
 from companion_v2.role_work.models import RoleSleepReceipt
 from companion_v2.role_work.state.ownership import role_owner
+from companion_v2.role_work.state.snapshot_projection import build_sleep_state_changed_payload
 from companion_v2.storage.read_cache import cached_read
 
 from .physiology import (actual_sleep_seconds, oversleep_extension, sleep_profile,
@@ -537,6 +538,24 @@ class RoleBodyClock:
             "sleep_quality_range": [receipt.quality_min, receipt.quality_max] if receipt else None,
             **profile}
 
+    def _emit_sleep_event(self, activity, *, source, action="", resting_override=None, sleep_state_override=None):
+        emitter = getattr(self.runtime, "emit_extension_event", None)
+        if not callable(emitter) or activity is None:
+            return
+        payload = build_sleep_state_changed_payload(
+            activity,
+            source=source,
+            action=action,
+            resting_override=resting_override,
+            sleep_state_override=sleep_state_override,
+        )
+        if payload is None:
+            return
+        try:
+            emitter("role.state_changed", payload)
+        except Exception:
+            pass
+
     def interrupt(self, context, activity_id, *, observed_at, grace_minutes):
         """Record one real wake-up; repeated messages while awake do not add interruptions."""
         owner = role_owner(context)
@@ -560,9 +579,17 @@ class RoleBodyClock:
                           interruptions=interruptions, early_interruptions=early_interruptions,
                           quality_min=quality_min, quality_max=quality_max,
                           wake_until=at + timedelta(minutes=max(0, grace_minutes)))
-        return self.life.transition_activity(activity_id, owner=owner, expected_revision=activity.revision,
+        changed = self.life.transition_activity(activity_id, owner=owner, expected_revision=activity.revision,
             state=State.PAUSED, operation_id="sleep-interrupt-" + digest([activity_id, activity.revision]),
             observed_at=at, checkpoint="用户消息打断睡眠；进入清醒宽限后再评估是否续睡", sleep=updated)
+        self._emit_sleep_event(
+            changed,
+            source="body_clock.interrupt",
+            action="sleep.interrupted",
+            resting_override=False,
+            sleep_state_override="interrupted",
+        )
+        return changed
 
     def _legacy_receipt(self, activity):
         target = max(1, min(1440, round((activity.work.due_at - activity.started_at).total_seconds() / 60)))
@@ -632,6 +659,23 @@ class RoleBodyClock:
                         operation_id="sleep-resume-" + digest([activity.activity_id, activity.revision]),
                         observed_at=at, checkpoint="清醒间隔结束，继续补足本段睡眠", work=work, sleep=cleared)
                 resumed.append(changed)
+        for changed in resumed:
+            if changed.state is State.COMPLETED:
+                self._emit_sleep_event(
+                    changed,
+                    source="body_clock.resume_due",
+                    action="sleep.wake",
+                    resting_override=False,
+                    sleep_state_override="awake",
+                )
+            elif changed.state is State.ACTIVE:
+                self._emit_sleep_event(
+                    changed,
+                    source="body_clock.resume_due",
+                    action="sleep.resumed",
+                    resting_override=True,
+                    sleep_state_override="sleeping",
+                )
         return tuple(resumed)
 
     def finish_due(self, context, allow_oversleep=True):
@@ -640,12 +684,13 @@ class RoleBodyClock:
         if not any(item.work.due_at <= at for item in self.active(context, "sleep")):
             return ()
         finished = []
+        pending_events = []
         with self.runtime.transaction():
             for activity in self.active(context, "sleep"):
                 if activity.work.due_at > at:
                     continue
                 if not sleep_receipt_plausible_for_wake(self.runtime, context, activity):
-                    self.finish(
+                    cancelled = self.finish(
                         context,
                         activity,
                         operation_id="sleep-tz-reconcile-" + digest([activity.activity_id, activity.revision]),
@@ -653,6 +698,7 @@ class RoleBodyClock:
                         checkpoint=TZ_RECONCILED_CHECKPOINT_PREFIX + "已变更，原时区自动睡眠已取消",
                         state=State.CANCELLED,
                     )
+                    pending_events.append((cancelled, "body_clock.finish_due.tz_reconcile", "sleep.cancelled", False, "interrupted"))
                     continue
                 receipt = activity.sleep or self._legacy_receipt(activity)
                 elapsed = max(0, round((at - activity.updated_at).total_seconds()))
@@ -668,31 +714,28 @@ class RoleBodyClock:
                 if extension:
                     slept = replace(receipt, slept_seconds=total, oversleep_minutes=extension)
                     work = replace(activity.work, due_at=activity.work.due_at + timedelta(minutes=extension))
-                    self.life.transition_activity(activity.activity_id, owner=role_owner(context),
+                    extended = self.life.transition_activity(activity.activity_id, owner=role_owner(context),
                         expected_revision=activity.revision, state=State.ACTIVE,
                         operation_id="sleep-oversleep-" + digest([activity.activity_id, activity.revision]),
                         observed_at=at, checkpoint="睡眠延长片刻，稍后自然醒来", work=work, sleep=slept)
+                    pending_events.append((extended, "body_clock.finish_due.oversleep", "sleep.extended", True, "sleeping"))
                     continue
                 low, high = sleep_quality_range(receipt.workload_score, debt,
                                                  receipt.interruptions, receipt.early_interruptions)
                 completed = replace(receipt, slept_seconds=total, wake_until=None,
                                      quality_min=low, quality_max=high)
-                finished.append(self.life.transition_activity(activity.activity_id, owner=role_owner(context),
+                woke = self.life.transition_activity(activity.activity_id, owner=role_owner(context),
                     expected_revision=activity.revision, state=State.COMPLETED,
                     operation_id="body-wake-" + digest([activity.activity_id, activity.revision]),
-                    observed_at=at, checkpoint="睡眠结束；记录实际恢复与睡眠质量范围", sleep=completed))
-                emitter = getattr(self.runtime, "emit_extension_event", None)
-                if callable(emitter):
-                    try:
-                        emitter("role.state_changed", {
-                            "kind": "sleep",
-                            "asleep": False,
-                            "is_sleeping": False,
-                            "sleep_state": "awake",
-                            "role_id": role_owner(context).persona_id,
-                            "context_key": getattr(context, "key", ""),
-                            "source": "body_clock.finish_due",
-                        })
-                    except Exception:
-                        pass
+                    observed_at=at, checkpoint="睡眠结束；记录实际恢复与睡眠质量范围", sleep=completed)
+                finished.append(woke)
+                pending_events.append((woke, "body_clock.finish_due", "sleep.wake", False, "awake"))
+        for changed, src, act_name, resting_flag, state_name in pending_events:
+            self._emit_sleep_event(
+                changed,
+                source=src,
+                action=act_name,
+                resting_override=resting_flag,
+                sleep_state_override=state_name,
+            )
         return tuple(finished)

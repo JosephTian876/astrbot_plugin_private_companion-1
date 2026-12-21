@@ -1,5 +1,7 @@
 """Unified state and platform-presentation options with exact private grants."""
 
+from functools import lru_cache
+
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.execution.models import digest
@@ -360,6 +362,7 @@ def role_target_for(context):
                         bot_id=context.scope.bot_id)
 
 
+@lru_cache(maxsize=1)
 def configuration_fields():
     fields = []
     for name, value in DEFAULTS.items():

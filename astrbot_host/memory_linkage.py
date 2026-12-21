@@ -6,6 +6,7 @@ from typing import Any
 from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
 from companion_v2.adapters.astrbot.memory_providers import memory_provider_registry
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.execution.models import TaskError
 
 from .external_memory import memory_read_request, authorize_memory_request, validate_memory_request
 
@@ -126,4 +127,59 @@ async def read_external_memory_summary(controller, context) -> dict[str, Any]:
             "categories": [{"key": key, "count": counts[key]} for key in SUMMARY_CATEGORIES]}
 
 
-__all__ = ["read_external_memory_summary"]
+def mobile_summary_state(controller):
+    """Only a registered provider with revocable scope verification may serve a phone."""
+    providers = memory_provider_registry(controller.context)
+    if providers is None or providers.select() is None:
+        return "missing"
+    entry = providers.select("summary")
+    return "ready" if entry is not None and entry.linked_memory_read else "unsupported"
+
+
+async def mobile_summary(api, token):
+    """Authorise one current pairing on each provider check, even when other accounts are linked."""
+    from companion_v2.relationships.account_link_memory import read_scope
+
+    controller = api.controller
+    providers = memory_provider_registry(controller.context)
+    entry = providers.select("summary") if providers is not None else None
+    if entry is None or not entry.linked_memory_read:
+        return {"state": mobile_summary_state(controller)}
+    try:
+        user_id = api._mobile_together._mobile_user(token)
+        session, application, context = api.mobile_target_context(user_id)
+
+        def resolver():
+            if api._mobile_together._mobile_user(token) != user_id:
+                raise TaskError("mobile_session_invalid", "a valid pairing is required")
+            current = api.mobile_target_context(user_id)
+            if (not current or current[0] is not session or current[1] is not application
+                    or current[2].key != context.key or providers.select("summary") is not entry):
+                raise TaskError("memory_read_authorization_changed", "private scope changed")
+            return read_scope(application, context, "summary", include_linked=False)
+
+        request = memory_read_request(context, purpose="summary", max_chars=0)
+        leased = providers.issue_memory_read(entry, request, resolver)
+        raw = await providers.invoke(entry, "summary", leased)
+        validate_memory_request(providers, leased)
+    except TaskError as exc:
+        if exc.code in {"memory_read_authorization_changed", "memory_read_authorization_required",
+                        "account_link_memory_access_denied", "account_link_memory_scope_changed",
+                        "mobile_session_invalid", "authorization_denied"}:
+            return {"state": "denied"}
+        return {"state": "unavailable"}
+    except Exception:
+        return {"state": "unavailable"}
+    if not isinstance(raw, Mapping) or raw.get("state") != "ready" or raw.get("ok") is not True:
+        status = raw.get("status") if isinstance(raw, Mapping) else None
+        return {"state": status if status in ("denied", "unsupported") else "unavailable"}
+    counts = raw.get("counts")
+    keys = (*SUMMARY_CATEGORIES, "total")
+    if (not isinstance(counts, Mapping) or any(type(counts.get(k)) is not int or counts[k] < 0 for k in keys)
+            or counts["total"] != sum(counts[k] for k in SUMMARY_CATEGORIES)):
+        return {"state": "unavailable"}
+    return {"state": "ready", "available": True, "total_memories": counts["total"],
+            "counts": {key: counts[key] for key in keys}}
+
+
+__all__ = ["read_external_memory_summary", "mobile_summary_state", "mobile_summary"]

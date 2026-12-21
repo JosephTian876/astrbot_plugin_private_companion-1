@@ -10,12 +10,24 @@ from companion_v2.execution.models import SideEffect, WorkerOwnership
 
 
 class AstrBotWorkerLifecycle:
-    def __init__(self):
+    def __init__(self, loop=None):
         self.process_id = os.getpid()
         self.process_started_at = datetime.fromtimestamp(psutil.Process().create_time(), timezone.utc)
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+        self._loop = loop
 
     def capture(self):
-        return WorkerOwnership(self.process_id, self.process_started_at, str(id(asyncio.get_running_loop())))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._loop
+            if loop is None:
+                raise
+        return WorkerOwnership(self.process_id, self.process_started_at, str(id(loop)))
 
     def stopped_proof(self, attempt):
         owner = attempt.ownership

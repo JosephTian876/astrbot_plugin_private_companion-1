@@ -500,7 +500,7 @@
 .wb-quota-input.is-preset{position:absolute;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;margin:0;padding:0;border:0}
 .wb-quota-input.is-custom{display:inline-flex;align-items:center;gap:var(--sp-1)}
 .wb-control .wb-quota-input.is-custom input[type=number]{width:5.5rem;min-width:4.5rem;min-height:30px;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-xs);background:var(--t-surface-raised);text-align:right;font-variant-numeric:tabular-nums}
-.wb-card[data-review-collapsed="true"] .wb-field:not([data-wb-row="enable_group_nsfw_private_fallback"]){display:none}
+.wb-card[data-review-collapsed="true"] .wb-field:not([data-wb-row="enable_group_nsfw_private_fallback"]):not([data-search-revealed]){display:none}
 .wb-review-collapsed-hint{margin:var(--sp-2) 0 0;padding:var(--sp-2) var(--sp-3);border:1px dashed var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft);color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.6}
 /* 面板右下角还有那间小屋子（见 shell.css 的画中画）：动作条把文字让开，
    按钮始终在左边，不会被它压住。 */

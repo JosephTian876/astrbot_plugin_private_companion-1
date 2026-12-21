@@ -33,8 +33,10 @@ class MemoryWebAPI:
                 (PREFIX + "/clear/preview", self.preview_clear, ["GET"], "Preview clearing this private relationship's facts"),
                 (PREFIX + "/clear", self.clear, ["POST"], "Clear the previewed private fact archive"),
                 (PREFIX + "/reflections", self.reflections, ["GET"], "Inspect pending memory extraction and repair status"),
+                (PREFIX + "/reflections/failures", self.reflection_failures, ["GET"], "Inspect failed or unresolved memory reflections without raw text"),
                 (PREFIX + "/reflections/retry", self.retry_reflection, ["POST"], "Repair a known failed memory extraction"),
                 (PREFIX + "/reflections/queue", self.queue_reflection, ["POST"], "Continue one requested memory reflection in the background"),
+                (PREFIX + "/reflections/queue-batch", self.queue_reflections_batch, ["POST"], "Continue selected settled failed memory reflections in the background"),
                 (PREFIX + "/reflections/discard", self.discard_reflection, ["POST"], "Close one stuck failed or partial memory reflection"),
                 (PREFIX + "/overview", self.overview, ["GET"], "Read authorized memory and linkage counts"),
                 (PREFIX + "/settings", self.settings, ["GET"], "Read unified V2 memory configuration"),
@@ -130,6 +132,62 @@ class MemoryWebAPI:
 
     async def queue_reflection(self):
         return await self._submit_reflection(background=True)
+
+    async def reflection_failures(self):
+        from .web_api import outcome_response
+        try:
+            query = request.query
+            if set(query.keys()) - {"limit", "after_id"} or any(len(query.getlist(k)) != 1 for k in query.keys()):
+                raise ValueError()
+            limit = int(query.get("limit", "20"))
+            after_id = query.get("after_id", "")
+            username = request.username
+            async with self.controller._control_lock:
+                session, runtime, observed_at, resolved_username = self._snapshot(username)
+
+            def load():
+                manager, context = self._build_reflection_manager(session, runtime, resolved_username, observed_at)
+                return manager.list_failures(context, limit=limit, after_id=after_id)
+
+            return outcome_response(await asyncio.to_thread(load))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("memory_storage_unavailable", "the memory store is not available"))
+        except (ValueError, TypeError):
+            return outcome_response(Outcome.failed("memory_request_invalid", "invalid reflection failure query"))
+
+    async def queue_reflections_batch(self):
+        from .web_api import outcome_response
+        try:
+            raw = await request.body()
+            if len(raw) > 32768 or request.query:
+                raise ValueError()
+            def unique(pairs):
+                values = {}
+                for key, value in pairs:
+                    if key in values:
+                        raise ValueError()
+                    values[key] = value
+                return values
+            arguments = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+            if type(arguments) is not dict or set(arguments) != {"items", "operation_key"}:
+                raise ValueError()
+            username = request.username
+            async with self.controller._control_lock:
+                session, runtime, observed_at, resolved_username = self._snapshot(username)
+
+            def execute():
+                manager, context = self._build_reflection_manager(session, runtime, resolved_username, observed_at)
+                return manager.enqueue_batch(context, items=arguments["items"], operation_key=arguments["operation_key"])
+
+            return outcome_response(await asyncio.to_thread(execute))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("memory_storage_unavailable", "the memory store is not available"))
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return outcome_response(Outcome.failed("memory_request_invalid", "invalid reflection batch enqueue command"))
 
     async def discard_reflection(self):
         from .web_api import outcome_response

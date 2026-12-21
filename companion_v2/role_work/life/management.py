@@ -395,12 +395,15 @@ class RoleLifeManagement:
                     "code": getattr(value, "failure_code", None)})
         # Trigger receipts survive restarts and contain no journal body.
         triggers = self.app.journal_triggers
-        persisted = self.runtime.read_all("""SELECT operation_id, state FROM operations
-            WHERE owner = ? AND idempotency_key = operation_id || ':' || ?
-            ORDER BY created_at DESC, rowid DESC LIMIT 40""", (triggers.OWNER, self.context.key))
+        persisted = self.runtime.read_all("""SELECT o.operation_id, m.value AS binding FROM operations o
+            LEFT JOIN runtime_metadata m ON m.key = ? || o.operation_id
+            WHERE o.owner = ? AND o.idempotency_key = o.operation_id || ':' || ?
+            ORDER BY o.created_at DESC, o.rowid DESC LIMIT 40""",
+            (triggers.binding_key(""), triggers.OWNER, self.context.key))
         persisted_ids = {row["operation_id"] for row in persisted}
         receipts = [r for r in receipts if r.get("operation_id") not in persisted_ids]
         newest = set()
+        sleep_by_id = {a.activity_id: a for a in sleep_activities}
         active_journal_targets = {
             (j["kind"], j["local_date"]) for j in journals if j["state"] == JournalState.ACTIVE.value
         }
@@ -411,6 +414,14 @@ class RoleLifeManagement:
                 continue
             receipt = triggers._receipt(self.context, operation)
             lineage = operation.operation.version.lineage_id
+            try:
+                binding = json.loads(row["binding"] or "{}")
+                if not isinstance(binding, dict):
+                    binding = {}
+                if binding.get("local_date"):
+                    index_day(binding["local_date"])
+            except (TypeError, ValueError):
+                binding = {}
             if lineage not in known_targets:
                 created = operation.created_at.astimezone(zone).date()
                 index_day(created.isoformat())
@@ -422,6 +433,19 @@ class RoleLifeManagement:
             # Only the newest failed/abandoned attempt for this day/kind can be retried.
             retryable = receipt.retryable and bool(target) and is_newest and not target_has_body
             abandonable = receipt.abandonable and bool(target) and is_newest and not target_has_body
+            if row["binding"] and any(binding.get(k) != v for k, v in target.items()):
+                retryable = False
+                abandonable = False
+            if target.get("kind") == JournalKind.DREAM.value:
+                sleep_id = binding.get("activity_id")
+                activity = sleep_by_id.get(sleep_id) if isinstance(sleep_id, str) else None
+                if (activity and activity.state is State.COMPLETED and activity.work is not None
+                        and activity.work.context_key == self.context.key
+                        and activity.revision == binding.get("activity_revision")
+                        and sleep_days[sleep_id] == target["local_date"]):
+                    target.update(activity_id=sleep_id, activity_revision=activity.revision)
+                else:
+                    retryable = False
             receipts.append({**target, "key": row["operation_id"], "state": receipt.state,
                 "code": receipt.failure_code, "operation_id": row["operation_id"],
                 "retryable": retryable, "abandonable": abandonable})
@@ -607,15 +631,13 @@ class RoleLifeManagement:
         kind_raw = data.get("kind")
         local_date = data.get("local_date")
         if not kind_raw or not local_date:
-            binding_key_fn = getattr(triggers, "binding_key", None)
-            if callable(binding_key_fn):
-                binding_row = self.runtime.read_one(
-                    "SELECT value FROM runtime_metadata WHERE key = ?",
-                    (binding_key_fn(operation_id),),
-                )
-                binding = json.loads(binding_row["value"]) if binding_row is not None else {}
-                kind_raw = kind_raw or binding.get("kind")
-                local_date = local_date or binding.get("local_date")
+            binding_row = self.runtime.read_one(
+                "SELECT value FROM runtime_metadata WHERE key = ?",
+                (triggers.binding_key(operation_id),),
+            )
+            binding = json.loads(binding_row["value"]) if binding_row is not None else {}
+            kind_raw = kind_raw or binding.get("kind")
+            local_date = local_date or binding.get("local_date")
         if not kind_raw or not local_date:
             op = require(self.operations.get(operation_id))
             zone = ZoneInfo(timezone_name)
@@ -702,6 +724,7 @@ class RoleLifeManagement:
                 await self.life.preflight()
                 self.authorize(operator)
             operation = OperationRef(op_id, "role.life.management", self.context.scope, VersionRef(op_id, 1), op_id)
+            pending_sleep_events = []
             with self.runtime.transaction():
                 reserved = require(self.operations.reserve(operation, parameter_hash=digest(data), observed_at=self.app.now()))
                 if reserved.replayed:
@@ -711,13 +734,16 @@ class RoleLifeManagement:
                     result = self._add_text(data, op_id)
                 elif action == "sleep":
                     self.life.refresh()
-                    a = self.life.start_sleep(op_id, data["minutes"], sleep_kind="manual")
+                    a = self.life.start_sleep(
+                        op_id, data["minutes"], sleep_kind="manual", _pending_events=pending_sleep_events,
+                    )
                     result = {"activity_id": a.activity_id}
                 elif action == "read":
                     a = self.life.start_reading(identifier, expected_revision=revision, request_id=op_id)
                     result = {"activity_id": a.activity_id}
                 elif action == "wake":
-                    a = self.life.wake(identifier, expected_revision=revision, operation_id=op_id + ":wake")
+                    a = self.life.wake(identifier, expected_revision=revision, operation_id=op_id + ":wake",
+                                       _pending_events=pending_sleep_events)
                     result = {"activity_id": a.activity_id}
                 elif action in ("cancel", "withdraw"):
                     a = self._activity(identifier, current=False)
@@ -738,9 +764,21 @@ class RoleLifeManagement:
                                 self.app.life_runtime.cancel_activity(related.activity_id)
                     if a.state not in (State.COMPLETED, State.CANCELLED):
                         if action == "cancel" and a.work.kind == "sleep":
-                            self.app.role_state.body_clock.finish(self.context, a, operation_id=op_id + ":cancel",
-                                observed_at=self.app.now(), checkpoint="睡眠被手动结束并保留实际睡眠时长",
-                                state=State.CANCELLED)
+                            now_cancel = self.app.now()
+                            cancelled_sleep = self.app.role_state.body_clock.finish(
+                                self.context, a, operation_id=op_id + ":cancel",
+                                observed_at=now_cancel, checkpoint="睡眠被手动结束并保留实际睡眠时长",
+                                state=State.CANCELLED,
+                            )
+                            self.life._emit_sleep_state_changed(
+                                cancelled_sleep,
+                                source="role_life.management.cancel",
+                                action="sleep.cancelled",
+                                now=now_cancel,
+                                resting_override=False,
+                                sleep_state_override="interrupted",
+                                pending_events=pending_sleep_events,
+                            )
                         else:
                             self.app.role_life.transition_activity(identifier, owner=self.owner, expected_revision=revision,
                                 state=State.CANCELLED, operation_id=op_id + ":cancel", observed_at=self.app.now())
@@ -824,6 +862,14 @@ class RoleLifeManagement:
                 require(self.operations.transition(op_id, expected_state=OperationState.ACCEPTED,
                     next_state=OperationState.COMPLETED, observed_at=self.app.now()))
             self.app.notify()
+            if pending_sleep_events:
+                emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
+                if callable(emitter):
+                    for payload in pending_sleep_events:
+                        try:
+                            emitter("role.state_changed", payload)
+                        except Exception:
+                            pass
             return Outcome.success({"operation_id": op_id, **result})
         except TaskError as error:
             return Outcome.failed(error.code, str(error))

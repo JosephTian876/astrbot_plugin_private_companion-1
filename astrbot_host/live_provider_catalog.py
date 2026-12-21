@@ -363,7 +363,7 @@ def resolve_live_tts_provider(context: Any, candidate_ids: Iterable[str]) -> tup
     """Resolve the first live TTS provider matching ``candidate_ids`` in order.
 
     Indexes ``context.get_all_tts_providers()`` first so failover chains
-    (e.g. ``("tts_primary", "tts_backup_a", "tts_backup_b")``) never pass a
+    (e.g. ``("SyuanDrama3", "AlmoonDrama3", "fishaudio_drama3")``) never pass a
     comma-joined string or missing candidate ID into ``context.get_provider_by_id()``
     (which logs an unconditional Core ``[WARN]``).
     """

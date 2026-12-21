@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import re
 import secrets
 import time
@@ -48,6 +49,7 @@ class RoomTicket:
     native_v2: NativeRoomBinding | None = None
     room_id: str = ""
     invitation_id: str = ""
+    mobile_scope: str = field(default="", repr=False)
 
     @property
     def expired(self) -> bool:
@@ -121,6 +123,21 @@ class RoomMember:
     call_camera_frame: str = ""
     call_camera_updated_at: float = 0.0
     joined_at: float = field(default_factory=time.time)
+    # Public only within this room. Neither a platform ID nor a resume credential.
+    member_id: str = field(default_factory=lambda: secrets.token_urlsafe(16))
+    received_ids: set[str] = field(default_factory=set, repr=False)
+    mobile_scope: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class RoomTurn:
+    member_id: str
+    utterance_id: str
+    speaker_label: str
+    mode: str
+    member_revision: int
+    text_only: bool = False
+    turn_id: str = field(default_factory=lambda: secrets.token_hex(12))
 
 
 @dataclass
@@ -138,7 +155,9 @@ class RoomSession:
     history: list[dict[str, str]] = field(default_factory=list)
     media_state: dict[str, Any] = field(default_factory=dict)
     media_token: str = ""
+    media_offer: Any = field(default=None, repr=False)
     media_resolution_task: asyncio.Task | None = None
+    media_offer_revision: int = 0
     watch_events: list[dict[str, Any]] = field(default_factory=list)
     watch_event_sequence: int = 0
     watch_knowledge: str = ""
@@ -165,9 +184,15 @@ class RoomSession:
     integration_closed: bool = False
     generation_task: asyncio.Task | None = None
     active_utterance_id: str = ""
+    active_turn: RoomTurn | None = None
+    recent_transcripts: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=6), repr=False)
+    delivered_turns: set[str] = field(default_factory=set, repr=False)
     resume_token: str = ""
     detach_close_task: asyncio.Task | None = None
     last_activity_notify: float = 0.0
+    activity_target: tuple[str, str] | None = None
+    activity_revision: int = 0
+    activity_mode: str = ""
     call_active: bool = False
     call_last_user_activity: float = 0.0
     call_last_proactive_at: float = 0.0
@@ -194,8 +219,12 @@ class RoomSession:
     work_last_progress_check_at: float = 0.0
     novel_state: dict[str, Any] = field(default_factory=dict)
     novel_context: str = ""
+    novel_dialogue_position: tuple[str, int, int] | None = None
+    novel_history_offset: int = 0
     novel_last_progress_at: float = 0.0
     novel_progress_sequence: int = 0
+    novel_navigation_sequence: int = 0
+    novel_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     conversation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     astrbot_unified_msg_origin: str = ""
@@ -213,6 +242,7 @@ class RoomSession:
             overflow = len(self.history) - max_messages
             self.history = self.history[overflow:]
             self.imported_history_count = max(0, self.imported_history_count - overflow)
+            self.novel_history_offset = max(0, self.novel_history_offset - overflow)
             self.shared_experience_history_offset = max(0, self.shared_experience_history_offset - overflow)
 
     def cancel_generation(self) -> bool:

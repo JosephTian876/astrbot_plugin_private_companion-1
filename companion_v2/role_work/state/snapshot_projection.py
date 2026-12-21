@@ -15,9 +15,11 @@ import math
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from companion_v2.agenda.models import schedule_interruptibility
 from companion_v2.conversation.text_processing import strip_internal_expression_protocol
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
+from companion_v2.role_work.models import RoleActivityState as _RoleActivityState
 from companion_v2.sources.dependencies import active_validation_batch, validation_batch
 from companion_v2.sources.privacy import redact_text
 from companion_v2.storage.read_cache import cached_read, mutate_table
@@ -339,15 +341,6 @@ def read_role_state_projection(
     return projected_state, projected_mood
 
 
-def _normalize_interruptibility(item: Mapping[str, Any]) -> str:
-    from companion_v2.agenda.models import INTERRUPTIBILITY_CHOICES
-
-    planning = item.get("planning")
-    raw = planning.get("interruptibility") if isinstance(planning, Mapping) else None
-    cleaned = str(raw or item.get("interruptibility") or "").strip().lower().replace("-", "_")
-    return cleaned if cleaned in INTERRUPTIBILITY_CHOICES else ""
-
-
 def _occurrence_status(start_dt: datetime, end_dt: datetime, observed_at: datetime) -> str:
     if start_dt <= observed_at < end_dt:
         return "active"
@@ -388,7 +381,7 @@ def _project_calendar_occurrence(
         "end_at": stamp(end_dt),
         "duration_minutes": duration_minutes,
         "presence": _clean_str(item.get("presence"), limit=32),
-        "interruptibility": _normalize_interruptibility(item),
+        "interruptibility": schedule_interruptibility(item),
         "status": _occurrence_status(start_dt, end_dt, observed_at),
         "activity_kind": activity_kind,
         "room_category": room_category,
@@ -556,6 +549,7 @@ def read_today_calendar_projection(
     context: Any,
     *,
     now: datetime,
+    status: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Return ``(active_calendar_item, today_calendar_items)`` sorted chronologically."""
     if context is None:
@@ -569,6 +563,7 @@ def read_today_calendar_projection(
     day_end_utc = day_end_local.astimezone(timezone.utc)
 
     raw_items: list[Mapping[str, Any]] | None = None
+    complete = False
     calendar_svc = getattr(application, "calendar", None) if application is not None else None
     if calendar_svc is not None and callable(getattr(calendar_svc, "occurrences", None)):
         try:
@@ -580,6 +575,7 @@ def read_today_calendar_projection(
                 page = calendar_svc.occurrences(context, start=day_start_utc, end=day_end_utc)
             if isinstance(page, Mapping) and isinstance(page.get("items"), list):
                 raw_items = page["items"]
+                complete = page.get("partial") is False and not page.get("skipped")
         except Exception:
             raw_items = None
 
@@ -594,13 +590,20 @@ def read_today_calendar_projection(
     projected_rows: list[tuple[datetime, datetime, dict[str, Any]]] = []
     for raw in raw_items:
         if not isinstance(raw, Mapping):
+            complete = False
             continue
         parsed = _project_calendar_occurrence(raw, observed_at=observed_at)
         if parsed is not None:
             projected_rows.append(parsed)
+        elif raw.get("state") != "cancelled" and raw.get("kind", "role_plan") in _SAFE_CALENDAR_KINDS:
+            complete = False
 
     projected_rows.sort(key=lambda row: (row[0], row[1], row[2]["id"]))
     today_items = [row[2] for row in projected_rows[:_MAX_CALENDAR_ITEMS]]
+    if status is not None:
+        status.update(calendar_complete=complete and len(projected_rows) <= _MAX_CALENDAR_ITEMS,
+                      calendar_date=local_now.date().isoformat(), calendar_timezone=str(zone),
+                      calendar_revision=int(observed_at.timestamp() * 1_000_000), calendar_source="companion")
 
     active_candidates = [row for row in projected_rows[:_MAX_CALENDAR_ITEMS] if row[2]["status"] == "active"]
     active_item = dict(active_candidates[-1][2]) if active_candidates else None
@@ -845,6 +848,194 @@ def read_daily_outfit_projection(
     }
 
 
+def _same_window_sleep_activity(
+    application: Any,
+    runtime: Any,
+    context: Any,
+) -> Any:
+    """Return the latest private sleep activity belonging strictly to ``context``'s window."""
+    del runtime
+    if application is None or context is None:
+        return None
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return None
+    window_id = str(getattr(context, "key", "") or "").strip()
+    if not window_id:
+        return None
+    body_clock = getattr(getattr(application, "role_state", None), "body_clock", None)
+    if body_clock is None or not callable(getattr(body_clock, "_records", None)):
+        return None
+    try:
+        records = body_clock._records(context, kind="sleep")
+    except Exception:
+        return None
+    matched = [
+        item for item in (records or ())
+        if getattr(item, "work", None) is not None
+        and getattr(item.work, "kind", None) == "sleep"
+        and getattr(getattr(item, "scope", None), "kind", None) is ScopeKind.PRIVATE
+        and getattr(item, "scope", None) == scope
+        and str(getattr(item.work, "context_key", "") or "").strip() == window_id
+    ]
+    if not matched:
+        return None
+    active = next((item for item in matched if getattr(item, "state", None) is _RoleActivityState.ACTIVE), None)
+    return active if active is not None else matched[0]
+
+
+def project_sleep_execution(
+    activity: Any,
+    *,
+    context: Any = None,
+    now: datetime | None = None,
+    resting_override: bool | None = None,
+    sleep_state_override: str | None = None,
+) -> dict[str, Any] | None:
+    """Project one private sleep activity into a prose-free execution contract."""
+    if activity is None:
+        return None
+    work = getattr(activity, "work", None)
+    if work is not None and getattr(work, "kind", None) not in (None, "sleep"):
+        return None
+    scope = getattr(activity, "scope", None) or getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return None
+    window_id = str(
+        getattr(work, "context_key", "")
+        or getattr(context, "key", "")
+        or ""
+    ).strip()
+    if not window_id:
+        return None
+    role_id = str(
+        getattr(getattr(activity, "owner", None), "persona_id", "")
+        or (_canonical_role_id(context) if context is not None else "")
+        or ""
+    ).strip()
+    raw_revision = getattr(activity, "revision", 0)
+    revision = raw_revision if type(raw_revision) is int and raw_revision >= 0 else 0
+    started_raw = getattr(activity, "started_at", None)
+    updated_raw = getattr(activity, "updated_at", None) or started_raw
+    due_raw = getattr(work, "due_at", None) if work is not None else None
+    started_at = stamp(started_raw) if isinstance(started_raw, datetime) else (
+        started_raw if isinstance(started_raw, str) and started_raw.strip() else None
+    )
+    updated_at = stamp(updated_raw) if isinstance(updated_raw, datetime) else (
+        updated_raw if isinstance(updated_raw, str) and updated_raw.strip() else None
+    )
+    planned_wake_at = stamp(due_raw) if isinstance(due_raw, datetime) else (
+        due_raw if isinstance(due_raw, str) and due_raw.strip() else None
+    )
+    sleep_receipt = getattr(activity, "sleep", None)
+    sleep_kind = _clean_text(getattr(sleep_receipt, "kind", None), limit=32) or "night"
+
+    observed_utc = normalize_utc(now, field="sleep_observed_at") if isinstance(now, datetime) else None
+    due_utc = _parse_iso_utc(due_raw)
+
+    raw_state = getattr(activity, "state", None)
+    state_val = raw_state.value if isinstance(raw_state, _RoleActivityState) else str(raw_state or "").strip().lower()
+    if resting_override is not None:
+        resting: bool | None = bool(resting_override)
+        sleep_confirmed = True
+        sleep_state = _clean_text(sleep_state_override, limit=32) or ("sleeping" if resting else "awake")
+        if resting:
+            ended_at = None
+        else:
+            ended_at = stamp(observed_utc) if observed_utc is not None else updated_at
+            if updated_at is None:
+                updated_at = ended_at
+    elif state_val == _RoleActivityState.ACTIVE.value:
+        if observed_utc is not None and due_utc is not None and observed_utc >= due_utc:
+            resting = None
+            sleep_confirmed = False
+            sleep_state = "sleep_sync_pending"
+            ended_at = None
+        else:
+            resting = True
+            sleep_confirmed = True
+            sleep_state = "sleeping"
+            ended_at = None
+    elif state_val == _RoleActivityState.PAUSED.value:
+        resting = False
+        sleep_confirmed = True
+        sleep_state = "interrupted"
+        ended_at = None
+    elif state_val == _RoleActivityState.COMPLETED.value:
+        resting = False
+        sleep_confirmed = True
+        sleep_state = "awake"
+        ended_at = updated_at
+    elif state_val == _RoleActivityState.CANCELLED.value:
+        resting = False
+        sleep_confirmed = True
+        sleep_state = "interrupted"
+        ended_at = updated_at
+    else:
+        return None
+
+    return {
+        "resting": resting,
+        "asleep": resting,
+        "is_sleeping": resting,
+        "state": sleep_state,
+        "kind": sleep_kind,
+        "started_at": started_at,
+        "planned_wake_at": planned_wake_at,
+        "ended_at": ended_at,
+        "revision": revision,
+        "updated_at": updated_at,
+        "sleep_confirmed": sleep_confirmed,
+        "window_id": window_id,
+        "role_id": role_id,
+    }
+
+
+def read_active_sleep_execution_projection(
+    application: Any,
+    runtime: Any,
+    context: Any,
+    *,
+    now: datetime,
+) -> dict[str, Any] | None:
+    """Project this exact private window's authoritative sleep execution state."""
+    if application is None or context is None:
+        return None
+    if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+        return None
+    observed_at = _observed_now(application, now)
+    activity = _same_window_sleep_activity(application, runtime, context)
+    if activity is not None:
+        return project_sleep_execution(activity, context=context, now=observed_at)
+
+    body_clock = getattr(getattr(application, "role_state", None), "body_clock", None)
+    if body_clock is None or callable(getattr(body_clock, "_records", None)):
+        # A real RoleBodyClock with no sleep activity in this window has no window execution.
+        return None
+    raw = read_body_clock_projection(application, runtime, context, now=observed_at)
+    if not isinstance(raw, Mapping):
+        return None
+    window_id = str(getattr(context, "key", "") or "").strip()
+    role_id = _canonical_role_id(context)
+    resting = raw.get("resting")
+    sleep_confirmed = bool(raw.get("sleep_confirmed", resting is not None))
+    return {
+        "resting": resting,
+        "asleep": resting,
+        "is_sleeping": resting,
+        "state": raw.get("state"),
+        "kind": raw.get("kind") or "night",
+        "started_at": raw.get("started_at"),
+        "planned_wake_at": raw.get("planned_wake_at"),
+        "ended_at": raw.get("ended_at"),
+        "revision": raw.get("revision") if type(raw.get("revision")) is int else 0,
+        "updated_at": raw.get("updated_at") or raw.get("ended_at") or raw.get("started_at"),
+        "sleep_confirmed": sleep_confirmed,
+        "window_id": window_id,
+        "role_id": role_id,
+    }
+
+
 def read_body_clock_projection(
     application: Any,
     runtime: Any,
@@ -852,33 +1043,146 @@ def read_body_clock_projection(
     *,
     now: datetime,
 ) -> dict[str, Any] | None:
-    """Project the role's read-only physical sleep / body-clock receipt when present."""
-    del runtime
+    """Project this exact private window's read-only physical sleep / body-clock receipt."""
     if application is None or context is None:
+        return None
+    if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
         return None
     body_clock = getattr(getattr(application, "role_state", None), "body_clock", None)
     if body_clock is None or not callable(getattr(body_clock, "read", None)):
         return None
+    observed_at = _observed_now(application, now)
+    has_records = callable(getattr(body_clock, "_records", None))
+    activity = _same_window_sleep_activity(application, runtime, context) if has_records else None
+    if has_records and activity is None:
+        return None
     try:
-        raw = body_clock.read(context, now=now)
+        if has_records and activity is not None:
+            latest = body_clock.latest(context) if callable(getattr(body_clock, "latest", None)) else None
+            if latest is not None and getattr(latest, "activity_id", None) == getattr(activity, "activity_id", None):
+                raw = body_clock.read(context, now=observed_at)
+            else:
+                raw = body_clock.read(
+                    context,
+                    reference={"id": activity.activity_id, "revision": activity.revision},
+                    historical=True,
+                    now=observed_at,
+                )
+        else:
+            raw = body_clock.read(context, now=observed_at)
     except Exception:
-        return None
+        raw = None
+    execution = (
+        project_sleep_execution(activity, context=context, now=observed_at)
+        if activity is not None
+        else None
+    )
     if not isinstance(raw, Mapping):
-        return None
-    state = _clean_text(raw.get("state"), limit=32)
+        if execution is None:
+            return None
+        raw = {}
+    state = (execution["state"] if execution is not None else _clean_text(raw.get("state"), limit=32))
     if not state:
         return None
+    planned_wake_at = (
+        execution["planned_wake_at"]
+        if execution is not None
+        else (raw.get("planned_wake_at") if isinstance(raw.get("planned_wake_at"), str) else None)
+    )
+    if execution is not None:
+        resting = execution["resting"]
+        sleep_confirmed = execution["sleep_confirmed"]
+        revision = execution["revision"]
+        updated_at = execution["updated_at"]
+        window_id = execution["window_id"]
+        role_id = execution["role_id"]
+    else:
+        due_utc = _parse_iso_utc(planned_wake_at)
+        if state == "sleeping" and due_utc is not None and normalize_utc(observed_at, field="sleep_observed_at") >= due_utc:
+            state = "sleep_sync_pending"
+            resting = None
+            sleep_confirmed = False
+        else:
+            resting = state == "sleeping"
+            sleep_confirmed = True
+        raw_rev = raw.get("revision")
+        revision = raw_rev if type(raw_rev) is int and raw_rev >= 0 else 0
+        updated_at = (
+            raw.get("updated_at") if isinstance(raw.get("updated_at"), str)
+            else (raw.get("ended_at") if isinstance(raw.get("ended_at"), str) else None)
+        )
+        window_id = str(getattr(context, "key", "") or "").strip()
+        role_id = _canonical_role_id(context)
     return {
         "state": state,
-        "is_sleeping": state == "sleeping",
-        "kind": _clean_text(raw.get("kind"), limit=32),
-        "started_at": raw.get("started_at") if isinstance(raw.get("started_at"), str) else None,
-        "planned_wake_at": raw.get("planned_wake_at") if isinstance(raw.get("planned_wake_at"), str) else None,
-        "ended_at": raw.get("ended_at") if isinstance(raw.get("ended_at"), str) else None,
+        "is_sleeping": resting,
+        "resting": resting,
+        "sleep_confirmed": sleep_confirmed,
+        "kind": (execution["kind"] if execution is not None else _clean_text(raw.get("kind"), limit=32)),
+        "started_at": (
+            execution["started_at"] if execution is not None
+            else (raw.get("started_at") if isinstance(raw.get("started_at"), str) else None)
+        ),
+        "planned_wake_at": planned_wake_at,
+        "ended_at": (
+            execution["ended_at"] if execution is not None
+            else (raw.get("ended_at") if isinstance(raw.get("ended_at"), str) else None)
+        ),
+        "revision": revision,
+        "updated_at": updated_at,
+        "window_id": window_id,
+        "role_id": role_id,
         "slept_minutes": raw.get("slept_minutes") if isinstance(raw.get("slept_minutes"), int) else None,
         "target_minutes": raw.get("target_minutes") if isinstance(raw.get("target_minutes"), int) else None,
         "sleep_debt_minutes": _finite_float(raw.get("sleep_debt_minutes")),
         "workload_score": _finite_float(raw.get("workload_score")),
+    }
+
+
+def build_sleep_state_changed_payload(
+    activity: Any,
+    *,
+    context: Any = None,
+    source: str = "",
+    action: str = "",
+    now: datetime | None = None,
+    resting_override: bool | None = None,
+    sleep_state_override: str | None = None,
+) -> dict[str, Any] | None:
+    """Build a uniform, prose-free CEP v1 ``role.state_changed`` payload with ``kind='sleep'``."""
+    execution = project_sleep_execution(
+        activity,
+        context=context,
+        now=now,
+        resting_override=resting_override,
+        sleep_state_override=sleep_state_override,
+    )
+    if execution is None:
+        return None
+    resting = execution["resting"]
+    default_action = "sleep.start" if resting is True else ("sleep.pending" if resting is None else "sleep.end")
+    return {
+        "kind": "sleep",
+        "action": str(action or default_action),
+        "asleep": resting,
+        "is_sleeping": resting,
+        "resting": resting,
+        "sleep_state": execution["state"],
+        "sleep_status": execution["state"],
+        "sleep_kind": execution["kind"],
+        "started_at": execution["started_at"],
+        "planned_wake_at": execution["planned_wake_at"] or "",
+        "ended_at": execution["ended_at"],
+        "revision": execution["revision"],
+        "updated_at": execution["updated_at"],
+        "sleep_confirmed": execution["sleep_confirmed"],
+        "role_id": execution["role_id"],
+        "context_key": execution["window_id"],
+        "window_id": execution["window_id"],
+        "scope": "private",
+        "scope_kind": "private",
+        "source": str(source or ""),
+        "active_sleep_execution": execution,
     }
 
 
@@ -1029,18 +1333,22 @@ def build_schedule_changed_payload(
 ) -> dict[str, Any]:
     """Build a uniform CEP v1 ``role.state_changed`` payload with ``kind='schedule'``."""
     observed_at = _observed_now(application, now)
+    status = {}
     active_item, today_items = read_today_calendar_projection(
         application,
         runtime,
         context,
         now=observed_at,
+        status=status,
     )
     payload: dict[str, Any] = {
         "kind": "schedule",
+        **status,
         "action": str(action or "calendar.plan"),
         "source": str(source or ""),
         "role_id": _canonical_role_id(context),
         "context_key": str(getattr(context, "key", "") or ""),
+        "window_id": str(getattr(context, "key", "") or ""),
         "active_calendar_item": active_item,
         "items": today_items,
     }
@@ -1111,6 +1419,7 @@ def build_role_state_changed_payload(
         "source": str(source or "state_maintenance"),
         "role_id": _canonical_role_id(context),
         "context_key": str(getattr(context, "key", "") or ""),
+        "window_id": str(getattr(context, "key", "") or ""),
         "revision": (projected_state or {}).get("revision", resolved_revision),
         "updated_at": (projected_state or {}).get("updated_at") or resolved_updated_at,
         "location": (projected_state or {}).get("location"),
@@ -1133,8 +1442,11 @@ def build_role_state_changed_payload(
 __all__ = [
     "build_role_state_changed_payload",
     "build_schedule_changed_payload",
+    "build_sleep_state_changed_payload",
     "project_mood",
     "project_role_state",
+    "project_sleep_execution",
+    "read_active_sleep_execution_projection",
     "read_body_clock_projection",
     "read_daily_outfit_projection",
     "read_last_dream_projection",

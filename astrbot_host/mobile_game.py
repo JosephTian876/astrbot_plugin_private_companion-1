@@ -7,8 +7,10 @@ import inspect
 import re
 from typing import Any, Awaitable
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 from companion_v2.execution.models import TaskError
+from .activity_events import publish_activity
 from .mobile_together import MobileTogetherBridge, REQUEST_ID
 
 _GAME_TYPE_RE = re.compile(r"^[a-z0-9_]{1,80}$")
@@ -279,6 +281,21 @@ class MobileGameBridge(MobileTogetherBridge):
 
         return resolve_status()
 
+    def _publish_match(self, context, user_id, raw, result):
+        # The verified bridge owns the participant identity. A reused link
+        # does not start a second game. Old providers can reuse the room on
+        # rematch without assigning the new round a separate ID.
+        if result.get("reused_room") and not result.get("switched_game"):
+            return
+        match_id = _clean_text(raw.get("match_id") or raw.get("session_id"), 128)
+        if not match_id:
+            match_id = (uuid4().hex if result.get("rematched") or result.get("switched_game")
+                        else result["room_id"])
+        publish_activity(getattr(self.controller, "context", None), source="game",
+                         window_id=context.key, role_id=context.role_binding.role.subject_id, user_id=user_id,
+                         session_id=match_id, phase="start", revision=0, game_type=result["game_type"],
+                         room_id=result["room_id"])
+
     async def create(self, session_token: str, request_id: str, kind: str,
                      *, via_mobile_gateway: bool = False) -> dict[str, Any]:
         if type(request_id) is not str or not REQUEST_ID.fullmatch(request_id):
@@ -308,6 +325,7 @@ class MobileGameBridge(MobileTogetherBridge):
                 and cached_provider_ref[1] is provider_ref[1]
             )
             if same_provider and cached_kind == normalized_kind:
+                self._recheck_external_target(session_token, user_id, session, application, context, provider_ref)
                 self._create_receipts.move_to_end(receipt_key)
                 return {**cached_response, "result": dict(cached_response["result"])}
             if same_provider and cached_kind != normalized_kind:
@@ -351,6 +369,7 @@ class MobileGameBridge(MobileTogetherBridge):
             },
         }
         self._create_receipts[receipt_key] = (normalized_kind, provider_ref, response)
+        self._publish_match(context, user_id, raw, response["result"])
         self._create_receipts.move_to_end(receipt_key)
         while len(self._create_receipts) > _MAX_IDEMPOTENCY_ENTRIES:
             self._create_receipts.popitem(last=False)
@@ -402,7 +421,7 @@ class MobileGameBridge(MobileTogetherBridge):
         returned_kind = str(raw.get("game_type") or "").strip()
         if not new_room_id or not url or not _GAME_TYPE_RE.fullmatch(returned_kind):
             raise TaskError("mobile_game_result_invalid", "外部游戏插件没有返回有效的新一局链接")
-        return {
+        response = {
             "matched": True,
             "state": "succeeded",
             "result": {
@@ -414,3 +433,5 @@ class MobileGameBridge(MobileTogetherBridge):
                 "engine": "external_game_companion",
             },
         }
+        self._publish_match(context, user_id, raw, response["result"])
+        return response

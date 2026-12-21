@@ -24,8 +24,19 @@ class RoomToolTurn:
         self.room = room
         self.tools: dict[str, TogetherTool] = {}
         self.target = None
+        self._offers = {}
+        self._session = (room.mode, room.member_revision, room.activity_revision)
+        self._socket = room.websocket
+        self._turn = room.active_turn
         self.calls = set()
         self.actions = set()
+
+    def _current_session(self):
+        room = self.room
+        return (not room.integration_closed and room.websocket is self._socket
+                and not getattr(self._socket, "closed", False)
+                and room.active_turn is self._turn
+                and self._session == (room.mode, room.member_revision, room.activity_revision))
 
     async def _current(self):
         if self.room.mode not in {"work", "call"} or self.room.native_v2 is None:
@@ -34,22 +45,26 @@ class RoomToolTurn:
         if bus is None or not bus.extensions.has_together_tools():
             return None, {}
         resolved = await resolve_room_context(self.runtime, self.room)
-        if resolved is None:
+        if resolved is None or not self._current_session():
             return None, {}
         context = resolved.context
         target = (context.scope.native_scope_id, context.role_binding.role.subject_id, context.key)
-        tools = bus.extensions.together_tools_for(
+        tools = bus.extensions.together_tool_offers_for(
             user_id=target[0], role_id=target[1],
             window_ids=(context.key, getattr(context.scope, "key", "")),
         )
         return target, tools
 
     async def prepare(self):
-        self.target, self.tools = await self._current()
+        self.target, self._offers = await self._current()
+        self.tools = {name: offer[0] for name, offer in self._offers.items()}
 
     async def still_authorized(self):
-        target, tools = await self._current()
-        return target == self.target and all(tools.get(name) is tool for name, tool in self.tools.items())
+        target, offers = await self._current()
+        return target is not None and target == self.target and all(
+            name in offers and all(old is new for old, new in zip(offer, offers[name], strict=True))
+            for name, offer in self._offers.items()
+        )
 
     async def call(self, name, call_id, arguments):
         tool = self.tools.get(name)
@@ -79,7 +94,7 @@ class RoomToolTurn:
                     arguments=arguments, user_id=user_id, role_id=role_id,
                     window_id=window_id, call_id=call_id,
                 )
-            if result is None:
+            if not await self.still_authorized() or result is None:
                 return ROOM_TOOL_UNCONFIRMED
             if not isinstance(result, str):
                 result = json.dumps(result, ensure_ascii=False, allow_nan=False)

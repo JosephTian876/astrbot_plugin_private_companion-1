@@ -1238,6 +1238,19 @@ class PricingCatalogService:
             else:
                 prices = []
 
+            if kind != "newapi" and not prices and prev_count:
+                return (
+                    SourceStatus(
+                        source_id=source_id, kind=kind, label=eff_label, url=url,
+                        enabled=True, status="error", model_count=prev_count,
+                        last_sync_at=now_iso, last_ok_at=prev_last_ok, etag=prev_etag,
+                        error="没有可用的价格，已保留上次结果", provider_id=provider_id,
+                        currency=prev_currency, currency_override=currency_override,
+                        auth_mode=prev_auth_mode, site_meta=prev_site_meta or None,
+                    ),
+                    None,
+                    True,
+                )
             needs_key = (kind == "newapi" and len(prices) == 0)
             preserve_existing = bool(needs_key and prev_count > 0)
             return (
@@ -1309,7 +1322,8 @@ class PricingCatalogService:
                 ]
                 updates = list(await asyncio.gather(*tasks))
 
-            self.catalog_store.save_batch_results(updates, updated_at=now_iso)
+            refreshed = any(status.status == "ok" and status.last_ok_at == now_iso for status, _, _ in updates)
+            self.catalog_store.save_batch_results(updates, updated_at=now_iso if refreshed else None)
             ok_count = sum(1 for st, _, _ in updates if st.status == "ok")
             error_count = sum(1 for st, _, _ in updates if st.status != "ok")
             if ok_count > 0:

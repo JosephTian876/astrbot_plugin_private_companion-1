@@ -3,6 +3,7 @@
 from datetime import datetime
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import NamedTuple
 import json
 
 from companion_v2.execution.models import TaskError, digest, require
@@ -18,6 +19,15 @@ from .style_context import ConversationExpressionStyleContext
 MAX_ANCESTORS = 128
 _READ_STEPS = ContextVar("group_history_read_steps", default=None)
 _READ_CACHE = ContextVar("group_history_read_cache", default=None)
+
+
+class _HistoryNode(NamedTuple):
+    reference: dict
+    last_input: int
+    item: dict
+    source: object
+    evidence: tuple
+    images: tuple
 
 
 class GroupReplyHistory:
@@ -55,7 +65,7 @@ class GroupReplyHistory:
         return False
 
     @contextmanager
-    def _reading(self):
+    def reading(self):
         """Share one bounded snapshot across nested history, quotes and images."""
         token = _READ_STEPS.set([0]) if _READ_STEPS.get() is None else None
         cache_token = _READ_CACHE.set({}) if _READ_CACHE.get() is None else None
@@ -70,12 +80,9 @@ class GroupReplyHistory:
 
     def source_evidence(self, snapshot, context, batch_id, at):
         """Return hashes only after every source was read through its owner."""
-        with self._reading():
-            self.groups.read(snapshot, context, batch_id, at)
-            batch = self.groups.messages.batch(batch_id)
-            before, evidence = self.groups.cutoff(batch_id), []
-            for reference in snapshot["references"]:
-                self.read(reference, context, batch["role_instruction"], at, before, evidence=evidence)
+        with self.reading():
+            evidence = []
+            self.groups.read(snapshot, context, batch_id, at, evidence=evidence)
             result = []
             # These originals were already authorized under their own members;
             # the consuming member never receives a raw source read privilege.
@@ -88,61 +95,58 @@ class GroupReplyHistory:
             return tuple(result)
 
     def read(self, reference, context, role_instruction, at, before, *, evidence=None, images=None):
-        with self._reading():
+        with self.reading():
             self.groups.authorize(context, at)
             return self._read(reference, context, role_instruction, at, before,
                               evidence if evidence is not None else [], images)
 
     def _read(self, reference, context, role_instruction, at, before, evidence, images):
+        # A history is a graph, not a tree. Finish children first so *every*
+        # completed node can be reused by siblings in this one SQLite snapshot.
         groups = self.groups
-        pending, seen, root = [(reference, before)], {}, None
-        root_images, evidence_start, latest = (), len(evidence), 0
-        cache, namespace = _READ_CACHE.get(), (self, context.role_binding, role_instruction, at)
+        namespace = (self, context.scope, context.role_binding, role_instruction, at)
+        cache = _READ_CACHE.get().setdefault(namespace, {})
+        pending, visiting = [(reference, before, None)], set()
         while pending:
-            ref, cutoff = pending.pop()
+            ref, cutoff, frame = pending.pop()
             key = groups.reference_key(ref)
-            # Every edge must point to an earlier batch/input, including cached nodes.
-            if key in seen:
-                prior, position = seen[key]
-                if prior != ref or position >= cutoff:
-                    raise TaskError("group_history_changed", "group history cannot change identity or include a future input")
+            if frame is not None:
+                item, position, dependencies, originals, sources = frame
+                latest = position
+                for child, _ in dependencies:
+                    checked = cache[groups.reference_key(child)]
+                    latest = max(latest, checked.last_input)
+                    sources.extend(checked.evidence)
+                visiting.remove(key)
+                cache[key] = _HistoryNode(dict(ref), latest, item, None, tuple(dict.fromkeys(sources)), originals)
                 continue
-            if len(seen) >= MAX_ANCESTORS:
-                raise TaskError("group_history_budget", "group reply ancestry exceeds the bounded read budget")
-            cached = cache.get((namespace, key))
-            if cached is not None:
-                prior, position, last_input, (item, source), sources, originals = cached
-                if prior != ref or last_input >= cutoff:
+            checked = cache.get(key)
+            if checked is not None:
+                if checked.reference != ref or checked.last_input >= cutoff:
                     raise TaskError("group_history_changed", "cached history must retain its identity and precede the consuming input")
-                evidence.extend(sources)
-                latest = max(latest, last_input)
+                continue
+            if key in visiting:
+                raise TaskError("group_history_changed", "group history cannot contain cycles")
+            steps = _READ_STEPS.get()
+            steps[0] += 1
+            if steps[0] > MAX_ANCESTORS:
+                raise TaskError("group_history_budget", "group history and quote ancestry exceed the shared read budget")
+            sources = []
+            if ref["kind"] == "input":
+                item, source, position = groups.input_with_position(
+                    ref, context, role_instruction, at, cutoff, evidence=sources)
+                sources.append(source)
+                cache[key] = _HistoryNode(dict(ref), position, item, source, tuple(sources), ())
             else:
-                _READ_STEPS.get()[0] += 1
-                if _READ_STEPS.get()[0] > MAX_ANCESTORS:
-                    raise TaskError("group_history_budget", "group history and quote ancestry exceed the shared read budget")
-                if ref["kind"] == "input":
-                    start = len(evidence)
-                    item, source = groups.read_input(ref, context, role_instruction, at, cutoff, evidence=evidence)
-                    evidence.append(source)
-                    position = self.runtime.read_one("SELECT rowid FROM conversation_inputs WHERE event_key = ?", (ref["event_key"],))[0]
-                    originals = ()
-                    cache[namespace, key] = dict(ref), position, position, (item, source), tuple(evidence[start:]), originals
-                else:
-                    item, position, dependencies, originals = self._reply(ref, context, role_instruction, at, cutoff, evidence)
-                    source = None  # Prior Bot wording is history, not independent factual evidence.
-                    pending.extend(dependencies)
-            seen[key] = ref, position
-            latest = max(latest, position)
-            if root is None:
-                root = item, source
-                root_images = originals
-        # A reply becomes reusable only once its complete ancestry succeeded.
-        root_key = groups.reference_key(reference)
-        cache[namespace, root_key] = (dict(reference), seen[root_key][1], latest, root,
-                                      tuple(dict.fromkeys(evidence[evidence_start:])), root_images)
+                item, position, dependencies, originals = self._reply(ref, context, role_instruction, at, cutoff, sources)
+                visiting.add(key)
+                pending.append((ref, cutoff, (item, position, dependencies, originals, sources)))
+                pending.extend((child, limit, None) for child, limit in dependencies)
+        root = cache[groups.reference_key(reference)]
+        evidence.extend(root.evidence)
         if images is not None:
-            images.extend(root_images)
-        return root
+            images.extend(root.images)
+        return root.item, root.source
 
     def _reply(self, reference, context, role_instruction, at, before, evidence):
         groups = self.groups
