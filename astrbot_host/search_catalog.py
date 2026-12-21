@@ -433,6 +433,24 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
             selector='[data-wb-field="group_auto_quote_policy"], #replyWorkspace',
         ),
     ),
+    "runtime.tool_result_compaction_preset": ConfigSearchMeta(
+        canonical_key="runtime.tool_result_compaction_preset",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="maintenance", subtab="cache", root="#maintenanceWorkspace",
+            selector="#maintenanceWorkspace",
+        ),
+        host_hint_override="「工具结果折叠预设档位（含保守无损）」为插件全局上下文压缩配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+    ),
+    "runtime.post_reply_sticker_enabled": ConfigSearchMeta(
+        canonical_key="runtime.post_reply_sticker_enabled",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
+            selector="#reactionConfigWorkspace",
+        ),
+        host_hint_override="「群聊回复后零额外轮次表情补片」可在 AstrBot 后台「插件配置 → 运行」中开启；下方可配置表情包向量与触发参数。",
+    ),
     "runtime.pre_first_token_steering_enabled": ConfigSearchMeta(
         canonical_key="conversation.runtime.pre_first_token_steering_enabled",
         ui_surface="host_config_only",
@@ -452,10 +470,13 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
         return direct
     if path.startswith("runtime.post_reply_sticker_"):
         return ConfigSearchMeta(
-            canonical_key=path, ui_surface="cottage_control",
-            route=RouteSpec(tab="decision", subtab="laya", decision_view="laya", root="#layaControlCenter",
-                            target_field=path.split(".", 1)[1],
-                            selector=f'[data-search-key="{path}"], [data-laya-hub-row="{path}"]'),
+            canonical_key=path,
+            ui_surface="host_config_only",
+            route=RouteSpec(
+                tab="expression", expression_module="expression-reaction", root="#reactionConfigWorkspace",
+                selector="#reactionConfigWorkspace",
+            ),
+            host_hint_override="「群聊回复后表情补片」相关参数请在 AstrBot 后台「插件配置 → 运行」中修改；下方可调整表情包向量匹配参数。",
         )
     if path.startswith("runtime.tool_result_compaction_") or path in {
             "runtime.group_tool_discovery_enabled", "runtime.group_max_tool_steps"}:
