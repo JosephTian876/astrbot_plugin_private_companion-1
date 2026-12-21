@@ -970,7 +970,12 @@ window.CompanionHostOptionsPage = (() => {
           const el = formElement(form, spec.field);
           if (!el) continue;
           if (spec.kind === "bool") {
-            changes[spec.field] = !!el.checked;
+            if (spec.field === "kv_history_compaction_enabled") {
+              const prevMaster = state.kvCompaction?.kv_history_compaction_enabled === true;
+              if (el.checked !== prevMaster) changes[spec.field] = el.checked;
+            } else {
+              changes[spec.field] = !!el.checked;
+            }
           } else if (spec.kind === "enum") {
             const v = String(el.value || "").trim();
             if (!spec.choices.some(([opt]) => opt === v)) throw new Error(`请选择有效的${spec.label}。`);
