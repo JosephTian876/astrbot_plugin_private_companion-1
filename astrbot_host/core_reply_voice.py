@@ -1276,14 +1276,6 @@ async def _render_chunk_with_retry(
                     record, language = await run_once(half)
                     records.append(record)
                 return records, language
-        if (allow_transient_retry
-                and not isinstance(first_error, VoiceAudioTooLargeError)
-                and not (isinstance(first_error, ValueError) and str(first_error).startswith("tts_audio_unavailable"))):
-            backoff = max(0.0, float(retry_backoff_seconds))
-            if backoff > 0:
-                await asyncio.sleep(backoff)
-            record, language = await run_once(chunk)
-            return [record], language
         raise
 
 
